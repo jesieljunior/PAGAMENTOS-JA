@@ -2,22 +2,18 @@ import { createFileRoute, Link, redirect, useNavigate } from "@tanstack/react-ro
 import { useServerFn } from "@tanstack/react-start";
 import {
   ArrowLeft,
-  Building2,
+  ArrowRight,
   Check,
   CheckCircle2,
-  CreditCard,
-  KeyRound,
+  Eye,
+  EyeOff,
   Loader2,
-  LogIn,
   Mail,
-  ShieldCheck,
-  Sparkles,
-  UserPlus,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 
-import { Badge } from "@/components/ui/badge";
+import { JaMascotScene, type MascotGestureMode } from "@/components/ja-mascot-scene";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -57,12 +53,12 @@ export const Route = createFileRoute("/auth")({
       {
         name: "description",
         content:
-          "Acesse o Já para gerenciar eventos, equipes, escalas, ponto em campo, fechamento de horas e pagamentos da sua agência.",
+          "Acesse o Já para gerenciar operações, equipes, escalas, auditoria de presença em campo e liquidação financeira da sua organização.",
       },
       { property: "og:title", content: "Entrar no Já — Gestão de Equipes e Pagamentos" },
       {
         property: "og:description",
-        content: "Acesso da agência ao painel de gestão de equipes e pagamento de colaboradores.",
+        content: "Acesso corporativo ao painel de gestão de equipes, presença e pagamentos.",
       },
     ],
   }),
@@ -79,6 +75,7 @@ function Auth() {
   const [carregando, setCarregando] = useState(false);
   const [email, setEmail] = useState("");
   const [senha, setSenha] = useState("");
+  const [mostrarSenha, setMostrarSenha] = useState(false);
   const [nome, setNome] = useState("");
   const [nomeAgencia, setNomeAgencia] = useState("");
   const [cnpj, setCnpj] = useState("");
@@ -86,6 +83,7 @@ function Auth() {
   const [codigoAtivacao, setCodigoAtivacao] = useState("");
   const [recuperacaoEnviada, setRecuperacaoEnviada] = useState(false);
   const [concordaTermos, setConcordaTermos] = useState(false);
+  const [mascotGesture, setMascotGesture] = useState<MascotGestureMode>("auto");
 
   const redirecionarParaDestino = useCallback(
     async (user: { id: string }) => {
@@ -154,7 +152,6 @@ function Auth() {
   );
 
   useEffect(() => {
-    // 1. Trata código PKCE na query string (?code=...)
     const params = new URLSearchParams(window.location.search);
     const code = params.get("code");
     if (code) {
@@ -167,7 +164,6 @@ function Auth() {
       });
     }
 
-    // 2. Trata hash com tokens (#access_token=...&refresh_token=...)
     if (window.location.hash.includes("access_token=")) {
       const hash = window.location.hash.replace(/^#/, "");
       const hashParams = new URLSearchParams(hash);
@@ -189,7 +185,6 @@ function Auth() {
       }
     }
 
-    // 3. Listener de estado de autenticação Supabase
     const { data: authListener } = supabase.auth.onAuthStateChange(async (event, session) => {
       if (session?.user && (event === "SIGNED_IN" || event === "USER_UPDATED")) {
         toast.success("Autenticado com sucesso!");
@@ -197,7 +192,6 @@ function Auth() {
       }
     });
 
-    // 4. Verificação de sessão já ativa no carregamento
     supabase.auth.getSession().then(async ({ data: sess }) => {
       if (sess.session?.user) {
         await redirecionarParaDestino(sess.session.user);
@@ -209,7 +203,6 @@ function Auth() {
     };
   }, [concluirOnboardingSePendente, redirecionarParaDestino]);
 
-  // Handler: Fazer Login com Email e Senha
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
     setCarregando(true);
@@ -246,6 +239,7 @@ function Auth() {
       }
 
       if (data?.user) {
+        setMascotGesture("thumbsUp");
         toast.success("Login realizado com sucesso!");
         await redirecionarParaDestino(data.user);
       }
@@ -255,7 +249,6 @@ function Auth() {
     }
   }
 
-  // Handler: Reenviar E-mail de Confirmação
   async function handleReenviarConfirmacao() {
     const emailLimpo = email.trim().toLowerCase();
     if (!emailLimpo) {
@@ -283,7 +276,6 @@ function Auth() {
     }
   }
 
-  // Handler: Confirmar / Ativar Conta por Código ou Link
   async function handleAtivarConta(e: React.FormEvent) {
     e.preventDefault();
     const emailLimpo = email.trim().toLowerCase();
@@ -301,7 +293,6 @@ function Auth() {
     try {
       const parsed = extrairTokenOuLink(tokenOuLink);
 
-      // 1. Link com hash #access_token=...&refresh_token=...
       if (parsed.tipo === "tokens_hash" && parsed.accessToken && parsed.refreshToken) {
         const { data, error } = await supabase.auth.setSession({
           access_token: parsed.accessToken,
@@ -316,7 +307,6 @@ function Auth() {
         }
       }
 
-      // 2. Query param code (?code=...)
       if (parsed.tipo === "code_param" && parsed.code) {
         const { data, error } = await supabase.auth.exchangeCodeForSession(parsed.code);
         if (error) throw error;
@@ -328,7 +318,6 @@ function Auth() {
         }
       }
 
-      // 3. Query param token_hash (?token_hash=...)
       if (parsed.tipo === "token_hash_param" && parsed.tokenHash) {
         let res = await supabase.auth.verifyOtp({
           token_hash: parsed.tokenHash,
@@ -351,14 +340,12 @@ function Auth() {
 
       const tokenEfetivo = parsed.token || tokenOuLink;
 
-      // 4. VerifyOtp com signup
       let res = await supabase.auth.verifyOtp({
         email: emailLimpo,
         token: tokenEfetivo,
         type: "signup",
       });
 
-      // 5. Se falhar, tenta com email
       if (res.error) {
         res = await supabase.auth.verifyOtp({
           email: emailLimpo,
@@ -367,7 +354,6 @@ function Auth() {
         });
       }
 
-      // 6. Se falhar, tenta com token_hash
       if (res.error) {
         res = await supabase.auth.verifyOtp({
           token_hash: tokenEfetivo,
@@ -402,7 +388,6 @@ function Auth() {
     }
   }
 
-  // Handler: Criar Nova Conta
   async function handleCadastro(e: React.FormEvent) {
     e.preventDefault();
     const emailLimpo = email.trim().toLowerCase();
@@ -434,7 +419,6 @@ function Auth() {
     try {
       let cadastroCriadoPorAdmin = false;
 
-      // 1. Tenta função de servidor (caso SUPABASE_SERVICE_ROLE_KEY esteja configurada)
       try {
         const res = await cadastrarOuRedefinir({
           data: {
@@ -447,13 +431,12 @@ function Auth() {
           cadastroCriadoPorAdmin = true;
         }
       } catch {
-        // Sem chave administrativa ou falha de RPC de servidor; segue para o fluxo oficial de cliente
+        // segue fluxo cliente
       }
 
       let signUpSession: { user?: unknown } | null = null;
       let signUpUser: { id: string } | null = null;
 
-      // 2. Se não foi criado via admin no servidor, realiza signUp direto via Supabase Auth
       if (!cadastroCriadoPorAdmin) {
         const redirectUrl =
           typeof window !== "undefined" ? `${window.location.origin}/auth` : undefined;
@@ -490,7 +473,6 @@ function Auth() {
           return;
         }
 
-        // Se o Supabase retornou identidades vazias, o usuário já existe
         if (
           signUpData?.user &&
           Array.isArray(signUpData.user.identities) &&
@@ -506,7 +488,6 @@ function Auth() {
         signUpUser = signUpData?.user ?? null;
       }
 
-      // 3. Caso o cadastro já tenha gerado sessão (auto-confirm ativo no Supabase ou via admin)
       if (signUpSession || cadastroCriadoPorAdmin) {
         let userAtivo = signUpUser;
         if (!signUpSession) {
@@ -548,6 +529,7 @@ function Auth() {
           }
 
           setCarregando(false);
+          setMascotGesture("thumbsUp");
           toast.success(
             planoCodigo === "free"
               ? `Conta e agência criadas! Você tem ${DIAS_TRIAL_PADRAO} dias de teste gratuito liberados.`
@@ -558,8 +540,6 @@ function Auth() {
         }
       }
 
-      // 4. Se signUpData não possui session ativa, o Supabase exige confirmação de e-mail.
-      // NÃO tentamos signInWithPassword, pois ele geraria 'Invalid login credentials'!
       setCarregando(false);
       setModo("confirmar");
       toast.info(
@@ -572,7 +552,6 @@ function Auth() {
     }
   }
 
-  // Handler: Esqueci Minha Senha (Recuperação)
   async function handleRecuperarSenha(e: React.FormEvent) {
     e.preventDefault();
     if (!email.trim()) {
@@ -593,636 +572,822 @@ function Auth() {
       }
 
       setRecuperacaoEnviada(true);
+      setMascotGesture("thumbsUp");
       toast.success("E-mail de recuperação enviado! Verifique sua caixa de entrada.");
-    } catch (err) {
+    } catch {
       setCarregando(false);
       toast.error("Erro inesperado ao solicitar recuperação.");
     }
   }
 
-  return (
-    <div className="flex min-h-[100dvh] flex-col items-center justify-between bg-slate-50 dark:bg-slate-950 px-4 py-6 sm:px-6 sm:py-10">
-      <div
-        className={cn(
-          "w-full my-auto transition-all duration-200",
-          modo === "cadastro" ? "max-w-2xl" : "max-w-md",
-        )}
-      >
-        {/* Cabeçalho da Marca */}
-        <div className="mb-6 text-center space-y-1.5">
-          <div className="inline-flex items-center gap-1.5 rounded-full border border-blue-200 bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-700 dark:border-blue-900/50 dark:bg-blue-950/50 dark:text-blue-300">
-            <ShieldCheck className="size-3.5 text-blue-600" />
-            <span>SaaS Corporativo por Swali</span>
-          </div>
-          <h1 className="text-3xl font-black tracking-tight text-slate-900 dark:text-white">Já</h1>
-          <p className="text-xs sm:text-sm font-medium text-slate-500 dark:text-slate-400">
-            Gestão de Equipes, Ponto e Pagamentos
-          </p>
-        </div>
+  const handleToggleMascotGesture = () => {
+    setMascotGesture((prev) => (prev === "thumbsUp" ? "wave" : "thumbsUp"));
+  };
 
-        {/* Card Principal */}
-        <div className="rounded-2xl border border-slate-200/80 bg-white p-5 sm:p-7 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-          {/* 1. MODO: FAZER LOGIN */}
-          {modo === "login" && (
-            <div className="space-y-5">
-              <div>
-                <h2 className="text-xl font-bold text-slate-900 dark:text-white">Fazer login</h2>
-                <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
-                  Entre com seu e-mail e senha cadastrados.
-                </p>
+  return (
+    <div className="min-h-dvh bg-[#F7F8FA] text-[#0B1221] font-sans flex flex-col justify-between selection:bg-blue-100 selection:text-blue-950">
+      <div>
+        {/* Top Bar — Exact 3-Zone Institutional Contract matching Landing Page */}
+        <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-[#F7F8FA]/95">
+          <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-8 px-5 sm:px-6 lg:px-10">
+            {/* Zone 1: Brand wordmark */}
+            <Link
+              to="/"
+              className="font-display text-2xl font-extrabold tracking-tight text-[#0B1221] whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 rounded-sm"
+            >
+              Já
+            </Link>
+
+            {/* Zone 2: Clean single-line mode links (Desktop) */}
+            <nav
+              aria-label="Modos de acesso"
+              className="hidden md:flex items-center gap-8 text-sm font-medium text-slate-600"
+            >
+              <button
+                type="button"
+                onClick={() => setModo("login")}
+                className={cn(
+                  "transition-colors whitespace-nowrap shrink-0 cursor-pointer",
+                  modo === "login" ? "font-semibold text-[#0B1221]" : "hover:text-[#0B1221]",
+                )}
+              >
+                Entrar
+              </button>
+              <button
+                type="button"
+                onClick={() => setModo("cadastro")}
+                className={cn(
+                  "transition-colors whitespace-nowrap shrink-0 cursor-pointer",
+                  modo === "cadastro" ? "font-semibold text-[#0B1221]" : "hover:text-[#0B1221]",
+                )}
+              >
+                Criar conta
+              </button>
+              <button
+                type="button"
+                onClick={() => setModo("confirmar")}
+                className={cn(
+                  "transition-colors whitespace-nowrap shrink-0 cursor-pointer",
+                  modo === "confirmar" ? "font-semibold text-[#0B1221]" : "hover:text-[#0B1221]",
+                )}
+              >
+                Ativar conta
+              </button>
+              <a
+                href="https://www.swali.com.br/"
+                target="_blank"
+                rel="noreferrer"
+                className="hover:text-[#0B1221] transition-colors whitespace-nowrap shrink-0"
+              >
+                Swali
+              </a>
+            </nav>
+
+            {/* Zone 3: Single back action */}
+            <div className="shrink-0">
+              <Link
+                to="/"
+                className="inline-flex h-10 items-center justify-center gap-1.5 rounded-lg border border-slate-200/90 bg-white px-4 text-sm font-medium text-[#0B1221] transition-colors duration-150 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 whitespace-nowrap shrink-0"
+              >
+                <ArrowLeft className="size-4 text-slate-500" aria-hidden="true" />
+                <span>Início</span>
+              </Link>
+            </div>
+          </div>
+        </header>
+
+        {/* Hero Split — Exact Same 6+6 Institutional Grid as Landing Page (Form Left, Mascot Right) */}
+        <main
+          id="conteudo-principal"
+          className="mx-auto max-w-7xl px-5 pt-6 pb-14 sm:px-6 lg:px-10 lg:pt-14 lg:pb-20"
+        >
+          <div className="grid items-start gap-8 lg:grid-cols-12 lg:items-center lg:gap-14">
+            {/* LEFT COLUMN: Clean Box-Free Editorial Auth Form (matches Landing Left Column) */}
+            <section
+              className={cn(
+                "order-2 lg:order-1 flex flex-col justify-center lg:col-span-6",
+                modo === "cadastro" ? "max-w-xl" : "max-w-[460px]",
+                "w-full mx-auto lg:mx-0",
+              )}
+            >
+              {/* Unboxed Institutional Kicker (identical to Landing Page) */}
+              <div className="flex items-center gap-2.5 text-xs font-medium tracking-wide text-slate-500">
+                <span className="font-semibold text-[#1D4ED8]">Swali Tecnologia</span>
+                <span aria-hidden="true">·</span>
+                <span>Acesso Corporativo</span>
               </div>
 
-              <form onSubmit={handleLogin} className="space-y-4">
-                <div className="space-y-1.5">
-                  <Label htmlFor="email" className="text-xs sm:text-sm font-medium">
-                    E-mail
-                  </Label>
-                  <Input
-                    id="email"
-                    type="email"
-                    required
-                    autoComplete="email"
-                    placeholder="seu.email@empresa.com.br"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    className="h-11 text-base sm:text-sm rounded-xl"
-                  />
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <Label htmlFor="senha" className="text-xs sm:text-sm font-medium">
-                      Senha
-                    </Label>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRecuperacaoEnviada(false);
-                        setModo("recuperar");
-                      }}
-                      className="text-xs font-semibold text-blue-600 hover:text-blue-700 hover:underline"
-                    >
-                      Esqueci minha senha
-                    </button>
-                  </div>
-                  <Input
-                    id="senha"
-                    type="password"
-                    required
-                    autoComplete="current-password"
-                    placeholder="••••••••"
-                    value={senha}
-                    onChange={(e) => setSenha(e.target.value)}
-                    className="h-11 text-base sm:text-sm rounded-xl"
-                  />
-                </div>
-
-                <Button
-                  type="submit"
-                  size="lg"
-                  disabled={carregando}
-                  className="w-full h-11 sm:h-12 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm sm:text-base shadow-sm transition-all"
+              {/* Mobile-only clean segmented switch between Entrar / Criar conta */}
+              {(modo === "login" || modo === "cadastro") && (
+                <div
+                  role="tablist"
+                  aria-label="Alternar entre login e cadastro"
+                  className="mt-5 grid grid-cols-2 gap-1 rounded-2xl bg-slate-200/70 p-1 md:hidden"
                 >
-                  {carregando ? (
-                    <span className="inline-flex items-center gap-2">
-                      <Loader2 className="size-4 animate-spin" />
-                      <span>Entrando...</span>
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-2">
-                      <LogIn className="size-4" />
-                      <span>Entrar no sistema</span>
-                    </span>
-                  )}
-                </Button>
-              </form>
-
-              {/* Alternar para Cadastro e Reenviar Confirmação */}
-              <div className="pt-4 border-t border-slate-100 dark:border-slate-800 text-center space-y-2">
-                <p className="text-xs sm:text-sm text-slate-500">
-                  Ainda não tem uma conta?{" "}
                   <button
                     type="button"
-                    onClick={() => {
-                      setModo("cadastro");
-                    }}
-                    className="font-bold text-blue-600 hover:text-blue-700 hover:underline ml-1"
+                    role="tab"
+                    aria-selected={modo === "login"}
+                    onClick={() => setModo("login")}
+                    className={cn(
+                      "min-h-[44px] rounded-xl text-sm font-semibold transition-all duration-150 whitespace-nowrap cursor-pointer",
+                      modo === "login" ? "bg-white text-[#0B1221] shadow-xs" : "text-slate-600",
+                    )}
+                  >
+                    Entrar
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={modo === "cadastro"}
+                    onClick={() => setModo("cadastro")}
+                    className={cn(
+                      "min-h-[44px] rounded-xl text-sm font-semibold transition-all duration-150 whitespace-nowrap cursor-pointer",
+                      modo === "cadastro" ? "bg-white text-[#0B1221] shadow-xs" : "text-slate-600",
+                    )}
                   >
                     Criar conta
                   </button>
-                </p>
-                <div>
-                  <button
-                    type="button"
-                    onClick={() => setModo("confirmar")}
-                    className="text-xs text-blue-600 hover:text-blue-700 hover:underline font-medium"
-                  >
-                    Já tem um código ou link de ativação? Ativar conta aqui
-                  </button>
                 </div>
-                <div>
-                  <button
-                    type="button"
-                    onClick={handleReenviarConfirmacao}
-                    disabled={carregando}
-                    className="text-xs text-slate-500 hover:text-blue-600 hover:underline"
-                  >
-                    Não recebeu a confirmação? Reenviar e-mail
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
+              )}
 
-          {/* 2. MODO: CRIAR CONTA */}
-          {modo === "cadastro" && (
-            <div className="space-y-5">
-              <div>
-                <h2 className="text-xl font-bold text-slate-900 dark:text-white">
-                  Criar conta e agência
-                </h2>
-                <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
-                  Cadastre sua agência e comece com{" "}
-                  <strong>{DIAS_TRIAL_PADRAO} dias de teste gratuito</strong>.
-                </p>
-              </div>
+              {/* 1. LOGIN */}
+              {modo === "login" && (
+                <div className="mt-5 lg:mt-6">
+                  <h1 className="font-display text-[clamp(1.85rem,3.4vw,2.75rem)] font-bold leading-[1.1] tracking-[-0.03em] text-[#0B1221] text-balance">
+                    Acesse sua operação em segundos.
+                  </h1>
+                  <p className="mt-3 text-sm sm:text-base leading-relaxed text-slate-600">
+                    Entre com seu e-mail corporativo e senha para acompanhar escalas, presença e
+                    pagamentos.
+                  </p>
 
-              <form onSubmit={handleCadastro} className="space-y-4">
-                <div className="grid gap-3.5 sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <Label htmlFor="nome" className="text-xs sm:text-sm font-medium">
-                      Seu nome completo <span className="text-red-500">*</span>
-                    </Label>
-                    <Input
-                      id="nome"
-                      type="text"
-                      required
-                      placeholder="Ex: Carlos Eduardo"
-                      value={nome}
-                      onChange={(e) => setNome(e.target.value)}
-                      className="h-11 text-base sm:text-sm rounded-xl"
-                    />
-                  </div>
+                  <form onSubmit={handleLogin} className="mt-7 space-y-4">
+                    <div className="space-y-1.5">
+                      <Label
+                        htmlFor="email"
+                        className="text-xs sm:text-sm font-medium text-slate-700"
+                      >
+                        E-mail corporativo
+                      </Label>
+                      <Input
+                        id="email"
+                        type="email"
+                        required
+                        autoComplete="email"
+                        placeholder="seu.email@empresa.com.br"
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        className="h-12 rounded-xl border-slate-200/90 bg-white text-base sm:text-sm shadow-[0_1px_2px_rgba(11,18,33,0.03)] focus-visible:border-[#1D4ED8] focus-visible:ring-[#1D4ED8]/20"
+                      />
+                    </div>
 
-                  <div className="space-y-1.5">
-                    <Label htmlFor="nomeAgencia" className="text-xs sm:text-sm font-medium">
-                      Nome da agência / empresa <span className="text-red-500">*</span>
-                    </Label>
-                    <Input
-                      id="nomeAgencia"
-                      type="text"
-                      required
-                      placeholder="Ex: Prime Eventos"
-                      value={nomeAgencia}
-                      onChange={(e) => setNomeAgencia(e.target.value)}
-                      className="h-11 text-base sm:text-sm rounded-xl"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid gap-3.5 sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <Label htmlFor="cnpj" className="text-xs sm:text-sm font-medium">
-                      CNPJ ou CPF <span className="text-red-500">*</span>
-                    </Label>
-                    <Input
-                      id="cnpj"
-                      type="text"
-                      required
-                      placeholder="00.000.000/0000-00 ou CPF"
-                      value={cnpj}
-                      onChange={(e) => setCnpj(formatarCnpjOuCpf(e.target.value))}
-                      className="h-11 text-base sm:text-sm rounded-xl"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <Label htmlFor="email-cad" className="text-xs sm:text-sm font-medium">
-                      E-mail da agência ou corporativo <span className="text-red-500">*</span>
-                    </Label>
-                    <Input
-                      id="email-cad"
-                      type="email"
-                      required
-                      autoComplete="email"
-                      placeholder="seu.email@empresa.com.br"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      className="h-11 text-base sm:text-sm rounded-xl"
-                    />
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <Label htmlFor="senha-cad" className="text-xs sm:text-sm font-medium">
-                    Crie uma senha (mín. 6 caracteres) <span className="text-red-500">*</span>
-                  </Label>
-                  <Input
-                    id="senha-cad"
-                    type="password"
-                    required
-                    minLength={6}
-                    autoComplete="new-password"
-                    placeholder="Mínimo de 6 dígitos"
-                    value={senha}
-                    onChange={(e) => setSenha(e.target.value)}
-                    className="h-11 text-base sm:text-sm rounded-xl"
-                  />
-                </div>
-
-                {/* Escolha do Plano */}
-                <div className="pt-2 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <Label className="text-xs sm:text-sm font-medium text-slate-800 dark:text-slate-200">
-                      Escolha o plano inicial da agência
-                    </Label>
-                    <Badge
-                      variant="outline"
-                      className="border-emerald-500/40 text-emerald-700 bg-emerald-50 text-[11px] font-semibold dark:bg-emerald-950/40 dark:text-emerald-300"
-                    >
-                      {DIAS_TRIAL_PADRAO} dias grátis
-                    </Badge>
-                  </div>
-
-                  <div className="grid gap-2.5 sm:grid-cols-2">
-                    {PLANOS_CATALOGO.map((p) => {
-                      const ehSel = planoCodigo === p.codigo;
-                      const ehTrial = p.codigo === "free";
-                      return (
-                        <div
-                          key={p.codigo}
-                          role="button"
-                          tabIndex={0}
-                          onClick={() => setPlanoCodigo(p.codigo)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" || e.key === " ") setPlanoCodigo(p.codigo);
-                          }}
-                          className={cn(
-                            "relative rounded-xl border p-3 text-left cursor-pointer transition-all outline-none",
-                            ehSel
-                              ? "border-blue-600 bg-blue-50/50 dark:bg-blue-950/30 ring-2 ring-blue-500 shadow-xs"
-                              : "border-slate-200 dark:border-slate-800 hover:border-slate-300 bg-card",
-                          )}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <Label
+                          htmlFor="senha"
+                          className="text-xs sm:text-sm font-medium text-slate-700"
                         >
-                          {p.badge && (
-                            <span className="absolute -top-2 right-2 rounded-full bg-blue-600 px-1.5 py-0.2 text-[9px] font-bold text-white">
-                              {p.badge}
-                            </span>
+                          Senha
+                        </Label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRecuperacaoEnviada(false);
+                            setModo("recuperar");
+                          }}
+                          className="text-xs font-semibold text-[#1D4ED8] hover:text-[#1E40AF] hover:underline cursor-pointer"
+                        >
+                          Esqueci minha senha
+                        </button>
+                      </div>
+                      <div className="relative">
+                        <Input
+                          id="senha"
+                          type={mostrarSenha ? "text" : "password"}
+                          required
+                          autoComplete="current-password"
+                          placeholder="Digite sua senha"
+                          value={senha}
+                          onChange={(e) => setSenha(e.target.value)}
+                          className="h-12 rounded-xl border-slate-200/90 bg-white pr-12 text-base sm:text-sm shadow-[0_1px_2px_rgba(11,18,33,0.03)] focus-visible:border-[#1D4ED8] focus-visible:ring-[#1D4ED8]/20"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setMostrarSenha((prev) => !prev)}
+                          aria-label={mostrarSenha ? "Ocultar senha" : "Mostrar senha"}
+                          className="absolute right-1 top-1/2 -translate-y-1/2 flex h-10 w-10 items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 transition-colors cursor-pointer"
+                        >
+                          {mostrarSenha ? (
+                            <EyeOff className="size-4" aria-hidden="true" />
+                          ) : (
+                            <Eye className="size-4" aria-hidden="true" />
                           )}
-                          <div className="flex items-center justify-between">
-                            <span className="font-bold text-xs sm:text-sm text-slate-900 dark:text-white">
-                              {p.nome}
-                            </span>
-                            {ehSel ? (
-                              <div className="size-4 rounded-full bg-blue-600 flex items-center justify-center text-white shrink-0">
-                                <Check className="size-2.5 stroke-[3]" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <Button
+                      type="submit"
+                      size="lg"
+                      disabled={carregando}
+                      className="mt-2 h-12 w-full rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-semibold text-sm sm:text-[15px] shadow-xs active:scale-[0.99] transition-all cursor-pointer"
+                    >
+                      {carregando ? (
+                        <span className="inline-flex items-center gap-2">
+                          <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                          <span>Entrando...</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-2">
+                          <span>Entrar na plataforma</span>
+                          <ArrowRight className="size-4" aria-hidden="true" />
+                        </span>
+                      )}
+                    </Button>
+                  </form>
+
+                  <div className="mt-6 border-t border-slate-200/80 pt-5 space-y-2.5">
+                    <p className="text-sm text-slate-600">
+                      Ainda não tem conta?{" "}
+                      <button
+                        type="button"
+                        onClick={() => setModo("cadastro")}
+                        className="font-semibold text-[#1D4ED8] hover:text-[#1E40AF] hover:underline cursor-pointer"
+                      >
+                        Criar conta corporativa
+                      </button>
+                    </p>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
+                      <button
+                        type="button"
+                        onClick={() => setModo("confirmar")}
+                        className="hover:text-[#0B1221] hover:underline cursor-pointer"
+                      >
+                        Ativar conta com código
+                      </button>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        onClick={handleReenviarConfirmacao}
+                        disabled={carregando}
+                        className="hover:text-[#0B1221] hover:underline cursor-pointer"
+                      >
+                        Reenviar confirmação
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* 2. CRIAR CONTA */}
+              {modo === "cadastro" && (
+                <div className="mt-5 lg:mt-6">
+                  <h1 className="font-display text-[clamp(1.75rem,3vw,2.45rem)] font-bold leading-[1.12] tracking-[-0.03em] text-[#0B1221] text-balance">
+                    Crie a conta da sua organização.
+                  </h1>
+                  <p className="mt-2.5 text-sm sm:text-base leading-relaxed text-slate-600">
+                    Comece agora com{" "}
+                    <strong className="font-semibold text-[#0B1221]">
+                      {DIAS_TRIAL_PADRAO} dias gratuitos
+                    </strong>{" "}
+                    para validar toda a operação.
+                  </p>
+
+                  <form onSubmit={handleCadastro} className="mt-6 space-y-4">
+                    <div className="grid gap-3.5 sm:grid-cols-2">
+                      <div className="space-y-1.5">
+                        <Label
+                          htmlFor="nome"
+                          className="text-xs sm:text-sm font-medium text-slate-700"
+                        >
+                          Nome completo <span className="text-red-500">*</span>
+                        </Label>
+                        <Input
+                          id="nome"
+                          type="text"
+                          required
+                          placeholder="Ex: Carlos Eduardo"
+                          value={nome}
+                          onChange={(e) => setNome(e.target.value)}
+                          className="h-12 rounded-xl border-slate-200/90 bg-white text-base sm:text-sm shadow-[0_1px_2px_rgba(11,18,33,0.03)]"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <Label
+                          htmlFor="nomeAgencia"
+                          className="text-xs sm:text-sm font-medium text-slate-700"
+                        >
+                          Empresa ou operação <span className="text-red-500">*</span>
+                        </Label>
+                        <Input
+                          id="nomeAgencia"
+                          type="text"
+                          required
+                          placeholder="Ex: Prime Operações"
+                          value={nomeAgencia}
+                          onChange={(e) => setNomeAgencia(e.target.value)}
+                          className="h-12 rounded-xl border-slate-200/90 bg-white text-base sm:text-sm shadow-[0_1px_2px_rgba(11,18,33,0.03)]"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid gap-3.5 sm:grid-cols-2">
+                      <div className="space-y-1.5">
+                        <Label
+                          htmlFor="cnpj"
+                          className="text-xs sm:text-sm font-medium text-slate-700"
+                        >
+                          CNPJ ou CPF <span className="text-red-500">*</span>
+                        </Label>
+                        <Input
+                          id="cnpj"
+                          type="text"
+                          required
+                          placeholder="00.000.000/0000-00"
+                          value={cnpj}
+                          onChange={(e) => setCnpj(formatarCnpjOuCpf(e.target.value))}
+                          className="h-12 rounded-xl border-slate-200/90 bg-white text-base sm:text-sm font-mono tabular-nums shadow-[0_1px_2px_rgba(11,18,33,0.03)]"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <Label
+                          htmlFor="email-cad"
+                          className="text-xs sm:text-sm font-medium text-slate-700"
+                        >
+                          E-mail corporativo <span className="text-red-500">*</span>
+                        </Label>
+                        <Input
+                          id="email-cad"
+                          type="email"
+                          required
+                          autoComplete="email"
+                          placeholder="seu.email@empresa.com.br"
+                          value={email}
+                          onChange={(e) => setEmail(e.target.value)}
+                          className="h-12 rounded-xl border-slate-200/90 bg-white text-base sm:text-sm shadow-[0_1px_2px_rgba(11,18,33,0.03)]"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <Label
+                        htmlFor="senha-cad"
+                        className="text-xs sm:text-sm font-medium text-slate-700"
+                      >
+                        Senha (mínimo 6 caracteres) <span className="text-red-500">*</span>
+                      </Label>
+                      <div className="relative">
+                        <Input
+                          id="senha-cad"
+                          type={mostrarSenha ? "text" : "password"}
+                          required
+                          minLength={6}
+                          autoComplete="new-password"
+                          placeholder="Crie uma senha segura"
+                          value={senha}
+                          onChange={(e) => setSenha(e.target.value)}
+                          className="h-12 rounded-xl border-slate-200/90 bg-white pr-12 text-base sm:text-sm shadow-[0_1px_2px_rgba(11,18,33,0.03)]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setMostrarSenha((prev) => !prev)}
+                          aria-label={mostrarSenha ? "Ocultar senha" : "Mostrar senha"}
+                          className="absolute right-1 top-1/2 -translate-y-1/2 flex h-10 w-10 items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 transition-colors cursor-pointer"
+                        >
+                          {mostrarSenha ? (
+                            <EyeOff className="size-4" aria-hidden="true" />
+                          ) : (
+                            <Eye className="size-4" aria-hidden="true" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Escolha do Plano */}
+                    <div className="pt-1 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <Label className="text-xs sm:text-sm font-medium text-slate-700">
+                          Plano inicial
+                        </Label>
+                        <span className="font-medium text-emerald-700">
+                          {DIAS_TRIAL_PADRAO} dias grátis no teste
+                        </span>
+                      </div>
+
+                      <div className="grid gap-2.5 sm:grid-cols-2">
+                        {PLANOS_CATALOGO.map((p) => {
+                          const ehSel = planoCodigo === p.codigo;
+                          const ehTrial = p.codigo === "free";
+                          return (
+                            <button
+                              key={p.codigo}
+                              type="button"
+                              onClick={() => setPlanoCodigo(p.codigo)}
+                              className={cn(
+                                "rounded-xl border p-3.5 text-left cursor-pointer transition-all outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]",
+                                ehSel
+                                  ? "border-[#1D4ED8] bg-white ring-1 ring-[#1D4ED8]"
+                                  : "border-slate-200/90 bg-white/80 hover:border-slate-300",
+                              )}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-display font-bold text-xs sm:text-sm text-[#0B1221]">
+                                  {p.nome}
+                                  {p.badge && (
+                                    <span className="ml-1.5 font-sans text-[11px] font-medium text-[#1D4ED8]">
+                                      · {p.badge}
+                                    </span>
+                                  )}
+                                </span>
+                                {ehSel ? (
+                                  <span className="size-4 rounded-full bg-[#1D4ED8] flex items-center justify-center text-white shrink-0">
+                                    <Check className="size-2.5 stroke-[3]" aria-hidden="true" />
+                                  </span>
+                                ) : (
+                                  <span className="size-4 rounded-full border border-slate-300 shrink-0" />
+                                )}
                               </div>
-                            ) : (
-                              <div className="size-4 rounded-full border border-slate-300 shrink-0" />
-                            )}
-                          </div>
-                          <p className="mt-1 font-black text-sm sm:text-base text-slate-900 dark:text-white">
-                            {ehTrial ? "R$ 0" : moeda(p.mensalidade)}
-                            <span className="text-[10px] font-normal text-slate-500">
-                              {ehTrial ? ` / ${DIAS_TRIAL_PADRAO} dias` : " / mês"}
-                            </span>
+                              <p className="mt-1 font-display font-bold text-base text-[#0B1221] tabular-nums">
+                                {ehTrial ? "R$ 0" : moeda(p.mensalidade)}
+                                <span className="text-xs font-normal text-slate-500">
+                                  {ehTrial ? ` / ${DIAS_TRIAL_PADRAO} dias` : " / mês"}
+                                </span>
+                              </p>
+                              <p className="text-[11px] text-slate-500 line-clamp-1 mt-0.5 tabular-nums">
+                                {p.participacoes_incluidas} participações inclusas · {p.descricao}
+                              </p>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <p className="text-xs text-slate-500 leading-relaxed">
+                        O período gratuito dura {DIAS_TRIAL_PADRAO} dias a partir do cadastro. Após
+                        esse prazo, basta escolher o plano ideal para continuar.
+                      </p>
+                    </div>
+
+                    <div className="pt-0.5">
+                      <label className="flex items-start gap-2.5 text-xs text-slate-600 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          required
+                          checked={concordaTermos}
+                          onChange={(e) => setConcordaTermos(e.target.checked)}
+                          className="size-4 mt-0.5 rounded border-slate-300 text-[#1D4ED8] focus:ring-[#1D4ED8] shrink-0 cursor-pointer"
+                        />
+                        <span className="leading-relaxed">
+                          Declaro que li e concordo com os{" "}
+                          <Link
+                            to="/termos"
+                            target="_blank"
+                            className="font-semibold text-[#1D4ED8] underline hover:text-[#1E40AF]"
+                          >
+                            Termos de Uso
+                          </Link>{" "}
+                          e com a{" "}
+                          <Link
+                            to="/privacidade"
+                            target="_blank"
+                            className="font-semibold text-[#1D4ED8] underline hover:text-[#1E40AF]"
+                          >
+                            Política de Privacidade (LGPD)
+                          </Link>
+                          .
+                        </span>
+                      </label>
+                    </div>
+
+                    <Button
+                      type="submit"
+                      size="lg"
+                      disabled={carregando}
+                      className="h-12 w-full rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-semibold text-sm sm:text-[15px] shadow-xs active:scale-[0.99] transition-all cursor-pointer"
+                    >
+                      {carregando ? (
+                        <span className="inline-flex items-center gap-2">
+                          <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                          <span>Criando conta e configurando ambiente...</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-2">
+                          <span>
+                            {planoCodigo === "free"
+                              ? `Criar conta e iniciar ${DIAS_TRIAL_PADRAO} dias grátis`
+                              : "Criar conta corporativa"}
+                          </span>
+                          <ArrowRight className="size-4" aria-hidden="true" />
+                        </span>
+                      )}
+                    </Button>
+                  </form>
+
+                  <div className="mt-5 border-t border-slate-200/80 pt-4">
+                    <p className="text-sm text-slate-600">
+                      Já possui cadastro?{" "}
+                      <button
+                        type="button"
+                        onClick={() => setModo("login")}
+                        className="font-semibold text-[#1D4ED8] hover:text-[#1E40AF] hover:underline cursor-pointer"
+                      >
+                        Fazer login
+                      </button>
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* 3. RECUPERAR SENHA */}
+              {modo === "recuperar" && (
+                <div className="mt-5 lg:mt-6">
+                  <h1 className="font-display text-[clamp(1.8rem,3.2vw,2.55rem)] font-bold leading-[1.12] tracking-[-0.03em] text-[#0B1221] text-balance">
+                    Recupere seu acesso.
+                  </h1>
+                  <p className="mt-3 text-sm sm:text-base leading-relaxed text-slate-600">
+                    Informe seu e-mail cadastrado para receber o link oficial de redefinição de
+                    senha.
+                  </p>
+
+                  {recuperacaoEnviada ? (
+                    <div className="mt-7 rounded-2xl border border-emerald-200 bg-white p-6 space-y-4">
+                      <div className="flex items-center gap-3">
+                        <div className="flex size-10 items-center justify-center rounded-full bg-emerald-50 text-emerald-700 shrink-0">
+                          <CheckCircle2 className="size-5" aria-hidden="true" />
+                        </div>
+                        <div>
+                          <p className="text-sm font-semibold text-[#0B1221]">
+                            Link enviado com sucesso
                           </p>
-                          <p className="text-[10px] text-slate-500 line-clamp-1 mt-0.5">
-                            {p.participacoes_incluidas} participações inclusas · {p.descricao}
+                          <p className="text-xs text-slate-600 mt-0.5">
+                            Verifique a caixa de entrada de <strong>{email}</strong>.
                           </p>
                         </div>
-                      );
-                    })}
-                  </div>
-
-                  <p className="text-[11px] text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 rounded-lg p-2 leading-tight">
-                    💡 <strong>Regra de teste:</strong> O plano gratuito dura {DIAS_TRIAL_PADRAO}{" "}
-                    dias a partir do cadastro. Após os {DIAS_TRIAL_PADRAO} dias, é necessário
-                    escolher um plano para continuar, a não ser que a administração conceda mais
-                    tempo.
-                  </p>
-                </div>
-
-                {/* Declaração de Aceite de Termos e LGPD */}
-                <div className="pt-1 pb-1">
-                  <label className="flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-400 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      required
-                      checked={concordaTermos}
-                      onChange={(e) => setConcordaTermos(e.target.checked)}
-                      className="size-4 mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 shrink-0 cursor-pointer"
-                    />
-                    <span className="leading-relaxed">
-                      Declaro que li e concordo com os{" "}
-                      <Link
-                        to="/termos"
-                        target="_blank"
-                        className="font-semibold text-blue-600 underline hover:text-blue-700"
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => {
+                          setRecuperacaoEnviada(false);
+                          setModo("login");
+                        }}
+                        className="h-11 w-full rounded-xl cursor-pointer"
                       >
-                        Termos de Uso
-                      </Link>{" "}
-                      e com a{" "}
-                      <Link
-                        to="/privacidade"
-                        target="_blank"
-                        className="font-semibold text-blue-600 underline hover:text-blue-700"
-                      >
-                        Política de Privacidade (LGPD)
-                      </Link>
-                      .
-                    </span>
-                  </label>
-                </div>
-
-                <Button
-                  type="submit"
-                  size="lg"
-                  disabled={carregando}
-                  className="w-full h-11 sm:h-12 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm sm:text-base shadow-sm transition-all"
-                >
-                  {carregando ? (
-                    <span className="inline-flex items-center gap-2">
-                      <Loader2 className="size-4 animate-spin" />
-                      <span>Cadastrando agência e ativando teste...</span>
-                    </span>
+                        Voltar para o login
+                      </Button>
+                    </div>
                   ) : (
-                    <span className="inline-flex items-center gap-2">
-                      <UserPlus className="size-4" />
-                      <span>
-                        {planoCodigo === "free"
-                          ? `Criar conta e iniciar ${DIAS_TRIAL_PADRAO} dias grátis`
-                          : "Criar conta e agência"}
-                      </span>
-                    </span>
+                    <form onSubmit={handleRecuperarSenha} className="mt-7 space-y-4">
+                      <div className="space-y-1.5">
+                        <Label
+                          htmlFor="email-rec"
+                          className="text-xs sm:text-sm font-medium text-slate-700"
+                        >
+                          E-mail cadastrado
+                        </Label>
+                        <Input
+                          id="email-rec"
+                          type="email"
+                          required
+                          autoComplete="email"
+                          placeholder="seu.email@empresa.com.br"
+                          value={email}
+                          onChange={(e) => setEmail(e.target.value)}
+                          className="h-12 rounded-xl border-slate-200/90 bg-white text-base sm:text-sm shadow-[0_1px_2px_rgba(11,18,33,0.03)]"
+                        />
+                      </div>
+
+                      <Button
+                        type="submit"
+                        size="lg"
+                        disabled={carregando}
+                        className="h-12 w-full rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-semibold text-sm sm:text-[15px] shadow-xs cursor-pointer"
+                      >
+                        {carregando ? (
+                          <span className="inline-flex items-center gap-2">
+                            <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                            <span>Enviando...</span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-2">
+                            <Mail className="size-4" aria-hidden="true" />
+                            <span>Enviar link de recuperação</span>
+                          </span>
+                        )}
+                      </Button>
+
+                      <div className="pt-2">
+                        <button
+                          type="button"
+                          onClick={() => setModo("login")}
+                          className="inline-flex min-h-[44px] items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-[#0B1221] cursor-pointer"
+                        >
+                          <ArrowLeft className="size-4" aria-hidden="true" />
+                          <span>Voltar para o login</span>
+                        </button>
+                      </div>
+                    </form>
                   )}
-                </Button>
-              </form>
-
-              {/* Alternar para Login */}
-              <div className="pt-4 border-t border-slate-100 dark:border-slate-800 text-center">
-                <p className="text-xs sm:text-sm text-slate-500">
-                  Já possui cadastro?{" "}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setModo("login");
-                    }}
-                    className="font-bold text-blue-600 hover:text-blue-700 hover:underline ml-1"
-                  >
-                    Fazer login
-                  </button>
-                </p>
-              </div>
-            </div>
-          )}
-
-          {/* 3. MODO: ESQUECI MINHA SENHA */}
-          {modo === "recuperar" && (
-            <div className="space-y-5">
-              <div>
-                <h2 className="text-xl font-bold text-slate-900 dark:text-white">
-                  Esqueci minha senha
-                </h2>
-                <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
-                  Digite seu e-mail para receber as instruções de recuperação.
-                </p>
-              </div>
-
-              {recuperacaoEnviada ? (
-                <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-4 text-center space-y-3 dark:bg-emerald-950/40 dark:border-emerald-800">
-                  <div className="mx-auto flex size-10 items-center justify-center rounded-full bg-emerald-100 text-emerald-600 dark:bg-emerald-900 dark:text-emerald-300">
-                    <CheckCircle2 className="size-6" />
-                  </div>
-                  <div>
-                    <p className="text-sm font-semibold text-emerald-900 dark:text-emerald-200">
-                      Link enviado com sucesso!
-                    </p>
-                    <p className="text-xs text-emerald-700 dark:text-emerald-300 mt-1">
-                      Verifique a caixa de entrada de <strong>{email}</strong> para redefinir sua
-                      senha.
-                    </p>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      setRecuperacaoEnviada(false);
-                      setModo("login");
-                    }}
-                    className="w-full mt-2"
-                  >
-                    Voltar para o login
-                  </Button>
                 </div>
-              ) : (
-                <form onSubmit={handleRecuperarSenha} className="space-y-4">
-                  <div className="space-y-1.5">
-                    <Label htmlFor="email-rec" className="text-xs sm:text-sm font-medium">
-                      E-mail cadastrado
-                    </Label>
-                    <Input
-                      id="email-rec"
-                      type="email"
-                      required
-                      autoComplete="email"
-                      placeholder="seu.email@empresa.com.br"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      className="h-11 text-base sm:text-sm rounded-xl"
-                    />
-                  </div>
-
-                  <Button
-                    type="submit"
-                    size="lg"
-                    disabled={carregando}
-                    className="w-full h-11 sm:h-12 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm sm:text-base shadow-sm transition-all"
-                  >
-                    {carregando ? (
-                      <span className="inline-flex items-center gap-2">
-                        <Loader2 className="size-4 animate-spin" />
-                        <span>Enviando...</span>
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-2">
-                        <Mail className="size-4" />
-                        <span>Enviar link de recuperação</span>
-                      </span>
-                    )}
-                  </Button>
-
-                  <div className="pt-2 text-center">
-                    <button
-                      type="button"
-                      onClick={() => setModo("login")}
-                      className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
-                    >
-                      <ArrowLeft className="size-3.5" />
-                      <span>Voltar para o login</span>
-                    </button>
-                  </div>
-                </form>
               )}
-            </div>
-          )}
 
-          {/* 4. MODO: ATIVAR / CONFIRMAR CONTA */}
-          {modo === "confirmar" && (
-            <div className="space-y-5">
-              <div>
-                <h2 className="text-xl font-bold text-slate-900 dark:text-white">Ativar conta</h2>
-                <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
-                  Confirme seu e-mail para liberar seu acesso e iniciar os 7 dias de teste gratuito.
-                </p>
-              </div>
-
-              <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3.5 text-xs text-blue-900 dark:border-blue-900/50 dark:bg-blue-950/40 dark:text-blue-200 space-y-1.5">
-                <p className="font-semibold flex items-center gap-1.5">
-                  <Mail className="size-4 text-blue-600 shrink-0" />
-                  <span>Como ativar sua conta agora:</span>
-                </p>
-                <ul className="list-disc list-inside space-y-1 text-[11px] text-blue-800 dark:text-blue-300">
-                  <li>
-                    <strong>Opção 1:</strong> Abra a mensagem no seu e-mail e clique no botão{" "}
-                    <em>Verify Email</em>.
-                  </li>
-                  <li>
-                    <strong>Opção 2:</strong> No e-mail, clique com o botão direito em{" "}
-                    <em>Verify Email</em>, escolha <em>"Copiar endereço do link"</em> e cole no
-                    campo abaixo.
-                  </li>
-                  <li>
-                    <strong>Opção 3:</strong> Digite o código de 6 dígitos no campo abaixo.
-                  </li>
-                </ul>
-              </div>
-
-              <form onSubmit={handleAtivarConta} className="space-y-4">
-                <div className="space-y-1.5">
-                  <Label htmlFor="email-conf" className="text-xs sm:text-sm font-medium">
-                    E-mail cadastrado <span className="text-red-500">*</span>
-                  </Label>
-                  <Input
-                    id="email-conf"
-                    type="email"
-                    required
-                    autoComplete="email"
-                    placeholder="seu.email@empresa.com.br"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    className="h-11 text-base sm:text-sm rounded-xl"
-                  />
-                </div>
-
-                <div className="space-y-1.5">
-                  <Label htmlFor="codigo-conf" className="text-xs sm:text-sm font-medium">
-                    Código de 6 dígitos ou link recebido <span className="text-red-500">*</span>
-                  </Label>
-                  <Input
-                    id="codigo-conf"
-                    type="text"
-                    required
-                    placeholder="Cole o link do botão ou digite os 6 dígitos"
-                    value={codigoAtivacao}
-                    onChange={(e) => setCodigoAtivacao(e.target.value)}
-                    className="h-11 text-base sm:text-sm rounded-xl font-mono text-xs sm:text-sm tracking-normal"
-                  />
-                  <p className="text-[11px] text-slate-400">
-                    Você pode colar o link completo recebido no e-mail ou digitar o código OTP.
+              {/* 4. ATIVAR CONTA */}
+              {modo === "confirmar" && (
+                <div className="mt-5 lg:mt-6">
+                  <h1 className="font-display text-[clamp(1.8rem,3.2vw,2.55rem)] font-bold leading-[1.12] tracking-[-0.03em] text-[#0B1221] text-balance">
+                    Ative sua conta.
+                  </h1>
+                  <p className="mt-3 text-sm sm:text-base leading-relaxed text-slate-600">
+                    Confirme seu e-mail com o link recebido ou o código de 6 dígitos para iniciar os{" "}
+                    {DIAS_TRIAL_PADRAO} dias gratuitos.
                   </p>
-                </div>
 
-                <Button
-                  type="submit"
-                  size="lg"
-                  disabled={carregando}
-                  className="w-full h-11 sm:h-12 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm sm:text-base shadow-sm transition-all"
+                  <form onSubmit={handleAtivarConta} className="mt-7 space-y-4">
+                    <div className="space-y-1.5">
+                      <Label
+                        htmlFor="email-conf"
+                        className="text-xs sm:text-sm font-medium text-slate-700"
+                      >
+                        E-mail cadastrado <span className="text-red-500">*</span>
+                      </Label>
+                      <Input
+                        id="email-conf"
+                        type="email"
+                        required
+                        autoComplete="email"
+                        placeholder="seu.email@empresa.com.br"
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        className="h-12 rounded-xl border-slate-200/90 bg-white text-base sm:text-sm shadow-[0_1px_2px_rgba(11,18,33,0.03)]"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <Label
+                        htmlFor="codigo-conf"
+                        className="text-xs sm:text-sm font-medium text-slate-700"
+                      >
+                        Código de 6 dígitos ou link <span className="text-red-500">*</span>
+                      </Label>
+                      <Input
+                        id="codigo-conf"
+                        type="text"
+                        required
+                        placeholder="Cole o link do e-mail ou digite os 6 dígitos"
+                        value={codigoAtivacao}
+                        onChange={(e) => setCodigoAtivacao(e.target.value)}
+                        className="h-12 rounded-xl border-slate-200/90 bg-white font-mono text-xs sm:text-sm shadow-[0_1px_2px_rgba(11,18,33,0.03)]"
+                      />
+                    </div>
+
+                    <Button
+                      type="submit"
+                      size="lg"
+                      disabled={carregando}
+                      className="h-12 w-full rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-semibold text-sm sm:text-[15px] shadow-xs cursor-pointer"
+                    >
+                      {carregando ? (
+                        <span className="inline-flex items-center gap-2">
+                          <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                          <span>Validando ativação...</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-2">
+                          <CheckCircle2 className="size-4" aria-hidden="true" />
+                          <span>Confirmar e entrar</span>
+                        </span>
+                      )}
+                    </Button>
+
+                    <div className="pt-1 flex items-center justify-between gap-3 text-xs sm:text-sm">
+                      <button
+                        type="button"
+                        onClick={() => setModo("login")}
+                        className="inline-flex min-h-[44px] items-center gap-1.5 font-medium text-slate-600 hover:text-[#0B1221] cursor-pointer"
+                      >
+                        <ArrowLeft className="size-4" aria-hidden="true" />
+                        <span>Voltar ao login</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleReenviarConfirmacao}
+                        disabled={carregando}
+                        className="min-h-[44px] font-semibold text-[#1D4ED8] hover:underline cursor-pointer"
+                      >
+                        Reenviar confirmação
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              )}
+            </section>
+
+            {/* RIGHT COLUMN: Exact Same Mascot Stage as Landing Page (Top on Mobile, Right 6 cols on Desktop) */}
+            <aside className="order-1 lg:order-2 flex flex-col justify-between lg:col-span-6 w-full">
+              <div
+                className={cn(
+                  "relative w-full",
+                  modo === "cadastro"
+                    ? "aspect-[16/9] max-h-[210px] sm:max-h-[250px] lg:aspect-auto lg:h-[480px] lg:max-h-none"
+                    : "aspect-[4/3] max-h-[260px] sm:max-h-[320px] lg:aspect-auto lg:h-[500px] lg:max-h-none",
+                )}
+              >
+                <JaMascotScene
+                  gestureMode={mascotGesture}
+                  onToggleGesture={handleToggleMascotGesture}
+                />
+              </div>
+
+              {/* Minimal Hairline Gesture Controls — Exact Match with Landing Page */}
+              <div className="mt-3 hidden lg:flex items-center justify-between border-t border-slate-200/80 pt-4">
+                <div
+                  role="tablist"
+                  aria-label="Gestos do mascote 3D"
+                  className="flex flex-wrap items-center gap-1.5"
                 >
-                  {carregando ? (
-                    <span className="inline-flex items-center gap-2">
-                      <Loader2 className="size-4 animate-spin" />
-                      <span>Validando ativação...</span>
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-2">
-                      <CheckCircle2 className="size-4" />
-                      <span>Confirmar e entrar</span>
-                    </span>
-                  )}
-                </Button>
-
-                <div className="pt-2 flex items-center justify-between text-xs text-slate-500">
-                  <button
-                    type="button"
-                    onClick={() => setModo("login")}
-                    className="inline-flex items-center gap-1 hover:text-slate-800 dark:hover:text-slate-200"
-                  >
-                    <ArrowLeft className="size-3.5" />
-                    <span>Voltar ao login</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleReenviarConfirmacao}
-                    disabled={carregando}
-                    className="text-blue-600 hover:underline font-medium"
-                  >
-                    Reenviar confirmação
-                  </button>
+                  {(
+                    [
+                      { id: "auto", label: "Automático" },
+                      { id: "wave", label: "Tchauzinho" },
+                      { id: "thumbsUp", label: "Joia" },
+                    ] as const
+                  ).map((item) => {
+                    const isSelected = mascotGesture === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={isSelected}
+                        onClick={() => setMascotGesture(item.id)}
+                        className={`h-9 rounded-md px-3.5 text-xs font-medium transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
+                          isSelected
+                            ? "bg-[#0B1221] text-white"
+                            : "text-slate-600 hover:bg-slate-200/60 hover:text-[#0B1221]"
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
                 </div>
-              </form>
-            </div>
-          )}
-        </div>
+
+                <span className="text-xs text-slate-400 whitespace-nowrap">
+                  Portaria MTE 671/2021 · LGPD
+                </span>
+              </div>
+            </aside>
+          </div>
+        </main>
       </div>
 
-      {/* Rodapé Institucional e Legal */}
-      <footer className="mt-8 text-center text-xs text-slate-500 space-y-2 max-w-xl mx-auto">
-        <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[11px]">
-          <Link to="/privacidade" className="hover:text-blue-600 underline transition-colors">
-            Política de Privacidade (LGPD)
-          </Link>
-          <span>•</span>
-          <Link to="/termos" className="hover:text-blue-600 underline transition-colors">
-            Termos de Uso
-          </Link>
-          <span>•</span>
-          <Link to="/reembolso" className="hover:text-blue-600 underline transition-colors">
-            Política de Reembolso (CDC)
-          </Link>
-          <span>•</span>
-          <Link
-            to="/solicitar-exclusao"
-            className="hover:text-blue-600 underline transition-colors"
-          >
-            Portal do Titular (Art. 18 LGPD)
-          </Link>
-          <span>•</span>
-          <button
-            type="button"
-            onClick={() => {
-              if (typeof window !== "undefined") {
-                window.dispatchEvent(new CustomEvent("ja:abrir_preferencias_cookies"));
-              }
-            }}
-            className="text-blue-600 hover:underline cursor-pointer"
-          >
-            Preferências de Cookies
-          </button>
+      {/* Institutional Legal Footer — Quiet Single-Band */}
+      <footer className="border-t border-slate-200/80 bg-white py-6 px-5 sm:px-6 lg:px-10 text-xs text-slate-500">
+        <div className="mx-auto max-w-7xl flex flex-col sm:flex-row items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[11px]">
+            <Link to="/privacidade" className="hover:text-[#0B1221] hover:underline">
+              Política de Privacidade (LGPD)
+            </Link>
+            <span aria-hidden="true">·</span>
+            <Link to="/termos" className="hover:text-[#0B1221] hover:underline">
+              Termos de Uso
+            </Link>
+            <span aria-hidden="true">·</span>
+            <Link to="/reembolso" className="hover:text-[#0B1221] hover:underline">
+              Reembolso (CDC)
+            </Link>
+            <span aria-hidden="true">·</span>
+            <Link to="/solicitar-exclusao" className="hover:text-[#0B1221] hover:underline">
+              Portal do Titular
+            </Link>
+            <span aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={() => {
+                if (typeof window !== "undefined") {
+                  window.dispatchEvent(new CustomEvent("ja:abrir_preferencias_cookies"));
+                }
+              }}
+              className="text-[#1D4ED8] hover:underline cursor-pointer"
+            >
+              Cookies
+            </button>
+          </div>
+          <p className="text-[11px] text-slate-400">
+            <a
+              href="https://www.swali.com.br/"
+              target="_blank"
+              rel="noreferrer"
+              className="font-medium text-slate-600 hover:text-[#1D4ED8] hover:underline"
+            >
+              Swali Tecnologia LTDA
+            </a>{" "}
+            · CNPJ 54.321.987/0001-20
+          </p>
         </div>
-        <p className="text-[11px] text-slate-400">
-          Já é um produto corporativo oficial desenvolvido e operado pela{" "}
-          <a
-            href="https://www.swali.com.br/"
-            target="_blank"
-            rel="noreferrer"
-            className="font-semibold text-slate-600 dark:text-slate-300 underline hover:text-blue-600 transition-colors"
-          >
-            Swali Tecnologia LTDA (CNPJ 54.321.987/0001-20)
-          </a>
-        </p>
       </footer>
     </div>
   );
