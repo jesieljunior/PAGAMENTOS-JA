@@ -319,6 +319,11 @@ AS $$
 DECLARE
   v_fatura RECORD;
 BEGIN
+  -- Apenas service_role ou equipe de plataforma autorizada pode liquidar faturas SaaS
+  IF auth.role() IS NOT NULL AND auth.role() <> 'service_role' AND NOT public.eh_equipe_plataforma() THEN
+    RAISE EXCEPTION 'Acesso negado: apenas o backend de liquidação (service_role) ou equipe de plataforma pode liquidar faturas de planos.';
+  END IF;
+
   SELECT id, empresa_id, assinatura_id, plano_id, status, total
   INTO v_fatura
   FROM public.faturas_plataforma
@@ -333,6 +338,11 @@ BEGIN
     RETURN jsonb_build_object('ok', true, 'ja_paga', true, 'fatura_id', _fatura_id);
   END IF;
 
+  -- Validação de valor recebido
+  IF _valor IS NOT NULL AND _valor < v_fatura.total THEN
+    RETURN jsonb_build_object('ok', false, 'erro', 'Valor recebido inferior ao total exigido pela fatura.');
+  END IF;
+
   UPDATE public.faturas_plataforma
   SET status = 'pago',
       referencia_provedor = COALESCE(_parceiro_id, referencia_provedor),
@@ -341,15 +351,17 @@ BEGIN
       atualizado_em = now()
   WHERE id = _fatura_id;
 
-  -- Ativa a assinatura vinculada
+  -- Ativa a assinatura vinculada e sincroniza o plano
   IF v_fatura.assinatura_id IS NOT NULL THEN
     UPDATE public.assinaturas
     SET status = 'ativa',
+        plano_id = COALESCE(v_fatura.plano_id, plano_id),
         atualizado_em = now()
     WHERE id = v_fatura.assinatura_id;
   ELSE
     UPDATE public.assinaturas
     SET status = 'ativa',
+        plano_id = COALESCE(v_fatura.plano_id, plano_id),
         atualizado_em = now()
     WHERE empresa_id = v_fatura.empresa_id;
   END IF;
@@ -390,12 +402,12 @@ $$;
 REVOKE ALL ON FUNCTION public.iniciar_processamento_pagamento_pix(uuid) FROM public, anon;
 REVOKE ALL ON FUNCTION public.efetivar_pagamento_pix_db(uuid, uuid, text, text, timestamptz, text, text, text) FROM public, anon;
 REVOKE ALL ON FUNCTION public.reverter_transferencia_pagamento_pix(uuid, text, text, text) FROM public, anon;
-REVOKE ALL ON FUNCTION public.liquidar_fatura_plataforma_asaas(uuid, text, numeric) FROM public, anon;
+REVOKE ALL ON FUNCTION public.liquidar_fatura_plataforma_asaas(uuid, text, numeric) FROM public, anon, authenticated;
 
 GRANT EXECUTE ON FUNCTION public.iniciar_processamento_pagamento_pix(uuid) TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.efetivar_pagamento_pix_db(uuid, uuid, text, text, timestamptz, text, text, text) TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.reverter_transferencia_pagamento_pix(uuid, text, text, text) TO authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.liquidar_fatura_plataforma_asaas(uuid, text, numeric) TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.liquidar_fatura_plataforma_asaas(uuid, text, numeric) TO service_role;
 
 -- 7. Expansão de status da assinatura para suportar 'pendente' e 'aguardando_pagamento'
 ALTER TABLE public.assinaturas DROP CONSTRAINT IF EXISTS assinaturas_status_check;

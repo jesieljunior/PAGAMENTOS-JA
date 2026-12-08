@@ -149,12 +149,13 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               status: string;
               total: number;
               empresa_id: string;
+              referencia_provedor?: string | null;
             } | null = null;
 
             if (faturaIdRef) {
               const { data: f } = await supabaseAdmin
                 .from("faturas_plataforma")
-                .select("id, status, total, empresa_id")
+                .select("id, status, total, empresa_id, referencia_provedor")
                 .eq("id", faturaIdRef)
                 .maybeSingle();
               if (f) faturaPlataforma = f;
@@ -163,10 +164,43 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
             if (!faturaPlataforma && parceiroId) {
               const { data: f } = await supabaseAdmin
                 .from("faturas_plataforma")
-                .select("id, status, total, empresa_id")
+                .select("id, status, total, empresa_id, referencia_provedor")
                 .eq("referencia_provedor", parceiroId)
                 .maybeSingle();
               if (f) faturaPlataforma = f;
+            }
+
+            // Tratamento de pagamentos duplicados para a mesma fatura
+            if (
+              faturaPlataforma &&
+              (faturaPlataforma.status === "pago" || faturaPlataforma.status === "paga")
+            ) {
+              if (
+                faturaPlataforma.referencia_provedor &&
+                parceiroId &&
+                faturaPlataforma.referencia_provedor !== parceiroId
+              ) {
+                console.warn(
+                  `[webhook asaas] ALERTA: Cobrança duplicada detectada para a fatura ${faturaPlataforma.id}. Original: ${faturaPlataforma.referencia_provedor}, Nova: ${parceiroId}`,
+                );
+                await supabaseAdmin.from("logs_auditoria").insert({
+                  empresa_id: faturaPlataforma.empresa_id,
+                  ator_id: "00000000-0000-0000-0000-000000000000",
+                  ator_contexto: "sistema",
+                  acao: "fatura_plataforma_pagamento_duplicado_alerta",
+                  recurso_tipo: "fatura_plataforma",
+                  recurso_id: faturaPlataforma.id,
+                  resultado: "alerta",
+                  detalhes: {
+                    fatura_id: faturaPlataforma.id,
+                    cobranca_original_id: faturaPlataforma.referencia_provedor,
+                    cobranca_duplicada_id: parceiroId,
+                    valor_recebido: corpo.payment?.value,
+                    evento,
+                  },
+                });
+              }
+              return new Response("ok", { status: 200 });
             }
 
             if (
@@ -174,44 +208,83 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               faturaPlataforma.status !== "pago" &&
               faturaPlataforma.status !== "paga"
             ) {
-              let liquidadaRpc = false;
-              try {
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                const { data: resRpc, error: errRpc } = await (supabaseAdmin.rpc as any)(
-                  "liquidar_fatura_plataforma_asaas",
-                  {
-                    _fatura_id: faturaPlataforma.id,
-                    _parceiro_id: parceiroId,
-                    _valor: corpo.payment?.value ?? faturaPlataforma.total,
-                  },
-                );
-                if (!errRpc && resRpc && (resRpc as { ok?: boolean }).ok) {
-                  liquidadaRpc = true;
+              // Confirmação de segurança diretamente com a API oficial do Asaas
+              let cobrancaConfirmada = true;
+              let valorConfirmado = corpo.payment?.value ?? faturaPlataforma.total;
+
+              if (parceiroId) {
+                try {
+                  const { obterCobrancaAsaas } = await import("@/lib/asaas.server");
+                  const cobrancaOficial = await obterCobrancaAsaas(parceiroId);
+                  if (cobrancaOficial) {
+                    const statusValidos = new Set(["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"]);
+                    if (!statusValidos.has(cobrancaOficial.status)) {
+                      console.warn(
+                        `[webhook asaas] Cobrança ${parceiroId} não está em estado pago no Asaas (${cobrancaOficial.status}).`,
+                      );
+                      cobrancaConfirmada = false;
+                    }
+                    if (
+                      cobrancaOficial.externalReference &&
+                      cobrancaOficial.externalReference !== faturaPlataforma.id
+                    ) {
+                      console.error(
+                        `[webhook asaas] Discrepância de referência externa: cobrança ${parceiroId} referencia ${cobrancaOficial.externalReference}, mas fatura no banco é ${faturaPlataforma.id}`,
+                      );
+                      cobrancaConfirmada = false;
+                    }
+                    if (cobrancaOficial.value != null) {
+                      valorConfirmado = cobrancaOficial.value;
+                    }
+                  }
+                } catch (errApi) {
+                  console.warn(
+                    "[webhook asaas] Não foi possível consultar API Asaas diretamente:",
+                    errApi,
+                  );
                 }
-              } catch {
-                liquidadaRpc = false;
               }
 
-              if (!liquidadaRpc) {
-                const agora = new Date().toISOString();
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                await (supabaseAdmin.from("faturas_plataforma") as any)
-                  .update({
-                    status: "pago",
-                    referencia_provedor: parceiroId,
-                    provedor: "asaas",
-                    pago_em: agora,
-                    atualizado_em: agora,
-                  })
-                  .eq("id", faturaPlataforma.id);
+              if (cobrancaConfirmada) {
+                let liquidadaRpc = false;
+                try {
+                  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                  const { data: resRpc, error: errRpc } = await (supabaseAdmin.rpc as any)(
+                    "liquidar_fatura_plataforma_asaas",
+                    {
+                      _fatura_id: faturaPlataforma.id,
+                      _parceiro_id: parceiroId,
+                      _valor: valorConfirmado,
+                    },
+                  );
+                  if (!errRpc && resRpc && (resRpc as { ok?: boolean }).ok) {
+                    liquidadaRpc = true;
+                  }
+                } catch {
+                  liquidadaRpc = false;
+                }
 
-                await supabaseAdmin
-                  .from("assinaturas")
-                  .update({
-                    status: "ativa",
-                    atualizado_em: agora,
-                  })
-                  .eq("empresa_id", faturaPlataforma.empresa_id);
+                if (!liquidadaRpc) {
+                  const agora = new Date().toISOString();
+                  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                  await (supabaseAdmin.from("faturas_plataforma") as any)
+                    .update({
+                      status: "pago",
+                      referencia_provedor: parceiroId,
+                      provedor: "asaas",
+                      pago_em: agora,
+                      atualizado_em: agora,
+                    })
+                    .eq("id", faturaPlataforma.id);
+
+                  await supabaseAdmin
+                    .from("assinaturas")
+                    .update({
+                      status: "ativa",
+                      atualizado_em: agora,
+                    })
+                    .eq("empresa_id", faturaPlataforma.empresa_id);
+                }
               }
             }
           }

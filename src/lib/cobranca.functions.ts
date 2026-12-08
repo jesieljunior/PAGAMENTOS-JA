@@ -430,44 +430,75 @@ export const selecionarPlanoEmpresa = createServerFn({ method: "POST" })
       atualizado_em: new Date().toISOString(),
     };
 
+    let assinaturaIdFinal: string | null = null;
+
     if (assinaturaExistente) {
+      let atualizou = false;
       const { error: erroUpdate } = await client
         .from("assinaturas")
         .update(patchAssinatura)
         .eq("id", assinaturaExistente.id);
 
-      if (erroUpdate && admin) {
-        try {
-          const { error: erroAdmin } = await admin
-            .from("assinaturas")
-            .update(patchAssinatura)
-            .eq("id", assinaturaExistente.id);
-          if (erroAdmin) throw new Error(erroAdmin.message);
-        } catch {
-          // prossegue
+      if (!erroUpdate) {
+        atualizou = true;
+      } else if (admin) {
+        const { error: erroAdmin } = await admin
+          .from("assinaturas")
+          .update(patchAssinatura)
+          .eq("id", assinaturaExistente.id);
+        if (!erroAdmin) {
+          atualizou = true;
         }
       }
-    } else {
-      const { error: erroInsert } = await client.from("assinaturas").insert({
-        empresa_id: empresaId,
-        plano_id: plano.id,
-        status: ehGratuito ? "trial" : "pendente",
-        trial_ate: trialAte,
-      });
 
-      if (erroInsert && admin) {
-        try {
-          const { error: erroAdmin } = await admin.from("assinaturas").insert({
+      if (!atualizou) {
+        throw new Error(
+          "Não foi possível atualizar a assinatura para o novo plano. Operação cancelada por segurança.",
+        );
+      }
+      assinaturaIdFinal = assinaturaExistente.id;
+    } else {
+      let novaAssinatura: {
+        id: string;
+        plano_id: string | null;
+        status: string;
+      } | null = null;
+
+      const { data: dataInsert, error: erroInsert } = await client
+        .from("assinaturas")
+        .insert({
+          empresa_id: empresaId,
+          plano_id: plano.id,
+          status: ehGratuito ? "trial" : "pendente",
+          trial_ate: trialAte,
+        })
+        .select("id, plano_id, status")
+        .maybeSingle();
+
+      if (dataInsert) {
+        novaAssinatura = dataInsert;
+      } else if (erroInsert && admin) {
+        const { data: dataAdmin } = await admin
+          .from("assinaturas")
+          .insert({
             empresa_id: empresaId,
             plano_id: plano.id,
             status: ehGratuito ? "trial" : "pendente",
             trial_ate: trialAte,
-          });
-          if (erroAdmin) throw new Error(erroAdmin.message);
-        } catch {
-          // prossegue
+          })
+          .select("id, plano_id, status")
+          .maybeSingle();
+        if (dataAdmin) {
+          novaAssinatura = dataAdmin;
         }
       }
+
+      if (!novaAssinatura?.id) {
+        throw new Error(
+          "Não foi possível registrar a assinatura para o plano selecionado. Operação cancelada por segurança.",
+        );
+      }
+      assinaturaIdFinal = novaAssinatura.id;
     }
 
     // Abre novo ciclo com o plano escolhido
@@ -531,7 +562,7 @@ export const selecionarPlanoEmpresa = createServerFn({ method: "POST" })
           .insert({
             id: faturaId,
             empresa_id: empresaId,
-            assinatura_id: assinaturaExistente?.id ?? null,
+            assinatura_id: assinaturaIdFinal,
             plano_id: plano.id,
             plano_nome: plano.nome,
             ciclo_inicio: agoraIso,
@@ -557,7 +588,7 @@ export const selecionarPlanoEmpresa = createServerFn({ method: "POST" })
             await admin.from("faturas_plataforma").insert({
               id: faturaId,
               empresa_id: empresaId,
-              assinatura_id: assinaturaExistente?.id ?? null,
+              assinatura_id: assinaturaIdFinal,
               plano_id: plano.id,
               plano_nome: plano.nome,
               ciclo_inicio: agoraIso,
