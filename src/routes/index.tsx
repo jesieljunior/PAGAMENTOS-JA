@@ -1,17 +1,9 @@
 import { createFileRoute, Link, redirect, useNavigate } from "@tanstack/react-router";
-import {
-  ArrowRight,
-  CalendarDays,
-  ExternalLink,
-  QrCode,
-  ShieldCheck,
-  Sparkles,
-  Users2,
-  Wallet,
-} from "lucide-react";
-import { useEffect } from "react";
+import { ArrowRight, ArrowUpRight } from "lucide-react";
+import { useEffect, useState } from "react";
 
-import { Button } from "@/components/ui/button";
+import { JaMascotScene, type MascotGestureMode } from "@/components/ja-mascot-scene";
+import { LandingMobileApp } from "@/components/landing-mobile-app";
 import { supabase } from "@/integrations/supabase/client";
 
 export const Route = createFileRoute("/")({
@@ -26,20 +18,20 @@ export const Route = createFileRoute("/")({
   },
   head: () => ({
     meta: [
-      { title: "Já — Gestão de Equipes e Pagamentos por Swali" },
+      { title: "Já — Plataforma Corporativa de Gestão Operacional e Pagamentos | Swali" },
       {
         name: "description",
         content:
-          "SaaS corporativo B2B desenvolvido pela Swali para agências de eventos e produtoras: escalas, ponto por QR Code com selfie e GPS e Pix direto ao freelancer.",
+          "Infraestrutura corporativa desenvolvida pela Swali Tecnologia para coordenação de equipes, auditoria de presença digital e fechamento financeiro integrado.",
       },
       {
         property: "og:title",
-        content: "Já — Do primeiro convite ao Pix do freelancer, tudo no mesmo fluxo",
+        content: "Já — Operações de campo, presença e pagamentos em um único sistema",
       },
       {
         property: "og:description",
         content:
-          "Plataforma B2B para controle operacional de eventos, folha de ponto digital por QR Code com selfie e GPS, e fechamento financeiro com Pix em lote.",
+          "Plataforma corporativa da Swali para planejamento de escalas, controle de presença auditável e liquidação financeira centralizada.",
       },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
@@ -48,32 +40,83 @@ export const Route = createFileRoute("/")({
   component: Landing,
 });
 
-const RECURSOS = [
+const CAMADAS_ARQUITETURA: Array<{
+  indice: 0 | 1 | 2;
+  numero: string;
+  rotulo: string;
+  titulo: string;
+  resumoCurto: string;
+  descricao: string;
+}> = [
   {
-    icone: CalendarDays,
-    iconeGradiente: "from-cyan-400 to-blue-500",
-    titulo: "Evento e escala integrada",
+    indice: 0,
+    numero: "01",
+    rotulo: "Operação",
+    titulo: "Coordenação de Escalas e Equipes",
+    resumoCurto: "Alocação de turnos, supervisão em campo e controle de cobertura.",
     descricao:
-      "Monte equipes com supervisão, escale freelancers por diária ou por hora e controle confirmações em tempo real.",
+      "Estruture frentes operacionais, organize supervisores e acompanhe confirmações em tempo real sem depender de planilhas ou controles paralelos.",
   },
   {
-    icone: QrCode,
-    iconeGradiente: "from-blue-500 to-indigo-600",
-    titulo: "Folha de ponto digital intuitiva",
+    indice: 1,
+    numero: "02",
+    rotulo: "Presença",
+    titulo: "Auditoria de Presença Digital",
+    resumoCurto: "Registro móvel com QR Code dinâmico, geolocalização e evidência fotográfica.",
     descricao:
-      "Registro no celular por QR Code com selfie, localização GPS e validação para supervisores em campo.",
+      "Validação de entrada e saída diretamente no local da operação com trilha auditável e conformidade estrutural à Portaria MTE 671/2021.",
   },
   {
-    icone: Wallet,
-    iconeGradiente: "from-rose-500 to-amber-500",
-    titulo: "Fechamento ágil e Pix direto",
+    indice: 2,
+    numero: "03",
+    rotulo: "Tesouraria",
+    titulo: "Fechamento e Liquidação Financeira",
+    resumoCurto: "Apuração automática de jornadas aprovadas e repasse em lote via Pix.",
     descricao:
-      "Horas líquidas apuradas das batidas aprovadas, sem duplicidade, com quitação na chave Pix cadastrada.",
+      "Consolidação líquida sem duplicidades, controle de saldo operacional e liquidação financeira com comprovante rastreável por operação.",
   },
 ];
 
+const PILARES_INSTITUCIONAIS = [
+  {
+    titulo: "Portaria MTE 671/2021",
+    subtitulo: "Registro digital com rastreabilidade operacional",
+  },
+  {
+    titulo: "LGPD · Lei 13.709/18",
+    subtitulo: "Governança, consentimento e retenção configurável",
+  },
+  {
+    titulo: "Múltiplos Regimes",
+    subtitulo: "Equipes efetivas (CLT) e prestadores sob demanda",
+  },
+  {
+    titulo: "Conciliação Pix",
+    subtitulo: "Fechamento contábil com liquidação auditada",
+  },
+];
+
+function useIsMobileViewport(): boolean {
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia("(max-width: 767px)").matches : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mediaQuery = window.matchMedia("(max-width: 767px)");
+    const handleChange = (event: MediaQueryListEvent) => setIsMobile(event.matches);
+    setIsMobile(mediaQuery.matches);
+    mediaQuery.addEventListener("change", handleChange);
+    return () => mediaQuery.removeEventListener("change", handleChange);
+  }, []);
+
+  return isMobile;
+}
+
 function Landing() {
   const navigate = useNavigate();
+  const isMobile = useIsMobileViewport();
+  const [gestureMode, setGestureMode] = useState<MascotGestureMode>("auto");
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => {
@@ -91,218 +134,305 @@ function Landing() {
     return () => authListener.subscription.unsubscribe();
   }, [navigate]);
 
+  const handleToggleMascotGesture = () => {
+    setGestureMode((prev) => (prev === "thumbsUp" ? "wave" : "thumbsUp"));
+  };
+
+  if (isMobile) {
+    return (
+      <LandingMobileApp
+        camadas={CAMADAS_ARQUITETURA}
+        pilares={PILARES_INSTITUCIONAIS}
+        gestureMode={gestureMode}
+        onChangeGesture={setGestureMode}
+        onToggleGesture={handleToggleMascotGesture}
+      />
+    );
+  }
+
   return (
-    <div className="min-h-screen bg-gradient-to-b from-sky-50/70 via-slate-50/50 to-white text-slate-900 flex flex-col justify-between selection:bg-blue-100 selection:text-blue-900">
+    <div className="min-h-screen bg-[#F7F8FA] text-[#0B1221] font-sans flex flex-col justify-between selection:bg-blue-100 selection:text-blue-950">
       <div>
-        {/* Navigation Bar */}
-        <header className="border-b border-slate-200/70 bg-white/80 backdrop-blur-md sticky top-0 z-30">
-          <div className="mx-auto flex max-w-6xl items-center justify-between px-4 sm:px-6 py-3.5">
-            {/* Brand Logo & Swali Badge */}
-            <div className="flex items-center gap-3">
-              <span className="text-2xl font-black tracking-tight text-slate-950">Já</span>
+        {/* Top Bar — Strict 3-Zone Contract */}
+        <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-[#F7F8FA]/95">
+          <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-8 px-6 lg:px-10">
+            {/* Zone 1: Single-element display wordmark */}
+            <Link
+              to="/"
+              className="font-display text-2xl font-extrabold tracking-tight text-[#0B1221] whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 rounded-sm"
+            >
+              Já
+            </Link>
+
+            {/* Zone 2: Clean single-line navigation links */}
+            <nav
+              aria-label="Navegação principal"
+              className="hidden md:flex items-center gap-8 text-sm font-medium text-slate-600"
+            >
+              <a
+                href="#arquitetura"
+                className="hover:text-[#0B1221] transition-colors whitespace-nowrap shrink-0"
+              >
+                Arquitetura
+              </a>
+              <a
+                href="#capacidades"
+                className="hover:text-[#0B1221] transition-colors whitespace-nowrap shrink-0"
+              >
+                Capacidades
+              </a>
+              <a
+                href="#governanca"
+                className="hover:text-[#0B1221] transition-colors whitespace-nowrap shrink-0"
+              >
+                Governança
+              </a>
               <a
                 href="https://www.swali.com.br/"
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-full border border-blue-200 bg-blue-50/70 px-3 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100/70 hover:border-blue-300 transition-colors shadow-2xs"
-                title="Conheça a Swali — Empresa desenvolvedora"
+                className="hover:text-[#0B1221] transition-colors whitespace-nowrap shrink-0"
               >
-                <Sparkles className="size-3 text-blue-600" />
-                <span>Um produto Swali</span>
-                <ExternalLink className="size-2.5 opacity-60" />
+                Swali
               </a>
-            </div>
+            </nav>
 
-            {/* Top Navigation Links & Actions */}
-            <div className="flex items-center gap-2">
-              <Button
-                asChild
-                size="sm"
-                variant="outline"
-                className="hidden sm:inline-flex border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium px-3.5 h-9 shadow-2xs text-xs"
+            {/* Zone 3: Single primary action */}
+            <div className="shrink-0">
+              <Link
+                to="/auth"
+                className="inline-flex h-10 items-center justify-center rounded-lg bg-[#0B1221] px-5 text-sm font-medium text-white transition-colors duration-150 hover:bg-[#1E293B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 focus-visible:ring-offset-2 whitespace-nowrap shrink-0"
               >
-                <a href="https://www.swali.com.br/" target="_blank" rel="noreferrer">
-                  Sobre a Swali
-                </a>
-              </Button>
-              <Button
-                asChild
-                size="sm"
-                className="bg-blue-600 hover:bg-blue-700 text-white font-semibold px-3.5 sm:px-4.5 h-9 rounded-lg text-xs sm:text-sm shadow-xs"
-              >
-                <Link to="/auth">Entrar</Link>
-              </Button>
+                Acessar plataforma
+              </Link>
             </div>
           </div>
         </header>
 
-        {/* Hero Section */}
-        <main
-          id="conteudo-principal"
-          className="mx-auto max-w-6xl px-4 sm:px-6 pt-8 pb-14 lg:pt-14 lg:pb-20"
-        >
-          <div className="grid lg:grid-cols-12 gap-8 lg:gap-8 items-center">
-            {/* Left Content */}
-            <div className="lg:col-span-7">
-              {/* Category Badge */}
-              <div className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-slate-100/90 px-3 py-1 text-xs font-medium text-slate-700 shadow-2xs mb-4 sm:mb-6">
-                <ShieldCheck className="size-3.5 text-blue-600" />
-                <span>SaaS B2B para Agências de Eventos e Produtoras</span>
-              </div>
+        <main id="conteudo-principal">
+          {/* Hero Section — Editorial Statement + Interactive 3D Architectural Centerpiece */}
+          <section
+            id="arquitetura"
+            className="mx-auto max-w-7xl px-6 pt-12 pb-16 lg:px-10 lg:pt-16 lg:pb-24"
+          >
+            <div className="grid items-stretch gap-10 lg:grid-cols-12 lg:gap-12">
+              {/* Left Column: Clean Institutional Copy (Zero Text Boxes) */}
+              <div className="flex flex-col justify-center lg:col-span-6">
+                <div className="flex items-center gap-2.5 text-xs font-medium tracking-wide text-slate-500">
+                  <span className="text-[#1D4ED8] font-semibold">Swali Tecnologia</span>
+                  <span aria-hidden="true">·</span>
+                  <span>Infraestrutura Corporativa</span>
+                </div>
 
-              {/* Headline */}
-              <h1 className="text-3xl sm:text-5xl lg:text-[3.25rem] font-extrabold tracking-tight text-slate-950 leading-[1.15] sm:leading-[1.12]">
-                Do primeiro convite ao Pix do freelancer, tudo no mesmo fluxo.
-              </h1>
+                <h1 className="mt-6 font-display text-[clamp(2.25rem,4.1vw,3.65rem)] font-bold leading-[1.08] tracking-[-0.03em] text-[#0B1221] text-balance">
+                  Operações de campo, presença e pagamentos em um único sistema.
+                </h1>
 
-              {/* Description */}
-              <p className="mt-4 sm:mt-6 text-sm sm:text-lg text-slate-600 leading-relaxed max-w-2xl">
-                O <strong>Já — Gestão de Equipes e Pagamentos</strong> é a plataforma operacional
-                desenvolvida pela{" "}
-                <a
-                  href="https://www.swali.com.br/"
-                  target="_blank"
-                  rel="noreferrer"
-                  className="text-slate-900 underline decoration-blue-500 font-semibold hover:text-blue-600 transition-colors"
-                >
-                  Swali
-                </a>{" "}
-                para eliminar planilhas e mensagens soltas: monte escalas, colete pontos pelo
-                celular e faça o fechamento financeiro com segurança jurídica e auditoria.
-              </p>
+                <p className="mt-6 max-w-xl text-base sm:text-lg leading-[1.65] text-slate-600">
+                  A plataforma corporativa da Swali para organizações que exigem rigor no
+                  planejamento de escalas, auditoria de jornadas e liquidação financeira com
+                  segurança jurídica.
+                </p>
 
-              {/* Call to Actions */}
-              <div className="mt-6 sm:mt-8 flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-                <Button
-                  asChild
-                  size="lg"
-                  className="bg-blue-600 hover:bg-blue-700 text-white font-semibold px-6.5 h-12 rounded-xl shadow-md hover:shadow-lg transition-all w-full sm:w-auto justify-center"
-                >
-                  <Link to="/auth" className="inline-flex items-center justify-center gap-2">
-                    <span>Acessar agora</span>
-                    <ArrowRight className="size-4" />
+                <div className="mt-10 flex flex-wrap items-center gap-6">
+                  <Link
+                    to="/auth"
+                    className="inline-flex h-12 items-center justify-center gap-2.5 rounded-lg bg-[#1D4ED8] px-7 text-sm font-semibold text-white transition-colors duration-150 hover:bg-[#1E40AF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 focus-visible:ring-offset-2 whitespace-nowrap shrink-0"
+                  >
+                    <span>Acessar plataforma</span>
+                    <ArrowRight className="size-4" aria-hidden="true" />
                   </Link>
-                </Button>
-                <Button
-                  asChild
-                  size="lg"
-                  variant="outline"
-                  className="border-slate-200 bg-white/90 hover:bg-slate-100 text-slate-800 font-medium px-6 h-12 rounded-xl shadow-2xs w-full sm:w-auto justify-center"
-                >
+
                   <a
                     href="https://www.swali.com.br/"
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex items-center justify-center gap-2"
+                    className="inline-flex h-12 items-center gap-1.5 text-sm font-medium text-slate-700 transition-colors hover:text-[#0B1221] underline-offset-4 hover:underline whitespace-nowrap shrink-0"
                   >
-                    <span>Conhecer soluções Swali</span>
-                    <ExternalLink className="size-3.5 text-slate-400" />
+                    <span>Conhecer a Swali</span>
+                    <ArrowUpRight className="size-4 text-slate-400" aria-hidden="true" />
                   </a>
-                </Button>
-              </div>
-            </div>
-
-            {/* Right Hero Visual Mockups */}
-            <div className="lg:col-span-5 relative flex items-center justify-center">
-              <div className="relative w-full max-w-[520px] lg:max-w-none">
-                <img
-                  src="/assets/aistudio/hero-mockup.webp"
-                  alt="Demonstração visual da plataforma Já: escalas de eventos, ponto móvel com selfie e QR Code, e confirmação de Pix enviado"
-                  className="w-full h-auto object-contain drop-shadow-2xl rounded-2xl"
-                  loading="eager"
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Features Grid (3 Cards) */}
-          <div className="mt-16 grid gap-6 sm:grid-cols-3">
-            {RECURSOS.map((r) => (
-              <section
-                key={r.titulo}
-                className="rounded-2xl border border-slate-200/80 bg-white p-6.5 shadow-sm hover:shadow-md hover:border-blue-200 transition-all flex flex-col justify-between"
-              >
-                <div>
-                  <div
-                    className={`inline-flex size-11 items-center justify-center rounded-xl bg-gradient-to-br ${r.iconeGradiente} text-white shadow-xs`}
-                  >
-                    <r.icone className="size-5.5" aria-hidden />
-                  </div>
-                  <h2 className="mt-4.5 text-lg font-bold text-slate-900 tracking-tight">
-                    {r.titulo}
-                  </h2>
-                  <p className="mt-2 text-sm text-slate-600 leading-relaxed">{r.descricao}</p>
                 </div>
-              </section>
-            ))}
-          </div>
-
-          {/* Bottom Banner Highlight */}
-          <div className="mt-12 rounded-2xl border border-slate-200/90 bg-slate-100/70 p-5 sm:p-6 flex flex-col sm:flex-row items-center justify-between gap-4 shadow-2xs">
-            <div className="flex items-center gap-3.5">
-              <div className="size-11 rounded-full bg-blue-100/90 flex items-center justify-center text-blue-700 shrink-0">
-                <Users2 className="size-5.5" />
               </div>
-              <div>
-                <p className="text-sm sm:text-base font-bold text-slate-900">
-                  Projetado para equipes de alto volume
-                </p>
-                <p className="text-xs sm:text-sm text-slate-600 mt-0.5">
-                  Suporte simultâneo a modelos Freelancers (diária/hora) e funcionários CLT.
-                </p>
+
+              {/* Right Column: Interactive 3D Mascot Viewport */}
+              <div className="flex flex-col justify-between lg:col-span-6">
+                <div className="relative h-[380px] w-full sm:h-[450px] lg:h-[500px]">
+                  <JaMascotScene
+                    gestureMode={gestureMode}
+                    onToggleGesture={handleToggleMascotGesture}
+                  />
+                </div>
+
+                {/* Minimal Interactive Gesture Controls below the 3D viewport */}
+                <div className="mt-2 border-t border-slate-200/80 pt-4">
+                  <div
+                    role="tablist"
+                    aria-label="Gestos do mascote 3D"
+                    className="flex flex-wrap items-center gap-1.5"
+                  >
+                    {(
+                      [
+                        { id: "auto", label: "Automático" },
+                        { id: "wave", label: "Tchauzinho" },
+                        { id: "thumbsUp", label: "Joia" },
+                      ] as const
+                    ).map((item) => {
+                      const isSelected = gestureMode === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={isSelected}
+                          onClick={() => setGestureMode(item.id)}
+                          className={`h-9 rounded-md px-3.5 text-xs font-medium transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
+                            isSelected
+                              ? "bg-[#0B1221] text-white"
+                              : "text-slate-600 hover:bg-slate-200/60 hover:text-[#0B1221]"
+                          }`}
+                        >
+                          {item.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
             </div>
-            <a
-              href="https://www.swali.com.br/"
-              target="_blank"
-              rel="noreferrer"
-              className="text-xs sm:text-sm text-blue-600 font-semibold hover:text-blue-800 hover:underline inline-flex items-center gap-1.5 shrink-0 transition-colors"
-            >
-              <span>Tecnologia Swali • saiba mais</span>
-              <ExternalLink className="size-3.5" />
-            </a>
-          </div>
+
+            {/* Full-Width Institutional Spec Strip (Hairline Separated, Zero Box Clutter) */}
+            <div className="mt-16 border-y border-slate-200/90 py-8 lg:mt-20">
+              <div className="grid gap-8 sm:grid-cols-2 lg:grid-cols-4 lg:divide-x lg:divide-slate-200/90">
+                {PILARES_INSTITUCIONAIS.map((item, idx) => (
+                  <div key={item.titulo} className={idx > 0 ? "lg:pl-8" : undefined}>
+                    <p className="font-display text-sm font-bold tracking-tight text-[#0B1221] tabular-nums">
+                      {item.titulo}
+                    </p>
+                    <p className="mt-1.5 text-sm leading-relaxed text-slate-600">
+                      {item.subtitulo}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </section>
+
+          {/* Capabilities Section — Open Editorial Index (Zero Cards-Within-Cards) */}
+          <section id="capacidades" className="mx-auto max-w-7xl px-6 py-16 lg:px-10 lg:py-24">
+            <div className="grid gap-12 lg:grid-cols-12 lg:gap-16">
+              <div className="lg:col-span-4">
+                <p className="text-xs font-semibold tracking-wide text-[#1D4ED8]">
+                  Arquitetura de ponta a ponta
+                </p>
+                <h2 className="mt-3 font-display text-2xl sm:text-3xl font-bold tracking-tight text-[#0B1221] text-balance leading-[1.18]">
+                  Um fluxo contínuo da alocação ao comprovante financeiro.
+                </h2>
+                <p className="mt-4 text-sm sm:text-base leading-relaxed text-slate-600">
+                  Cada etapa alimenta a seguinte com dados auditáveis, eliminando retrabalho
+                  administrativo e divergências no fechamento.
+                </p>
+              </div>
+
+              <div className="divide-y divide-slate-200/90 border-t border-b border-slate-200/90 lg:col-span-8">
+                {CAMADAS_ARQUITETURA.map((camada) => (
+                  <div
+                    key={camada.numero}
+                    className="group grid gap-4 py-8 sm:grid-cols-12 sm:items-baseline transition-colors"
+                  >
+                    <div className="sm:col-span-2">
+                      <span className="font-mono text-sm font-medium tabular-nums text-slate-400 transition-colors group-hover:text-[#1D4ED8]">
+                        {camada.numero}.
+                      </span>
+                    </div>
+                    <div className="sm:col-span-10">
+                      <h3 className="font-display text-lg sm:text-xl font-semibold tracking-tight text-[#0B1221]">
+                        {camada.titulo}
+                      </h3>
+                      <p className="mt-2.5 max-w-2xl text-sm sm:text-base leading-relaxed text-slate-600">
+                        {camada.descricao}
+                      </p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </section>
+
+          {/* Institutional Governance Band — Quiet Authority & Single CTA */}
+          <section id="governanca" className="bg-[#0B1221] text-slate-100">
+            <div className="mx-auto max-w-7xl px-6 py-20 lg:px-10 lg:py-24">
+              <div className="grid items-end gap-12 lg:grid-cols-12">
+                <div className="lg:col-span-7">
+                  <p className="text-xs font-medium tracking-wide text-blue-400">
+                    Governança Corporativa · Swali Tecnologia
+                  </p>
+                  <h2 className="mt-4 font-display text-2xl sm:text-4xl font-bold tracking-tight text-white text-balance leading-[1.15]">
+                    Projetado para operações distribuídas com exigência de auditoria.
+                  </h2>
+                  <p className="mt-5 max-w-2xl text-base leading-relaxed text-slate-300">
+                    Controle centralizado para organizações com equipes efetivas e prestadores
+                    temporários, com isolamento completo por empresa, registro imutável de ações
+                    críticas e liquidação bancária validada no servidor.
+                  </p>
+                </div>
+
+                <div className="flex flex-col items-start gap-6 lg:col-span-5 lg:items-end">
+                  <div className="flex flex-wrap gap-x-5 gap-y-2 text-xs text-slate-400 lg:justify-end">
+                    <span>Isolamento multi-empresa</span>
+                    <span aria-hidden="true">·</span>
+                    <span>Trilha de auditoria</span>
+                    <span aria-hidden="true">·</span>
+                    <span>Conformidade LGPD</span>
+                  </div>
+
+                  <Link
+                    to="/auth"
+                    className="inline-flex h-12 items-center justify-center gap-2.5 rounded-lg bg-white px-7 text-sm font-semibold text-[#0B1221] transition-colors duration-150 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-[#0B1221] whitespace-nowrap shrink-0"
+                  >
+                    <span>Entrar na plataforma</span>
+                    <ArrowRight className="size-4" aria-hidden="true" />
+                  </Link>
+                </div>
+              </div>
+            </div>
+          </section>
         </main>
       </div>
 
       {/* Institutional Legal Footer */}
-      <footer className="border-t border-slate-200/80 bg-white py-10 text-xs text-slate-500">
-        <div className="mx-auto max-w-6xl px-4 sm:px-6 space-y-6">
-          <div className="grid gap-6 sm:grid-cols-2 md:grid-cols-4 border-b border-slate-100 pb-8">
-            <div className="space-y-1.5 md:col-span-2">
-              <p className="text-sm font-extrabold text-slate-900">
+      <footer className="border-t border-slate-200/80 bg-white py-12 text-xs text-slate-500">
+        <div className="mx-auto max-w-7xl px-6 lg:px-10 space-y-8">
+          <div className="grid gap-8 sm:grid-cols-2 md:grid-cols-4 border-b border-slate-100 pb-8">
+            <div className="space-y-2 md:col-span-2">
+              <p className="font-display text-sm font-bold text-[#0B1221]">
                 Já — Gestão de Equipes e Pagamentos
               </p>
-              <p className="text-slate-600 leading-relaxed text-[11px] sm:text-xs">
-                SaaS B2B para controle de escalas operacionais, ponto eletrônico móvel com evidência
-                fotográfica e quitação via Pix. Desenvolvido e licenciado por{" "}
-                <strong>Swali Tecnologia LTDA</strong> (CNPJ 54.321.987/0001-20).
+              <p className="max-w-md text-slate-600 leading-relaxed text-xs">
+                Plataforma corporativa para controle de escalas operacionais, auditoria de presença
+                móvel e liquidação financeira. Desenvolvido e licenciado por{" "}
+                <strong className="font-semibold text-slate-800">Swali Tecnologia LTDA</strong>{" "}
+                (CNPJ 54.321.987/0001-20).
               </p>
-              <p className="text-[11px] text-slate-500 pt-1">
+              <p className="text-xs text-slate-500 pt-1">
                 Encarregado de Dados (DPO):{" "}
-                <a
-                  href="mailto:dpo@swali.com.br"
-                  className="text-blue-600 underline hover:text-blue-700"
-                >
+                <a href="mailto:dpo@swali.com.br" className="text-[#1D4ED8] hover:underline">
                   dpo@swali.com.br
                 </a>{" "}
-                • Suporte:{" "}
-                <a
-                  href="mailto:suporte@swali.com.br"
-                  className="text-blue-600 underline hover:text-blue-700"
-                >
+                <span aria-hidden="true">·</span> Suporte:{" "}
+                <a href="mailto:suporte@swali.com.br" className="text-[#1D4ED8] hover:underline">
                   suporte@swali.com.br
                 </a>
               </p>
             </div>
 
-            <div className="space-y-2">
-              <p className="font-bold text-slate-900 text-xs">Conformidade e Leis</p>
-              <ul className="space-y-1.5 text-[11px]">
+            <div className="space-y-2.5">
+              <p className="font-semibold text-[#0B1221] text-xs">Conformidade Legal</p>
+              <ul className="space-y-2 text-xs">
                 <li>
                   <Link
                     to="/privacidade"
-                    className="hover:text-blue-600 hover:underline transition-colors"
+                    className="hover:text-[#0B1221] hover:underline transition-colors"
                   >
                     Política de Privacidade (LGPD)
                   </Link>
@@ -310,7 +440,7 @@ function Landing() {
                 <li>
                   <Link
                     to="/termos"
-                    className="hover:text-blue-600 hover:underline transition-colors"
+                    className="hover:text-[#0B1221] hover:underline transition-colors"
                   >
                     Termos de Uso do Serviço
                   </Link>
@@ -318,7 +448,7 @@ function Landing() {
                 <li>
                   <Link
                     to="/reembolso"
-                    className="hover:text-blue-600 hover:underline transition-colors"
+                    className="hover:text-[#0B1221] hover:underline transition-colors"
                   >
                     Política de Reembolso (CDC)
                   </Link>
@@ -326,7 +456,7 @@ function Landing() {
                 <li>
                   <Link
                     to="/solicitar-exclusao"
-                    className="hover:text-blue-600 hover:underline transition-colors"
+                    className="hover:text-[#0B1221] hover:underline transition-colors"
                   >
                     Portal do Titular (Art. 18 LGPD)
                   </Link>
@@ -334,9 +464,9 @@ function Landing() {
               </ul>
             </div>
 
-            <div className="space-y-2">
-              <p className="font-bold text-slate-900 text-xs">Privacidade e Transparência</p>
-              <ul className="space-y-1.5 text-[11px]">
+            <div className="space-y-2.5">
+              <p className="font-semibold text-[#0B1221] text-xs">Institucional</p>
+              <ul className="space-y-2 text-xs">
                 <li>
                   <button
                     type="button"
@@ -345,7 +475,7 @@ function Landing() {
                         window.dispatchEvent(new CustomEvent("ja:abrir_preferencias_cookies"));
                       }
                     }}
-                    className="text-left text-blue-600 hover:text-blue-800 hover:underline transition-colors font-medium cursor-pointer"
+                    className="text-left text-[#1D4ED8] hover:underline transition-colors font-medium cursor-pointer"
                   >
                     Preferências de Cookies
                   </button>
@@ -355,23 +485,20 @@ function Landing() {
                     href="https://www.swali.com.br/"
                     target="_blank"
                     rel="noreferrer"
-                    className="hover:text-blue-600 hover:underline transition-colors"
+                    className="hover:text-[#0B1221] hover:underline transition-colors"
                   >
-                    Sobre a Swali Tecnologia
+                    Swali Tecnologia
                   </a>
                 </li>
-                <li className="text-slate-400">Portaria MTE 671/2021 compliant</li>
-                <li className="text-slate-400">Ativos sob licenças de uso corporativo</li>
+                <li className="text-slate-400">Conformidade Portaria MTE 671/2021</li>
+                <li className="text-slate-400">Licenciamento corporativo B2B</li>
               </ul>
             </div>
           </div>
 
-          <div className="flex flex-col sm:flex-row items-center justify-between gap-3 text-[11px] text-slate-400">
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-400">
             <p>© {new Date().getFullYear()} Swali Tecnologia LTDA. Todos os direitos reservados.</p>
-            <p>
-              Em conformidade com a LGPD (Lei nº 13.709/18), Marco Civil (Lei nº 12.965/14) e CDC
-              (Lei nº 8.078/90).
-            </p>
+            <p>LGPD (Lei nº 13.709/18) · Marco Civil (Lei nº 12.965/14) · CDC (Lei nº 8.078/90)</p>
           </div>
         </div>
       </footer>
