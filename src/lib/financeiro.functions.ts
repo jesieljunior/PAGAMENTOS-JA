@@ -253,7 +253,7 @@ export const sincronizarCobranca = createServerFn({ method: "POST" })
 
     const { obterCobrancaAsaas } = await import("./asaas.server");
     const remota = await obterCobrancaAsaas(cobranca.parceiro_cobranca_id);
-    const pago = ["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"].includes(remota.status);
+    const pago = ["RECEIVED", "RECEIVED_IN_CASH"].includes(remota.status);
     if (!pago) return { status: remota.status };
 
     const validacao = validarCobrancaAsaasRecebida(remota, {
