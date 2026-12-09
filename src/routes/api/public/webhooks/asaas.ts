@@ -371,42 +371,72 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
           }
 
           if (evento === "PAYMENT_OVERDUE" && corpo.payment?.id) {
-            const { error: erroCobrancaVencida } = await supabaseAdmin
-              .from("cobrancas")
-              .update({ status: "vencido" })
-              .eq("parceiro_cobranca_id", corpo.payment.id)
-              .neq("status", "pago");
-
-            if (erroCobrancaVencida) {
-              throw new Error(`Falha ao marcar cobrança vencida: ${erroCobrancaVencida.message}`);
+            // O rótulo do evento pode chegar fora de ordem. O estado atual da API
+            // oficial prevalece; não regride um pagamento que já foi recebido.
+            const { obterCobrancaAsaas } = await import("@/lib/asaas.server");
+            const cobrancaOficial = await obterCobrancaAsaas(corpo.payment.id);
+            if (cobrancaOficial.id !== corpo.payment.id) {
+              throw new Error("ID da cobrança vencida consultada diverge do evento.");
             }
 
-            // Atualiza fatura SaaS por referência do provedor e, quando
-            // disponível, também por ID local. Evita interpolar dados externos
-            // em filtros .or() e nunca regride uma fatura já liquidada.
-            const { error: erroFaturaPorReferencia } = await supabaseAdmin
-              .from("faturas_plataforma")
-              .update({ status: "vencida", atualizado_em: new Date().toISOString() })
-              .eq("referencia_provedor", corpo.payment.id)
-              .neq("status", "pago")
-              .neq("status", "paga");
-
-            if (erroFaturaPorReferencia) {
-              throw new Error(
-                `Falha ao marcar fatura SaaS vencida: ${erroFaturaPorReferencia.message}`,
+            if (cobrancaOficial.status !== "OVERDUE") {
+              console.info(
+                "[webhook asaas] Evento PAYMENT_OVERDUE antigo ignorado; estado remoto atual:",
+                cobrancaOficial.status,
               );
-            }
+            } else {
+              const { data: cobrancaLocal, error: erroBuscaCobranca } = await supabaseAdmin
+                .from("cobrancas")
+                .select("id")
+                .eq("parceiro_cobranca_id", corpo.payment.id)
+                .maybeSingle();
+              if (erroBuscaCobranca) {
+                throw new Error(
+                  `Falha ao localizar cobrança vencida: ${erroBuscaCobranca.message}`,
+                );
+              }
 
-            if (corpo.payment.externalReference) {
-              const { error: erroFaturaPorId } = await supabaseAdmin
+              const { data: faturaLocal, error: erroBuscaFatura } = await supabaseAdmin
                 .from("faturas_plataforma")
-                .update({ status: "vencida", atualizado_em: new Date().toISOString() })
-                .eq("id", corpo.payment.externalReference)
-                .neq("status", "pago")
-                .neq("status", "paga");
+                .select("id")
+                .eq("referencia_provedor", corpo.payment.id)
+                .maybeSingle();
+              if (erroBuscaFatura) {
+                throw new Error(
+                  `Falha ao localizar fatura vencida: ${erroBuscaFatura.message}`,
+                );
+              }
 
-              if (erroFaturaPorId) {
-                throw new Error(`Falha ao marcar fatura SaaS vencida: ${erroFaturaPorId.message}`);
+              if (
+                (cobrancaLocal && cobrancaOficial.externalReference !== cobrancaLocal.id) ||
+                (faturaLocal && cobrancaOficial.externalReference !== faturaLocal.id)
+              ) {
+                throw new Error(
+                  "Referência externa da cobrança vencida diverge do registro local.",
+                );
+              }
+
+              if (cobrancaLocal) {
+                const { error } = await supabaseAdmin
+                  .from("cobrancas")
+                  .update({ status: "vencido" })
+                  .eq("id", cobrancaLocal.id)
+                  .neq("status", "pago");
+                if (error) {
+                  throw new Error(`Falha ao marcar cobrança vencida: ${error.message}`);
+                }
+              }
+
+              if (faturaLocal) {
+                const { error } = await supabaseAdmin
+                  .from("faturas_plataforma")
+                  .update({ status: "vencida", atualizado_em: new Date().toISOString() })
+                  .eq("id", faturaLocal.id)
+                  .neq("status", "pago")
+                  .neq("status", "paga");
+                if (error) {
+                  throw new Error(`Falha ao marcar fatura SaaS vencida: ${error.message}`);
+                }
               }
             }
           }
