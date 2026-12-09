@@ -597,3 +597,93 @@ BEGIN
 END;
 $$;
 
+
+CREATE OR REPLACE FUNCTION public.iniciar_processamento_pagamento_pix(_pagamento_id uuid)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $
+DECLARE
+  v_pagamento RECORD;
+  v_empresa_real uuid;
+BEGIN
+  -- 1. Consulta e validação da empresa real do pagamento
+  v_empresa_real := public.empresa_do_pagamento(_pagamento_id);
+  IF v_empresa_real IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'erro', 'Pagamento não localizado ou desvinculado de fechamento válido.');
+  END IF;
+
+  -- 2. Validação estrita de autenticação, tenant e permissão financeira
+  IF auth.uid() IS NOT NULL THEN
+    IF NOT (public.eh_equipe_plataforma()) THEN
+      -- Verifica vínculo ativo com a empresa do pagamento
+      IF NOT EXISTS (
+        SELECT 1 FROM public.usuarios u
+        WHERE u.id = auth.uid()
+          AND u.empresa_id = v_empresa_real
+          AND u.ativo = true
+      ) THEN
+        RAISE EXCEPTION 'Acesso negado: usuário não possui vínculo ativo com a agência do pagamento.';
+      END IF;
+
+      -- Verifica capacidade financeira ou role admin
+      IF NOT (
+        public.tem_capacidade(auth.uid(), 'financeiro.gerenciar')
+        OR public.has_role(auth.uid(), 'admin')
+      ) THEN
+        RAISE EXCEPTION 'Acesso negado: permissão de gestão financeira necessária para processar Pix.';
+      END IF;
+    END IF;
+  END IF;
+
+  -- Bloqueio pessimista de linha (FOR UPDATE)
+  SELECT id, valor, status, fechamento_id, chave_idempotencia,
+         parceiro_transferencia_id, txid_parceiro
+  INTO v_pagamento
+  FROM public.pagamentos
+  WHERE id = _pagamento_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', false, 'erro', 'Pagamento não encontrado.');
+  END IF;
+
+  IF v_pagamento.status = 'executado' THEN
+    RETURN jsonb_build_object('ok', false, 'erro', 'Pagamento já executado anteriormente.');
+  END IF;
+
+  IF v_pagamento.status = 'processando' THEN
+    RETURN jsonb_build_object('ok', false, 'erro', 'Pagamento já está sendo processado.');
+  END IF;
+
+  IF v_pagamento.status = 'falhou'
+     AND (
+       v_pagamento.parceiro_transferencia_id IS NOT NULL
+       OR v_pagamento.txid_parceiro IS NOT NULL
+     ) THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'erro', 'A tentativa anterior possui transferência registrada no Asaas. Reconcilie antes de reenviar.'
+    );
+  END IF;
+
+  IF v_pagamento.status NOT IN ('pendente', 'agendado', 'falhou') THEN
+    RETURN jsonb_build_object('ok', false, 'erro', 'Status do pagamento não permite processamento: ' || v_pagamento.status::text);
+  END IF;
+
+  -- Transição atômica
+  UPDATE public.pagamentos
+  SET status = 'processando',
+      atualizado_em = now()
+  WHERE id = _pagamento_id;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'pagamento_id', _pagamento_id,
+    'status_anterior', v_pagamento.status::text,
+    'valor', v_pagamento.valor
+  );
+END;
+$$;
+
