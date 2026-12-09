@@ -503,7 +503,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
           // 3. Transferências Pix: concilia o estado atual na API oficial.
           // O evento pode chegar fora de ordem; o estado consultado prevalece
           // sobre o rótulo do evento recebido, exceto o evento explícito de estorno.
-          if (evento.startsWith("TRANSFER_")) {
+          if (evento.startsWith("TRANSFER_") && corpo.transfer) {
             if (!corpo.transfer.id) {
               throw new Error("Webhook de transferência sem ID do Asaas.");
             }
