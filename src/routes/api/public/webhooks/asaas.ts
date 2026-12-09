@@ -549,9 +549,10 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                     _motivo: motivo,
                     _descricao_credito: "Estorno de Pix (falhou)",
                     _transfer_id: transferenciaAtual.id,
+                    _referencia_tentativa: referenciaExterna,
                   },
                 );
-                if (error || !resultado || !(resultado as { ok?: boolean }).ok) {
+                if (error || !resultado || !resultado.ok) {
                   throw new Error(
                     error?.message ?? "Não foi possível registrar a falha da transferência.",
                   );
