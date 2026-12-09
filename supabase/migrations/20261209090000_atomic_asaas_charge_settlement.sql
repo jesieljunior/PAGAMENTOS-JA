@@ -21,6 +21,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_movimentos_credito_cobranca
   ON public.movimentos_saldo (cobranca_id)
   WHERE cobranca_id IS NOT NULL AND tipo = 'credito';
 
+DO $
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM public.fundings
+    WHERE cobranca_id IS NOT NULL
+    GROUP BY cobranca_id
+    HAVING count(*) > 1
+  ) THEN
+    RAISE EXCEPTION
+      'Existem múltiplos fundings para a mesma cobrança. Reconcilie-os antes de aplicar esta migration.';
+  END IF;
+END;
+$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_fundings_cobranca
+  ON public.fundings (cobranca_id)
+  WHERE cobranca_id IS NOT NULL;
+
 -- A RPC SaaS existente grava 'pago' e o webhook grava 'vencida',
 -- mas a constraint original aceitava apenas 'paga' e 'atrasada'.
 -- Mantém os valores legados e inclui os estados efetivamente usados.
@@ -126,6 +145,10 @@ BEGIN
     WHERE cobranca_id = _cobranca_id
     FOR UPDATE;
 
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Funding vinculado à cobrança não foi encontrado.';
+    END IF;
+
     IF v_funding.empresa_id IS DISTINCT FROM v_cobranca.empresa_id
        OR round(v_funding.valor_total, 2) <> round(v_cobranca.valor, 2) THEN
       RAISE EXCEPTION 'Funding não corresponde à empresa ou ao valor da cobrança.';
@@ -163,6 +186,12 @@ BEGIN
          OR round(v_funding.valor_disponivel, 2) <> v_valor_liquido
          OR v_funding.referencia_parceiro IS DISTINCT FROM _parceiro_id) THEN
       RAISE EXCEPTION 'Cobrança consta paga, mas o funding diverge; requer reconciliação.';
+    END IF;
+
+    IF v_taxa.id IS NOT NULL AND v_taxa.status = 'pendente' THEN
+      UPDATE public.taxas_plataforma
+      SET status = 'cobrada', atualizado_em = now()
+      WHERE id = v_taxa.id;
     END IF;
 
     RETURN jsonb_build_object('ok', true, 'ja_liquidada', true, 'cobranca_id', _cobranca_id);
