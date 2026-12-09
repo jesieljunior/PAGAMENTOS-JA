@@ -168,7 +168,6 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
         chavePix,
         descricao: `Já — ${freelancer?.nome ?? "freelancer"} · ${evento?.nome ?? "evento"}`,
         referenciaExterna: pagamento.id,
-        chaveIdempotencia: pagamento.chave_idempotencia,
       });
       transferenciaCriada = true;
     } catch (erroParceiro) {
