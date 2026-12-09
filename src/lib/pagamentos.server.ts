@@ -130,7 +130,6 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
     travaAdquirida = true;
 
     const referenciaTransferencia = `${pagamento.id}:${randomUUID()}`;
-    referenciaTentativaAtiva = referenciaTransferencia;
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const { data: referenciaAtualizada, error: erroReferencia } = await supabaseAdmin
       .from("pagamentos")
@@ -150,6 +149,7 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
         erroReferencia?.message ?? "Não foi possível registrar a referência desta tentativa Pix.",
       );
     }
+    referenciaTentativaAtiva = referenciaTransferencia;
 
     const { transferirPix, AsaasError } = await import("./asaas.server");
     tentativaTransferenciaIniciada = true;
