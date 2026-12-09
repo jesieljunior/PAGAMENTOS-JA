@@ -239,12 +239,14 @@ BEGIN
     END IF;
 
     -- Não aceitar "já pago" como sucesso se o razão contábil não estiver íntegro.
-    SELECT id, valor INTO v_movimento
+    SELECT id, valor, empresa_id INTO v_movimento
     FROM public.movimentos_saldo
     WHERE cobranca_id = _cobranca_id AND tipo = 'credito';
 
     IF v_valor_liquido > 0 THEN
-      IF NOT FOUND OR round(v_movimento.valor, 2) <> v_valor_liquido THEN
+      IF NOT FOUND
+         OR v_movimento.empresa_id IS DISTINCT FROM v_cobranca.empresa_id
+         OR round(v_movimento.valor, 2) <> v_valor_liquido THEN
         RAISE EXCEPTION 'Cobrança consta paga, mas o crédito contábil diverge; requer reconciliação.';
       END IF;
     ELSIF FOUND THEN
