@@ -34,6 +34,13 @@ ALTER TABLE public.webhook_eventos
 CREATE INDEX IF NOT EXISTS idx_webhook_eventos_provedor_status_criado
   ON public.webhook_eventos (provedor, status, criado_em DESC);
 
+-- A chave de idempotência não pode ser reservada por usuários comuns:
+-- somente o webhook autenticado com service_role pode criar/alterar eventos.
+DROP POLICY IF EXISTS webhook_eventos_insercao ON public.webhook_eventos;
+REVOKE INSERT, UPDATE, DELETE ON public.webhook_eventos FROM authenticated;
+GRANT SELECT ON public.webhook_eventos TO authenticated;
+GRANT ALL ON public.webhook_eventos TO service_role;
+
 DO $$
 BEGIN
   IF EXISTS (
