@@ -5,10 +5,30 @@ import { useEffect, useState } from "react";
 import { JaMascotScene, type MascotGestureMode } from "@/components/ja-mascot-scene";
 import { LandingMobileApp } from "@/components/landing-mobile-app";
 import { supabase } from "@/integrations/supabase/client";
+import {
+  detectarFluxoRecuperacaoUrl,
+  RECOVERY_SESSION_FLAG,
+  temCallbackAuthUrl,
+} from "@/lib/auth-navigation";
 
 export const Route = createFileRoute("/")({
   ssr: false,
   beforeLoad: async () => {
+    if (typeof window !== "undefined") {
+      const { search, hash } = window.location;
+      if (temCallbackAuthUrl(search, hash)) {
+        if (detectarFluxoRecuperacaoUrl(search, hash)) {
+          window.sessionStorage.setItem(RECOVERY_SESSION_FLAG, "1");
+        }
+        window.location.replace(`/auth${search}${hash}`);
+        await new Promise(() => {});
+      }
+
+      if (window.sessionStorage.getItem(RECOVERY_SESSION_FLAG) === "1") {
+        throw redirect({ to: "/auth" });
+      }
+    }
+
     try {
       const { data } = await supabase.auth.getUser();
       if (data?.user) throw redirect({ to: "/painel" });

@@ -193,3 +193,67 @@ export function extrairTokenOuLink(input: string): ExtracaoToken {
     tokenType: "email",
   };
 }
+
+export const RECOVERY_SESSION_FLAG = "ja_password_recovery_pending";
+
+function parseHashParams(hash: string): URLSearchParams {
+  const limpo = hash.startsWith("#") ? hash.slice(1) : hash;
+  return new URLSearchParams(limpo);
+}
+
+/**
+ * Detecta se a URL atual representa o retorno de um link de redefinição de senha do Supabase
+ * (seja via hash implícito `#type=recovery`, query `?type=recovery` ou `?modo=redefinir`).
+ */
+export function detectarFluxoRecuperacaoUrl(search: string, hash: string): boolean {
+  const searchParams = new URLSearchParams(search);
+  const hashParams = parseHashParams(hash);
+
+  return (
+    hashParams.get("type") === "recovery" ||
+    searchParams.get("type") === "recovery" ||
+    searchParams.get("modo") === "redefinir"
+  );
+}
+
+/**
+ * Extrai erro retornado no callback de autenticação do Supabase (ex.: link expirado ou já utilizado).
+ */
+export function extrairErroAuthUrl(
+  search: string,
+  hash: string,
+): { code: string | null; description: string | null } | null {
+  const searchParams = new URLSearchParams(search);
+  const hashParams = parseHashParams(hash);
+
+  const error = hashParams.get("error") || searchParams.get("error");
+  const errorCode = hashParams.get("error_code") || searchParams.get("error_code");
+  const errorDescription =
+    hashParams.get("error_description") || searchParams.get("error_description");
+
+  if (!error && !errorCode && !errorDescription) {
+    return null;
+  }
+
+  return {
+    code: errorCode || error,
+    description: errorDescription,
+  };
+}
+
+/**
+ * Verifica se a URL contém parâmetros de callback de autenticação/recuperação do Supabase
+ * que devem ser encaminhados para `/auth`.
+ */
+export function temCallbackAuthUrl(search: string, hash: string): boolean {
+  if (detectarFluxoRecuperacaoUrl(search, hash) || extrairErroAuthUrl(search, hash) !== null) {
+    return true;
+  }
+
+  const searchParams = new URLSearchParams(search);
+  const hashParams = parseHashParams(hash);
+
+  return (
+    searchParams.has("code") || searchParams.has("token_hash") || hashParams.has("access_token")
+  );
+}

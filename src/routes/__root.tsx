@@ -12,8 +12,9 @@ import { useEffect, useMemo, type ReactNode } from "react";
 
 import appCss from "../styles.css?url";
 import { CookieConsentBanner } from "@/components/cookie-consent-banner";
-import { supabase } from "@/integrations/supabase/client";
 import { Toaster } from "@/components/ui/sonner";
+import { supabase } from "@/integrations/supabase/client";
+import { RECOVERY_SESSION_FLAG } from "@/lib/auth-navigation";
 
 function NotFoundComponent() {
   return (
@@ -147,7 +148,27 @@ function RootComponent() {
 
   useEffect(() => {
     const { data } = supabase.auth.onAuthStateChange((event) => {
+      if (event === "PASSWORD_RECOVERY") {
+        if (typeof window !== "undefined") {
+          window.sessionStorage.setItem(RECOVERY_SESSION_FLAG, "1");
+          if (window.location.pathname !== "/auth") {
+            window.location.replace("/auth?modo=redefinir");
+          }
+        }
+        return;
+      }
+
       if (event !== "SIGNED_IN" && event !== "SIGNED_OUT" && event !== "USER_UPDATED") return;
+
+      if (
+        typeof window !== "undefined" &&
+        window.sessionStorage.getItem(RECOVERY_SESSION_FLAG) === "1" &&
+        window.location.pathname === "/auth" &&
+        event !== "SIGNED_OUT"
+      ) {
+        return;
+      }
+
       if (event === "SIGNED_OUT") queryClient.clear();
       else queryClient.invalidateQueries();
       router.invalidate();

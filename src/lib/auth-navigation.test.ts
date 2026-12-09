@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { extrairTokenOuLink, resolverDestinoAcesso } from "./auth-navigation";
+import {
+  detectarFluxoRecuperacaoUrl,
+  extrairErroAuthUrl,
+  extrairTokenOuLink,
+  resolverDestinoAcesso,
+  temCallbackAuthUrl,
+} from "./auth-navigation";
 import { resolverContextoLegacy } from "./dominio";
 
 describe("auth-navigation: resolverDestinoAcesso", () => {
@@ -131,5 +137,35 @@ describe("auth-navigation: extrairTokenOuLink", () => {
     const res = extrairTokenOuLink(url);
     expect(res.tipo).toBe("code_param");
     expect(res.code).toBe("pkce_code_abcdef123");
+  });
+});
+
+describe("auth-navigation: detecção de recuperação de senha", () => {
+  it("detecta fluxo de recuperação em hash implícito, query type=recovery ou modo=redefinir", () => {
+    expect(
+      detectarFluxoRecuperacaoUrl("", "#access_token=abc&refresh_token=def&type=recovery"),
+    ).toBe(true);
+    expect(detectarFluxoRecuperacaoUrl("?token_hash=xyz&type=recovery", "")).toBe(true);
+    expect(detectarFluxoRecuperacaoUrl("?modo=redefinir&code=123", "")).toBe(true);
+    expect(detectarFluxoRecuperacaoUrl("", "#access_token=abc&type=signup")).toBe(false);
+  });
+
+  it("extrai erro de link expirado retornado no hash do Supabase", () => {
+    const err = extrairErroAuthUrl(
+      "",
+      "#error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired",
+    );
+    expect(err).toEqual({
+      code: "otp_expired",
+      description: "Email link is invalid or has expired",
+    });
+    expect(extrairErroAuthUrl("", "")).toBeNull();
+  });
+
+  it("identifica callbacks de autenticação que precisam ir para /auth", () => {
+    expect(temCallbackAuthUrl("?code=abc123", "")).toBe(true);
+    expect(temCallbackAuthUrl("", "#access_token=t1&type=recovery")).toBe(true);
+    expect(temCallbackAuthUrl("", "#error=access_denied&error_code=otp_expired")).toBe(true);
+    expect(temCallbackAuthUrl("", "")).toBe(false);
   });
 });

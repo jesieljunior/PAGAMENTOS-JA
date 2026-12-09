@@ -10,7 +10,7 @@ import {
   Loader2,
   Mail,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { JaMascotScene, type MascotGestureMode } from "@/components/ja-mascot-scene";
@@ -21,7 +21,10 @@ import { supabase } from "@/integrations/supabase/client";
 import { cadastrarOuRedefinirUsuario } from "@/lib/auth.functions";
 import {
   carregarDadosAcesso,
+  detectarFluxoRecuperacaoUrl,
+  extrairErroAuthUrl,
   extrairTokenOuLink,
+  RECOVERY_SESSION_FLAG,
   resolverDestinoAcesso,
 } from "@/lib/auth-navigation";
 import { formatarCnpjOuCpf, moeda } from "@/lib/dominio";
@@ -29,9 +32,25 @@ import { concluirCadastroComEmpresaEPlano } from "@/lib/onboarding.functions";
 import { DIAS_TRIAL_PADRAO, PLANOS_CATALOGO } from "@/lib/planos-catalogo";
 import { cn } from "@/lib/utils";
 
+function estaEmRecuperacaoNoBrowser(): boolean {
+  if (typeof window === "undefined") return false;
+  return (
+    detectarFluxoRecuperacaoUrl(window.location.search, window.location.hash) ||
+    window.sessionStorage.getItem(RECOVERY_SESSION_FLAG) === "1"
+  );
+}
+
 export const Route = createFileRoute("/auth")({
   ssr: false,
   beforeLoad: async () => {
+    if (
+      estaEmRecuperacaoNoBrowser() ||
+      (typeof window !== "undefined" &&
+        extrairErroAuthUrl(window.location.search, window.location.hash) !== null)
+    ) {
+      return;
+    }
+
     try {
       const { data } = await supabase.auth.getUser();
       if (data?.user) {
@@ -65,17 +84,26 @@ export const Route = createFileRoute("/auth")({
   component: Auth,
 });
 
-type ModoAuth = "login" | "cadastro" | "recuperar" | "confirmar";
+type ModoAuth = "login" | "cadastro" | "recuperar" | "confirmar" | "redefinir";
 
 function Auth() {
   const navigate = useNavigate();
   const cadastrarOuRedefinir = useServerFn(cadastrarOuRedefinirUsuario);
   const concluirOnboarding = useServerFn(concluirCadastroComEmpresaEPlano);
-  const [modo, setModo] = useState<ModoAuth>("login");
+  const [modo, setModo] = useState<ModoAuth>(() =>
+    estaEmRecuperacaoNoBrowser() ? "redefinir" : "login",
+  );
   const [carregando, setCarregando] = useState(false);
   const [email, setEmail] = useState("");
   const [senha, setSenha] = useState("");
   const [mostrarSenha, setMostrarSenha] = useState(false);
+  const [novaSenha, setNovaSenha] = useState("");
+  const [confirmarNovaSenha, setConfirmarNovaSenha] = useState("");
+  const [mostrarNovaSenha, setMostrarNovaSenha] = useState(false);
+  const [validandoRecuperacao, setValidandoRecuperacao] = useState(() =>
+    estaEmRecuperacaoNoBrowser(),
+  );
+  const [sessaoRecuperacaoPronta, setSessaoRecuperacaoPronta] = useState(false);
   const [nome, setNome] = useState("");
   const [nomeAgencia, setNomeAgencia] = useState("");
   const [cnpj, setCnpj] = useState("");
@@ -84,6 +112,7 @@ function Auth() {
   const [recuperacaoEnviada, setRecuperacaoEnviada] = useState(false);
   const [concordaTermos, setConcordaTermos] = useState(false);
   const [mascotGesture, setMascotGesture] = useState<MascotGestureMode>("auto");
+  const modoRecuperacaoRef = useRef<boolean>(estaEmRecuperacaoNoBrowser());
 
   const redirecionarParaDestino = useCallback(
     async (user: { id: string }) => {
@@ -152,53 +181,190 @@ function Auth() {
   );
 
   useEffect(() => {
+    let ativo = true;
+
+    const limparUrlAuth = () => {
+      if (window.location.hash || window.location.search) {
+        window.history.replaceState(null, "", window.location.pathname);
+      }
+    };
+
+    const ativarModoRecuperacao = () => {
+      modoRecuperacaoRef.current = true;
+      window.sessionStorage.setItem(RECOVERY_SESSION_FLAG, "1");
+      setModo("redefinir");
+    };
+
+    const encerrarModoRecuperacao = () => {
+      modoRecuperacaoRef.current = false;
+      window.sessionStorage.removeItem(RECOVERY_SESSION_FLAG);
+      setValidandoRecuperacao(false);
+      setSessaoRecuperacaoPronta(false);
+    };
+
+    const erroUrl = extrairErroAuthUrl(window.location.search, window.location.hash);
+    if (erroUrl) {
+      encerrarModoRecuperacao();
+      limparUrlAuth();
+      setModo("recuperar");
+      const desc = (erroUrl.description || "").toLowerCase();
+      if (erroUrl.code === "otp_expired" || desc.includes("expired") || desc.includes("invalid")) {
+        toast.error(
+          "O link de recuperação expirou ou já foi utilizado. Solicite um novo link abaixo.",
+          { duration: 9000 },
+        );
+      } else {
+        toast.error(erroUrl.description || "Não foi possível validar o link de acesso.", {
+          duration: 9000,
+        });
+      }
+    }
+
     const params = new URLSearchParams(window.location.search);
+    const hash = window.location.hash.replace(/^#/, "");
+    const hashParams = new URLSearchParams(hash);
+    const ehRecuperacao =
+      !erroUrl &&
+      (detectarFluxoRecuperacaoUrl(window.location.search, window.location.hash) ||
+        window.sessionStorage.getItem(RECOVERY_SESSION_FLAG) === "1");
+
     const code = params.get("code");
-    if (code) {
-      supabase.auth.exchangeCodeForSession(code).then(async ({ data, error }) => {
+    const tokenHash = params.get("token_hash");
+    const tokenType = params.get("type");
+    const accessToken = hashParams.get("access_token");
+    const refreshToken = hashParams.get("refresh_token");
+
+    if (ehRecuperacao) {
+      ativarModoRecuperacao();
+      setValidandoRecuperacao(true);
+    }
+
+    async function processarCallbackUrl() {
+      if (erroUrl) return;
+
+      if (tokenHash && tokenType === "recovery") {
+        const { data, error } = await supabase.auth.verifyOtp({
+          token_hash: tokenHash,
+          type: "recovery",
+        });
+        if (!ativo) return;
+        limparUrlAuth();
+        if (!error && data?.session) {
+          setSessaoRecuperacaoPronta(true);
+          setValidandoRecuperacao(false);
+          toast.info("Link validado! Defina sua nova senha abaixo.");
+          return;
+        }
+        encerrarModoRecuperacao();
+        setModo("recuperar");
+        toast.error(
+          "Link de redefinição inválido ou expirado. Solicite um novo link de recuperação.",
+          { duration: 9000 },
+        );
+        return;
+      }
+
+      if (code) {
+        const { data, error } = await supabase.auth.exchangeCodeForSession(code);
+        if (!ativo) return;
+        limparUrlAuth();
         if (!error && data?.user) {
+          if (modoRecuperacaoRef.current) {
+            setSessaoRecuperacaoPronta(true);
+            setValidandoRecuperacao(false);
+            toast.info("Link validado! Defina sua nova senha abaixo.");
+            return;
+          }
           await concluirOnboardingSePendente(data.user);
           toast.success("Conta ativada e autenticada com sucesso!");
           void redirecionarParaDestino(data.user);
+          return;
         }
-      });
-    }
+        if (modoRecuperacaoRef.current) {
+          encerrarModoRecuperacao();
+          setModo("recuperar");
+          toast.error(
+            "O link de recuperação expirou ou foi aberto em outro navegador. Solicite um novo link.",
+            { duration: 9000 },
+          );
+          return;
+        }
+      }
 
-    if (window.location.hash.includes("access_token=")) {
-      const hash = window.location.hash.replace(/^#/, "");
-      const hashParams = new URLSearchParams(hash);
-      const accessToken = hashParams.get("access_token");
-      const refreshToken = hashParams.get("refresh_token");
       if (accessToken && refreshToken) {
-        supabase.auth
-          .setSession({
-            access_token: accessToken,
-            refresh_token: refreshToken,
-          })
-          .then(async ({ data, error }) => {
-            if (!error && data?.user) {
-              await concluirOnboardingSePendente(data.user);
-              toast.success("Conta ativada e autenticada com sucesso!");
-              void redirecionarParaDestino(data.user);
-            }
+        const { data, error } = await supabase.auth.setSession({
+          access_token: accessToken,
+          refresh_token: refreshToken,
+        });
+        if (!ativo) return;
+        limparUrlAuth();
+        if (!error && data?.user) {
+          if (modoRecuperacaoRef.current) {
+            setSessaoRecuperacaoPronta(true);
+            setValidandoRecuperacao(false);
+            toast.info("Link validado! Defina sua nova senha abaixo.");
+            return;
+          }
+          await concluirOnboardingSePendente(data.user);
+          toast.success("Conta ativada e autenticada com sucesso!");
+          void redirecionarParaDestino(data.user);
+          return;
+        }
+        if (modoRecuperacaoRef.current) {
+          encerrarModoRecuperacao();
+          setModo("recuperar");
+          toast.error("O link de recuperação expirou. Solicite um novo link abaixo.", {
+            duration: 9000,
           });
+          return;
+        }
+      }
+
+      const { data: sess } = await supabase.auth.getSession();
+      if (!ativo) return;
+
+      if (modoRecuperacaoRef.current) {
+        if (sess.session?.user) {
+          limparUrlAuth();
+          setSessaoRecuperacaoPronta(true);
+          setValidandoRecuperacao(false);
+        } else {
+          setValidandoRecuperacao(false);
+        }
+        return;
+      }
+
+      if (sess.session?.user) {
+        await redirecionarParaDestino(sess.session.user);
       }
     }
 
     const { data: authListener } = supabase.auth.onAuthStateChange(async (event, session) => {
+      if (!ativo) return;
+
+      if (event === "PASSWORD_RECOVERY") {
+        ativarModoRecuperacao();
+        limparUrlAuth();
+        setSessaoRecuperacaoPronta(true);
+        setValidandoRecuperacao(false);
+        return;
+      }
+
       if (session?.user && (event === "SIGNED_IN" || event === "USER_UPDATED")) {
+        if (modoRecuperacaoRef.current) {
+          setSessaoRecuperacaoPronta(true);
+          setValidandoRecuperacao(false);
+          return;
+        }
         toast.success("Autenticado com sucesso!");
         await redirecionarParaDestino(session.user);
       }
     });
 
-    supabase.auth.getSession().then(async ({ data: sess }) => {
-      if (sess.session?.user) {
-        await redirecionarParaDestino(sess.session.user);
-      }
-    });
+    void processarCallbackUrl();
 
     return () => {
+      ativo = false;
       authListener.subscription.unsubscribe();
     };
   }, [concluirOnboardingSePendente, redirecionarParaDestino]);
@@ -562,7 +728,7 @@ function Auth() {
     setCarregando(true);
     try {
       const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), {
-        redirectTo: `${window.location.origin}/auth`,
+        redirectTo: `${window.location.origin}/auth?modo=redefinir`,
       });
 
       setCarregando(false);
@@ -578,6 +744,91 @@ function Auth() {
       setCarregando(false);
       toast.error("Erro inesperado ao solicitar recuperação.");
     }
+  }
+
+  async function handleRedefinirSenha(e: React.FormEvent) {
+    e.preventDefault();
+
+    if (novaSenha.length < 6) {
+      toast.error("A nova senha deve ter no mínimo 6 caracteres.");
+      return;
+    }
+
+    if (novaSenha !== confirmarNovaSenha) {
+      toast.error("A confirmação da senha não confere.");
+      return;
+    }
+
+    setCarregando(true);
+    try {
+      const { data: sessaoAtual } = await supabase.auth.getSession();
+      if (!sessaoAtual.session?.user) {
+        setCarregando(false);
+        modoRecuperacaoRef.current = false;
+        window.sessionStorage.removeItem(RECOVERY_SESSION_FLAG);
+        setModo("recuperar");
+        toast.error("Sua sessão de recuperação expirou. Solicite um novo link abaixo.");
+        return;
+      }
+
+      const { data, error } = await supabase.auth.updateUser({
+        password: novaSenha,
+      });
+
+      if (error) {
+        setCarregando(false);
+        const msg = (error.message || "").toLowerCase();
+        if (msg.includes("different from the old password") || msg.includes("same_password")) {
+          toast.error("A nova senha precisa ser diferente da senha anterior.");
+        } else if (msg.includes("weak") || msg.includes("pwned") || msg.includes("easy to guess")) {
+          toast.error("A senha informada é muito simples. Escolha uma senha mais forte.");
+        } else {
+          toast.error(error.message || "Não foi possível atualizar sua senha.");
+        }
+        return;
+      }
+
+      modoRecuperacaoRef.current = false;
+      window.sessionStorage.removeItem(RECOVERY_SESSION_FLAG);
+      setNovaSenha("");
+      setConfirmarNovaSenha("");
+      setSessaoRecuperacaoPronta(false);
+      setCarregando(false);
+      setMascotGesture("thumbsUp");
+      toast.success("Senha atualizada com sucesso! Entrando na plataforma...");
+
+      if (data?.user) {
+        await redirecionarParaDestino(data.user);
+      } else {
+        setModo("login");
+      }
+    } catch (err) {
+      setCarregando(false);
+      toast.error(err instanceof Error ? err.message : "Erro inesperado ao atualizar senha.");
+    }
+  }
+
+  async function handleCancelarRecuperacao(proximoModo: ModoAuth = "login") {
+    modoRecuperacaoRef.current = false;
+    window.sessionStorage.removeItem(RECOVERY_SESSION_FLAG);
+    setNovaSenha("");
+    setConfirmarNovaSenha("");
+    setSessaoRecuperacaoPronta(false);
+    setValidandoRecuperacao(false);
+    try {
+      await supabase.auth.signOut();
+    } catch {
+      // segue
+    }
+    setModo(proximoModo);
+  }
+
+  function alternarModo(proximoModo: ModoAuth) {
+    if (modo === "redefinir" && proximoModo !== "redefinir") {
+      void handleCancelarRecuperacao(proximoModo);
+      return;
+    }
+    setModo(proximoModo);
   }
 
   const handleToggleMascotGesture = () => {
@@ -605,7 +856,7 @@ function Auth() {
             >
               <button
                 type="button"
-                onClick={() => setModo("login")}
+                onClick={() => alternarModo("login")}
                 className={cn(
                   "transition-colors whitespace-nowrap shrink-0 cursor-pointer",
                   modo === "login" ? "font-semibold text-[#0B1221]" : "hover:text-[#0B1221]",
@@ -615,7 +866,7 @@ function Auth() {
               </button>
               <button
                 type="button"
-                onClick={() => setModo("cadastro")}
+                onClick={() => alternarModo("cadastro")}
                 className={cn(
                   "transition-colors whitespace-nowrap shrink-0 cursor-pointer",
                   modo === "cadastro" ? "font-semibold text-[#0B1221]" : "hover:text-[#0B1221]",
@@ -625,7 +876,7 @@ function Auth() {
               </button>
               <button
                 type="button"
-                onClick={() => setModo("confirmar")}
+                onClick={() => alternarModo("confirmar")}
                 className={cn(
                   "transition-colors whitespace-nowrap shrink-0 cursor-pointer",
                   modo === "confirmar" ? "font-semibold text-[#0B1221]" : "hover:text-[#0B1221]",
@@ -1281,6 +1532,145 @@ function Auth() {
                       </button>
                     </div>
                   </form>
+                </div>
+              )}
+
+              {/* 5. REDEFINIR SENHA (LINK DE RECUPERAÇÃO) */}
+              {modo === "redefinir" && (
+                <div className="mt-5 lg:mt-6">
+                  <h1 className="font-display text-[clamp(1.8rem,3.2vw,2.55rem)] font-bold leading-[1.12] tracking-[-0.03em] text-[#0B1221] text-balance">
+                    Defina sua nova senha.
+                  </h1>
+                  <p className="mt-3 text-sm sm:text-base leading-relaxed text-slate-600">
+                    Escolha uma senha segura com pelo menos 6 caracteres para acessar novamente sua
+                    conta.
+                  </p>
+
+                  {validandoRecuperacao ? (
+                    <div className="mt-7 flex items-center gap-3 rounded-2xl border border-slate-200/90 bg-white p-5 text-sm text-slate-600">
+                      <Loader2 className="size-5 animate-spin text-[#1D4ED8] shrink-0" />
+                      <span>Validando link de redefinição de senha...</span>
+                    </div>
+                  ) : !sessaoRecuperacaoPronta ? (
+                    <div className="mt-7 rounded-2xl border border-amber-200 bg-white p-6 space-y-4">
+                      <p className="text-sm text-slate-700 leading-relaxed">
+                        Não encontramos uma sessão ativa de recuperação. O link pode ter expirado ou
+                        já ter sido usado.
+                      </p>
+                      <div className="flex flex-col sm:flex-row gap-2.5">
+                        <Button
+                          type="button"
+                          onClick={() => {
+                            modoRecuperacaoRef.current = false;
+                            window.sessionStorage.removeItem(RECOVERY_SESSION_FLAG);
+                            setRecuperacaoEnviada(false);
+                            setModo("recuperar");
+                          }}
+                          className="h-11 flex-1 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-semibold cursor-pointer"
+                        >
+                          Solicitar novo link
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={() => {
+                            void handleCancelarRecuperacao();
+                          }}
+                          className="h-11 rounded-xl cursor-pointer"
+                        >
+                          Voltar ao login
+                        </Button>
+                      </div>
+                    </div>
+                  ) : (
+                    <form onSubmit={handleRedefinirSenha} className="mt-7 space-y-4">
+                      <div className="space-y-1.5">
+                        <Label
+                          htmlFor="nova-senha"
+                          className="text-xs sm:text-sm font-medium text-slate-700"
+                        >
+                          Nova senha (mínimo 6 caracteres)
+                        </Label>
+                        <div className="relative">
+                          <Input
+                            id="nova-senha"
+                            type={mostrarNovaSenha ? "text" : "password"}
+                            required
+                            minLength={6}
+                            autoComplete="new-password"
+                            placeholder="Digite sua nova senha"
+                            value={novaSenha}
+                            onChange={(e) => setNovaSenha(e.target.value)}
+                            className="h-12 rounded-xl border-slate-200/90 bg-white pr-12 text-base sm:text-sm shadow-[0_1px_2px_rgba(11,18,33,0.03)] focus-visible:border-[#1D4ED8] focus-visible:ring-[#1D4ED8]/20"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setMostrarNovaSenha((prev) => !prev)}
+                            aria-label={mostrarNovaSenha ? "Ocultar senha" : "Mostrar senha"}
+                            className="absolute right-1 top-1/2 -translate-y-1/2 flex h-10 w-10 items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 transition-colors cursor-pointer"
+                          >
+                            {mostrarNovaSenha ? (
+                              <EyeOff className="size-4" aria-hidden="true" />
+                            ) : (
+                              <Eye className="size-4" aria-hidden="true" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <Label
+                          htmlFor="confirmar-nova-senha"
+                          className="text-xs sm:text-sm font-medium text-slate-700"
+                        >
+                          Confirmar nova senha
+                        </Label>
+                        <Input
+                          id="confirmar-nova-senha"
+                          type={mostrarNovaSenha ? "text" : "password"}
+                          required
+                          minLength={6}
+                          autoComplete="new-password"
+                          placeholder="Repita sua nova senha"
+                          value={confirmarNovaSenha}
+                          onChange={(e) => setConfirmarNovaSenha(e.target.value)}
+                          className="h-12 rounded-xl border-slate-200/90 bg-white text-base sm:text-sm shadow-[0_1px_2px_rgba(11,18,33,0.03)] focus-visible:border-[#1D4ED8] focus-visible:ring-[#1D4ED8]/20"
+                        />
+                      </div>
+
+                      <Button
+                        type="submit"
+                        size="lg"
+                        disabled={carregando}
+                        className="mt-2 h-12 w-full rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-semibold text-sm sm:text-[15px] shadow-xs active:scale-[0.99] transition-all cursor-pointer"
+                      >
+                        {carregando ? (
+                          <span className="inline-flex items-center gap-2">
+                            <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                            <span>Salvando nova senha...</span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-2">
+                            <span>Salvar nova senha e entrar</span>
+                            <ArrowRight className="size-4" aria-hidden="true" />
+                          </span>
+                        )}
+                      </Button>
+
+                      <div className="pt-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void handleCancelarRecuperacao();
+                          }}
+                          className="inline-flex min-h-[44px] items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-[#0B1221] cursor-pointer"
+                        >
+                          <ArrowLeft className="size-4" aria-hidden="true" />
+                          <span>Cancelar e voltar ao login</span>
+                        </button>
+                      </div>
+                    </form>
+                  )}
                 </div>
               )}
             </section>
