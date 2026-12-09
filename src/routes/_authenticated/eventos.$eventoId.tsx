@@ -6,13 +6,12 @@ import {
   ArrowRight,
   Ban,
   Check,
-  CheckCircle2,
-  Clock,
+  Copy,
   Plus,
+  Radio,
   RefreshCw,
-  SlidersHorizontal,
-  Sparkles,
   UserPlus,
+  Users,
 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { useEffect, useState } from "react";
@@ -41,18 +40,17 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { supabase } from "@/integrations/supabase/client";
 import {
+  calcularStatusSugeridoEvento,
   dataHora,
+  ehEtapaFinalizacao,
   moeda,
   ORDEM_STATUS_EVENTO,
-  ETAPAS_FINALIZACAO,
-  ehEtapaFinalizacao,
-  proximoStatus,
-  statusAnterior,
   podeCancelar,
+  proximoStatus,
   ROTULO_STATUS_EVENTO,
   ROTULO_TIPO_VALOR,
+  statusAnterior,
   validarTransicao,
-  calcularStatusSugeridoEvento,
   type StatusEvento,
   type TipoValor,
 } from "@/lib/dominio";
@@ -122,11 +120,18 @@ function Stepper({
   onMudarStatus?: (novo: StatusEvento) => void;
   carregando?: boolean;
 }) {
-  if (atual === "cancelado") return <StatusBadge status="cancelado" />;
+  if (atual === "cancelado") {
+    return (
+      <p className="text-xs text-muted-foreground">
+        Este evento foi cancelado e não permite avanço de etapas.
+      </p>
+    );
+  }
+
   const idx = ORDEM_STATUS_EVENTO.indexOf(atual);
 
   return (
-    <div className="space-y-2 w-full">
+    <div className="space-y-3 w-full">
       <div className="flex flex-wrap items-center gap-1.5">
         {ORDEM_STATUS_EVENTO.map((s, i) => {
           const ehAtivo = i === idx;
@@ -144,64 +149,49 @@ function Stepper({
                 }
               }}
               className={cn(
-                "group relative rounded-lg px-2.5 py-1 text-xs font-medium transition-all inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed select-none",
-                ehAtivo &&
-                  "bg-blue-600 text-white shadow-xs font-bold ring-2 ring-blue-500/30 scale-[1.02]",
-                ehPassado && "bg-muted/70 text-foreground hover:bg-muted border border-border/70",
+                "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer disabled:cursor-not-allowed select-none whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+                ehAtivo && "bg-primary text-primary-foreground font-semibold",
+                ehPassado && "bg-muted/70 text-foreground border border-border hover:bg-muted",
                 !ehAtivo &&
                   !ehPassado &&
                   ehFinalizacao &&
-                  "border border-dashed border-blue-400 bg-blue-50/50 dark:bg-blue-950/20 text-blue-700 dark:text-blue-300 hover:bg-blue-100/60 font-semibold",
+                  "border border-dashed border-primary/40 bg-background text-foreground/80 hover:bg-primary/5 hover:text-primary",
                 !ehAtivo &&
                   !ehPassado &&
                   !ehFinalizacao &&
-                  "border border-dashed border-border text-muted-foreground hover:bg-muted/50",
+                  "border border-border bg-background text-muted-foreground hover:bg-muted/50 hover:text-foreground",
               )}
               title={
                 ehAtivo
                   ? `Etapa atual: ${ROTULO_STATUS_EVENTO[s]}`
-                  : `Mudar manualmente para ${ROTULO_STATUS_EVENTO[s]}`
+                  : `Mudar etapa para ${ROTULO_STATUS_EVENTO[s]}`
               }
             >
-              {ehPassado && <Check className="size-3 text-emerald-600 shrink-0" />}
-              {ehAtivo && (
-                <span className="size-1.5 rounded-full bg-white animate-pulse shrink-0" />
-              )}
-              <span>{ROTULO_STATUS_EVENTO[s]}</span>
-              {ehFinalizacao && (
+              {ehPassado ? (
+                <Check className="size-3 text-emerald-600 shrink-0" aria-hidden="true" />
+              ) : (
                 <span
                   className={cn(
-                    "text-[9px] px-1 py-0.2 rounded-xs font-semibold",
-                    ehAtivo
-                      ? "bg-white/20 text-white"
-                      : "bg-blue-100 text-blue-800 dark:bg-blue-900/60 dark:text-blue-200",
+                    "font-mono text-[10px] tabular-nums",
+                    ehAtivo ? "text-primary-foreground/80" : "text-muted-foreground",
                   )}
                 >
-                  Manual
+                  {String(i + 1).padStart(2, "0")}
                 </span>
               )}
+              <span>{ROTULO_STATUS_EVENTO[s]}</span>
             </button>
           );
         })}
       </div>
 
-      <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground pt-0.5">
-        <span className="inline-flex items-center gap-1">
-          <Sparkles className="size-3 text-amber-500" />
-          <span>
-            <strong>Montagem automática:</strong> Planejamento → Escala → Confirmações → Pronto → Em
-            execução
-          </span>
-        </span>
-        <span className="hidden sm:inline">•</span>
-        <span className="inline-flex items-center gap-1">
-          <SlidersHorizontal className="size-3 text-blue-500" />
-          <span>
-            <strong>Etapas de finalização:</strong> Fechamento → Pagamento → Concluído (controle
-            manual)
-          </span>
-        </span>
-      </div>
+      <p className="text-[11px] leading-relaxed text-muted-foreground">
+        <span className="font-medium text-foreground">Fluxo automático:</span> Planejamento → Escala
+        → Confirmações → Pronto → Em execução
+        <span className="mx-2 text-border">|</span>
+        <span className="font-medium text-foreground">Finalização manual:</span> Fechamento →
+        Pagamento → Concluído
+      </p>
     </div>
   );
 }
@@ -261,10 +251,12 @@ function FormEquipe({
         e.preventDefault();
         criar.mutate();
       }}
-      className="space-y-3"
+      className="space-y-4 pt-1"
     >
       <div className="space-y-1.5">
-        <Label htmlFor="q-nome">Nome da equipe</Label>
+        <Label htmlFor="q-nome" className="text-xs font-medium text-foreground">
+          Nome da equipe
+        </Label>
         <Input
           id="q-nome"
           required
@@ -274,7 +266,9 @@ function FormEquipe({
         />
       </div>
       <div className="space-y-1.5">
-        <Label htmlFor="q-sup">Supervisor</Label>
+        <Label htmlFor="q-sup" className="text-xs font-medium text-foreground">
+          Supervisor
+        </Label>
         <Select value={supervisorId} onValueChange={setSupervisorId}>
           <SelectTrigger id="q-sup">
             <SelectValue placeholder="Sem supervisor" />
@@ -288,9 +282,12 @@ function FormEquipe({
           </SelectContent>
         </Select>
       </div>
-      <DialogFooter>
+      <DialogFooter className="pt-2">
+        <Button type="button" variant="outline" onClick={onFechar}>
+          Cancelar
+        </Button>
         <Button type="submit" disabled={criar.isPending}>
-          Criar equipe
+          {criar.isPending ? "Criando..." : "Criar equipe"}
         </Button>
       </DialogFooter>
     </form>
@@ -383,10 +380,12 @@ function FormEscala({
         }
         salvar.mutate();
       }}
-      className="space-y-3"
+      className="space-y-4 pt-1"
     >
       <div className="space-y-1.5">
-        <Label htmlFor="es-free">Freelancer</Label>
+        <Label htmlFor="es-free" className="text-xs font-medium text-foreground">
+          Freelancer
+        </Label>
         <Select value={freelancerId} onValueChange={setFreelancerId}>
           <SelectTrigger id="es-free">
             <SelectValue placeholder="Escolher freelancer" />
@@ -403,7 +402,9 @@ function FormEscala({
       </div>
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="space-y-1.5">
-          <Label htmlFor="es-valor">Valor combinado (R$)</Label>
+          <Label htmlFor="es-valor" className="text-xs font-medium text-foreground">
+            Valor combinado (R$)
+          </Label>
           <Input
             id="es-valor"
             required
@@ -414,7 +415,9 @@ function FormEscala({
           />
         </div>
         <div className="space-y-1.5">
-          <Label htmlFor="es-tipo">Tipo</Label>
+          <Label htmlFor="es-tipo" className="text-xs font-medium text-foreground">
+            Tipo
+          </Label>
           <Select value={tipo} onValueChange={(v) => setTipo(v as TipoValor)}>
             <SelectTrigger id="es-tipo">
               <SelectValue />
@@ -426,9 +429,12 @@ function FormEscala({
           </Select>
         </div>
       </div>
-      <DialogFooter>
+      <DialogFooter className="pt-2">
+        <Button type="button" variant="outline" onClick={onFechar}>
+          Cancelar
+        </Button>
         <Button type="submit" disabled={salvar.isPending}>
-          {substituindo ? "Substituir" : "Escalar"}
+          {salvar.isPending ? "Salvando..." : substituindo ? "Substituir" : "Escalar"}
         </Button>
       </DialogFooter>
     </form>
@@ -554,7 +560,7 @@ function DetalheEvento() {
   if (evento.isPending) {
     return (
       <AppShell titulo="Evento">
-        <LoadingBloco />
+        <LoadingBloco linhas={5} />
       </AppShell>
     );
   }
@@ -573,6 +579,13 @@ function DetalheEvento() {
   const urlPonto =
     typeof window !== "undefined" ? `${window.location.origin}/ponto/${tokenAtivo}` : "";
 
+  const listaEquipes = equipes.data ?? [];
+  const todasEscalas = listaEquipes.flatMap((q) => q.escalas ?? []);
+  const totalConfirmados = todasEscalas.filter((es) => es.status === "confirmado").length;
+  const totalAtivos = todasEscalas.filter(
+    (es) => es.status !== "substituido" && es.status !== "recusado",
+  ).length;
+
   return (
     <AppShell
       titulo={e.nome}
@@ -585,10 +598,11 @@ function DetalheEvento() {
             <Button
               size="sm"
               variant="outline"
+              className="h-9 px-3 text-xs whitespace-nowrap"
               disabled={mudarStatus.isPending}
               onClick={() => mudarStatus.mutate({ novo: anterior, manual: true })}
             >
-              <ArrowLeft className="size-3.5 mr-1" />
+              <ArrowLeft className="size-3.5" aria-hidden="true" />
               <span>Voltar para {ROTULO_STATUS_EVENTO[anterior]}</span>
             </Button>
           ) : null}
@@ -596,12 +610,12 @@ function DetalheEvento() {
           {proximo ? (
             <Button
               size="sm"
-              className="bg-blue-600 hover:bg-blue-700 text-white font-semibold shadow-xs"
+              className="h-9 px-3.5 text-xs font-semibold whitespace-nowrap"
               disabled={mudarStatus.isPending}
               onClick={() => mudarStatus.mutate({ novo: proximo, manual: true })}
             >
               <span>Avançar para {ROTULO_STATUS_EVENTO[proximo]}</span>
-              <ArrowRight className="size-3.5 ml-1" />
+              <ArrowRight className="size-3.5" aria-hidden="true" />
             </Button>
           ) : null}
 
@@ -609,200 +623,426 @@ function DetalheEvento() {
             <Button
               size="sm"
               variant="outline"
+              className="h-9 px-3 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive whitespace-nowrap"
               disabled={mudarStatus.isPending}
               onClick={() => mudarStatus.mutate({ novo: "cancelado", manual: true })}
             >
-              <Ban className="size-3.5 mr-1" /> Cancelar
+              <Ban className="size-3.5" aria-hidden="true" />
+              <span>Cancelar</span>
             </Button>
           ) : null}
         </div>
       }
     >
-      <div className="mb-5 flex flex-col gap-2.5">
-        <div className="flex items-center gap-2">
-          <StatusBadge status={e.status} />
-          {ehEtapaFinalizacao(e.status) ? (
-            <span className="text-[11px] font-semibold text-blue-700 dark:text-blue-300 bg-blue-100 dark:bg-blue-950 px-2 py-0.5 rounded-md border border-blue-200 dark:border-blue-900">
-              Etapa de Finalização Manual
-            </span>
-          ) : (
-            <span className="text-[11px] font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 px-2 py-0.5 rounded-md border border-amber-200/60 dark:border-amber-900/40">
-              Montagem Automática
-            </span>
-          )}
-        </div>
-        <Stepper
-          atual={e.status}
-          onMudarStatus={(novo) => mudarStatus.mutate({ novo, manual: true })}
-          carregando={mudarStatus.isPending}
-        />
-      </div>
-
-      <Tabs defaultValue="equipes">
-        <TabsList>
-          <TabsTrigger value="equipes">Equipes e escala</TabsTrigger>
-          <TabsTrigger value="ponto">QR Code de ponto</TabsTrigger>
-        </TabsList>
-
-        <TabsContent value="equipes" className="space-y-4">
-          <Button size="sm" variant="outline" onClick={() => setNovaEquipe(true)}>
-            <Plus className="size-4" /> Nova equipe
-          </Button>
-
-          {equipes.isPending ? (
-            <LoadingBloco />
-          ) : equipes.isError ? (
-            <ErrorState error={equipes.error} onRetry={() => equipes.refetch()} />
-          ) : equipes.data.length === 0 ? (
-            <EmptyState
-              titulo="Nenhuma equipe"
-              descricao="Crie uma equipe para escalar os freelancers."
-            />
-          ) : (
-            equipes.data.map((q) => (
-              <section key={q.id} className="rounded-md border border-border bg-card">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
-                  <div>
-                    <h2 className="text-sm font-semibold">{q.nome}</h2>
-                    <p className="text-xs text-muted-foreground">
-                      Supervisor: {q.usuarios?.nome ?? "não definido"}
-                    </p>
-                  </div>
-                  <Button size="sm" variant="outline" onClick={() => setEscalando(q.id)}>
-                    <UserPlus className="size-4" /> Escalar
-                  </Button>
-                </div>
-                {q.escalas.length === 0 ? (
-                  <p className="px-4 py-6 text-center text-sm text-muted-foreground">
-                    Ninguém escalado nesta equipe.
-                  </p>
-                ) : (
-                  <ul className="divide-y divide-border">
-                    {q.escalas.map((es) => (
-                      <li
-                        key={es.id}
-                        className="flex flex-wrap items-center justify-between gap-2 px-4 py-3"
-                      >
-                        <div className="min-w-0">
-                          <p className="truncate text-sm font-medium">{es.freelancers?.nome}</p>
-                          <p className="truncate text-xs text-muted-foreground">
-                            {moeda(es.valor_combinado)} · {ROTULO_TIPO_VALOR[es.tipo_valor]}
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <StatusBadge status={es.status} />
-                          {es.status === "convidado" ? (
-                            <>
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                onClick={() =>
-                                  mudarEscala.mutate({ id: es.id, status: "confirmado" })
-                                }
-                              >
-                                Confirmar
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                onClick={() =>
-                                  mudarEscala.mutate({ id: es.id, status: "recusado" })
-                                }
-                              >
-                                Recusar
-                              </Button>
-                            </>
-                          ) : null}
-                          {es.status === "recusado" ? (
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              onClick={() =>
-                                setSubstituindo({
-                                  equipeId: q.id,
-                                  id: es.id,
-                                  valor: Number(es.valor_combinado),
-                                  tipo: es.tipo_valor,
-                                })
-                              }
-                            >
-                              Substituir
-                            </Button>
-                          ) : null}
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </section>
-            ))
-          )}
-        </TabsContent>
-
-        <TabsContent value="ponto">
-          <div className="flex flex-col items-start gap-4 rounded-md border border-border bg-card p-4 sm:flex-row sm:items-center">
-            <div className="rounded-md bg-white p-3">
-              {urlPonto ? <QRCodeSVG value={urlPonto} size={148} /> : null}
+      <div className="space-y-6">
+        {/* Linha do tempo do ciclo do evento */}
+        <section className="rounded-xl border border-border bg-card p-4 sm:p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/80 pb-3.5">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <StatusBadge status={e.status} />
+              <span className="text-xs text-muted-foreground">
+                {ehEtapaFinalizacao(e.status)
+                  ? "Etapa de finalização sob controle manual"
+                  : "Avanço automático conforme montagem e data do evento"}
+              </span>
             </div>
-            <div className="min-w-0">
-              <p className="text-sm font-medium">QR Code de ponto deste evento</p>
-              <p className="mt-1 text-sm text-muted-foreground">
-                A equipe registra entrada, intervalo e saída lendo este código e informando o CPF.
-              </p>
-              <p className="mt-2 break-all text-xs text-muted-foreground">{urlPonto}</p>
-              {e.qr_code_expira_em ? (
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Válido até {dataHora(e.qr_code_expira_em)}.
-                </p>
-              ) : null}
-              <div className="mt-3 flex gap-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    navigator.clipboard.writeText(urlPonto);
-                    toast.success("Link copiado.");
-                  }}
-                >
-                  Copiar link
-                </Button>
-                <Button asChild size="sm" variant="outline">
-                  <Link to="/operacao/$eventoId" params={{ eventoId }}>
-                    Painel de operação
-                  </Link>
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={rotacionarQr.isPending}
-                  onClick={() => rotacionarQr.mutate()}
-                >
-                  <RefreshCw className="size-4" /> Trocar QR
-                </Button>
-              </div>
 
-              {typeof window !== "undefined" &&
-              (window.location.hostname === "localhost" ||
-                window.location.hostname === "127.0.0.1") ? (
-                <div className="mt-4 rounded-md border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-800 dark:text-amber-200">
-                  <p className="font-semibold">Aviso de teste local (localhost):</p>
-                  <p className="mt-0.5 leading-relaxed">
-                    Você está no computador em <code>localhost</code>. Para escanear o QR Code no
-                    celular, acesse este painel pelo IP da sua rede (ex:{" "}
-                    <code>http://192.168.x.x:3000</code>) ou pelo link público da sua publicação na
-                    Vercel.
-                  </p>
-                </div>
-              ) : null}
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground tabular-nums">
+              <span className="inline-flex items-center gap-1.5">
+                <Users className="size-3.5 text-muted-foreground/80" aria-hidden="true" />
+                <strong className="font-semibold text-foreground">
+                  {listaEquipes.length}
+                </strong>{" "}
+                {listaEquipes.length === 1 ? "equipe" : "equipes"}
+              </span>
+              <span>
+                <strong className="font-semibold text-foreground">{totalConfirmados}</strong> de{" "}
+                <strong className="font-semibold text-foreground">{totalAtivos}</strong> confirmados
+              </span>
             </div>
           </div>
-        </TabsContent>
-      </Tabs>
+
+          <Stepper
+            atual={e.status}
+            onMudarStatus={(novo) => mudarStatus.mutate({ novo, manual: true })}
+            carregando={mudarStatus.isPending}
+          />
+        </section>
+
+        {/* Abas operacionais: Equipes e QR Code */}
+        <Tabs defaultValue="equipes" className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <TabsList>
+              <TabsTrigger value="equipes">
+                Equipes e escala
+                {totalAtivos > 0 ? (
+                  <span className="ml-1.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+                    ({totalAtivos})
+                  </span>
+                ) : null}
+              </TabsTrigger>
+              <TabsTrigger value="ponto">QR Code de ponto</TabsTrigger>
+            </TabsList>
+
+            <div className="flex items-center gap-2">
+              <Button
+                asChild
+                size="sm"
+                variant="outline"
+                className="h-9 px-3 text-xs whitespace-nowrap"
+              >
+                <Link to="/operacao/$eventoId" params={{ eventoId }}>
+                  <Radio className="size-3.5 text-primary" aria-hidden="true" />
+                  <span>Painel de operação</span>
+                </Link>
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-9 px-3 text-xs whitespace-nowrap"
+                onClick={() => setNovaEquipe(true)}
+              >
+                <Plus className="size-3.5" aria-hidden="true" />
+                <span>Nova equipe</span>
+              </Button>
+            </div>
+          </div>
+
+          <TabsContent value="equipes" className="space-y-4 mt-0">
+            {equipes.isPending ? (
+              <LoadingBloco />
+            ) : equipes.isError ? (
+              <ErrorState error={equipes.error} onRetry={() => equipes.refetch()} />
+            ) : listaEquipes.length === 0 ? (
+              <div className="rounded-xl border border-border bg-card p-6 sm:p-8">
+                <EmptyState
+                  titulo="Nenhuma equipe cadastrada"
+                  descricao="Crie uma equipe para organizar supervisores e escalar os freelancers deste evento."
+                  acao={
+                    <Button size="sm" onClick={() => setNovaEquipe(true)}>
+                      <Plus className="size-3.5" aria-hidden="true" />
+                      <span>Criar primeira equipe</span>
+                    </Button>
+                  }
+                />
+              </div>
+            ) : (
+              listaEquipes.map((q) => {
+                const confirmadosEquipe = q.escalas.filter(
+                  (es) => es.status === "confirmado",
+                ).length;
+                const ativosEquipe = q.escalas.filter(
+                  (es) => es.status !== "substituido" && es.status !== "recusado",
+                ).length;
+
+                return (
+                  <section
+                    key={q.id}
+                    className="rounded-xl border border-border bg-card overflow-hidden"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3.5 sm:px-5">
+                      <div>
+                        <h2 className="font-display text-sm font-semibold text-foreground">
+                          {q.nome}
+                        </h2>
+                        <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">
+                          Supervisor: {q.usuarios?.nome ?? "não definido"} · {confirmadosEquipe} de{" "}
+                          {ativosEquipe} confirmados
+                        </p>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-8 px-3 text-xs whitespace-nowrap"
+                        onClick={() => setEscalando(q.id)}
+                      >
+                        <UserPlus className="size-3.5" aria-hidden="true" />
+                        <span>Escalar</span>
+                      </Button>
+                    </div>
+
+                    {q.escalas.length === 0 ? (
+                      <p className="px-5 py-8 text-center text-xs text-muted-foreground">
+                        Ninguém escalado nesta equipe ainda. Clique em Escalar para convidar um
+                        colaborador.
+                      </p>
+                    ) : (
+                      <>
+                        {/* Mobile: linhas limpas */}
+                        <ul className="sm:hidden divide-y divide-border/70">
+                          {q.escalas.map((es) => (
+                            <li key={es.id} className="p-4 space-y-2.5">
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <p className="truncate text-sm font-semibold text-foreground">
+                                    {es.freelancers?.nome}
+                                  </p>
+                                  <p className="truncate text-xs text-muted-foreground">
+                                    {es.freelancers?.funcao ? `${es.freelancers.funcao} · ` : ""}
+                                    <span className="font-mono tabular-nums">
+                                      {moeda(es.valor_combinado)}
+                                    </span>{" "}
+                                    ({ROTULO_TIPO_VALOR[es.tipo_valor]})
+                                  </p>
+                                </div>
+                                <StatusBadge status={es.status} />
+                              </div>
+
+                              {es.status === "convidado" || es.status === "recusado" ? (
+                                <div className="flex items-center justify-end gap-2 pt-1">
+                                  {es.status === "convidado" ? (
+                                    <>
+                                      <Button
+                                        size="sm"
+                                        variant="outline"
+                                        className="h-9 px-3 text-xs"
+                                        disabled={mudarEscala.isPending}
+                                        onClick={() =>
+                                          mudarEscala.mutate({ id: es.id, status: "confirmado" })
+                                        }
+                                      >
+                                        Confirmar
+                                      </Button>
+                                      <Button
+                                        size="sm"
+                                        variant="ghost"
+                                        className="h-9 px-3 text-xs text-muted-foreground hover:text-destructive"
+                                        disabled={mudarEscala.isPending}
+                                        onClick={() =>
+                                          mudarEscala.mutate({ id: es.id, status: "recusado" })
+                                        }
+                                      >
+                                        Recusar
+                                      </Button>
+                                    </>
+                                  ) : null}
+                                  {es.status === "recusado" ? (
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      className="h-9 px-3 text-xs"
+                                      onClick={() =>
+                                        setSubstituindo({
+                                          equipeId: q.id,
+                                          id: es.id,
+                                          valor: Number(es.valor_combinado),
+                                          tipo: es.tipo_valor,
+                                        })
+                                      }
+                                    >
+                                      Substituir
+                                    </Button>
+                                  ) : null}
+                                </div>
+                              ) : null}
+                            </li>
+                          ))}
+                        </ul>
+
+                        {/* Desktop: tabela estruturada */}
+                        <div className="hidden sm:block overflow-x-auto">
+                          <table className="w-full text-left text-xs">
+                            <thead className="border-b border-border bg-muted/30 text-xs font-medium text-muted-foreground">
+                              <tr>
+                                <th className="px-5 py-2.5 font-medium">Colaborador</th>
+                                <th className="px-3 py-2.5 font-medium">Função</th>
+                                <th className="px-3 py-2.5 font-medium">Acordo</th>
+                                <th className="px-3 py-2.5 font-medium">Status</th>
+                                <th className="px-5 py-2.5 text-right font-medium">Ações</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-border/70">
+                              {q.escalas.map((es) => (
+                                <tr key={es.id} className="transition-colors hover:bg-muted/35">
+                                  <td className="px-5 py-3 font-medium text-foreground">
+                                    {es.freelancers?.nome}
+                                  </td>
+                                  <td className="px-3 py-3 text-muted-foreground">
+                                    {es.freelancers?.funcao || "—"}
+                                  </td>
+                                  <td className="px-3 py-3 whitespace-nowrap">
+                                    <span className="font-mono font-semibold text-foreground tabular-nums">
+                                      {moeda(es.valor_combinado)}
+                                    </span>
+                                    <span className="ml-1.5 text-muted-foreground">
+                                      {ROTULO_TIPO_VALOR[es.tipo_valor]}
+                                    </span>
+                                  </td>
+                                  <td className="px-3 py-3 whitespace-nowrap">
+                                    <StatusBadge status={es.status} />
+                                  </td>
+                                  <td className="px-5 py-3 text-right whitespace-nowrap">
+                                    <div className="inline-flex items-center justify-end gap-1.5">
+                                      {es.status === "convidado" ? (
+                                        <>
+                                          <Button
+                                            size="sm"
+                                            variant="outline"
+                                            className="h-8 px-2.5 text-xs"
+                                            disabled={mudarEscala.isPending}
+                                            onClick={() =>
+                                              mudarEscala.mutate({
+                                                id: es.id,
+                                                status: "confirmado",
+                                              })
+                                            }
+                                          >
+                                            Confirmar
+                                          </Button>
+                                          <Button
+                                            size="sm"
+                                            variant="ghost"
+                                            className="h-8 px-2.5 text-xs text-muted-foreground hover:text-destructive"
+                                            disabled={mudarEscala.isPending}
+                                            onClick={() =>
+                                              mudarEscala.mutate({
+                                                id: es.id,
+                                                status: "recusado",
+                                              })
+                                            }
+                                          >
+                                            Recusar
+                                          </Button>
+                                        </>
+                                      ) : null}
+                                      {es.status === "recusado" ? (
+                                        <Button
+                                          size="sm"
+                                          variant="outline"
+                                          className="h-8 px-2.5 text-xs"
+                                          onClick={() =>
+                                            setSubstituindo({
+                                              equipeId: q.id,
+                                              id: es.id,
+                                              valor: Number(es.valor_combinado),
+                                              tipo: es.tipo_valor,
+                                            })
+                                          }
+                                        >
+                                          Substituir
+                                        </Button>
+                                      ) : null}
+                                      {es.status !== "convidado" && es.status !== "recusado" ? (
+                                        <span className="text-muted-foreground">—</span>
+                                      ) : null}
+                                    </div>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </>
+                    )}
+                  </section>
+                );
+              })
+            )}
+          </TabsContent>
+
+          <TabsContent value="ponto" className="mt-0">
+            <section className="rounded-xl border border-border bg-card p-5 sm:p-6">
+              <div className="grid gap-6 md:grid-cols-[196px_1fr] items-start">
+                <div className="flex flex-col items-center justify-center rounded-xl border border-border bg-white p-3.5">
+                  {urlPonto ? (
+                    <QRCodeSVG value={urlPonto} size={164} />
+                  ) : (
+                    <div className="size-[164px] rounded-lg bg-muted/50" />
+                  )}
+                </div>
+
+                <div className="min-w-0 space-y-4">
+                  <div>
+                    <h2 className="font-display text-base font-semibold text-foreground">
+                      QR Code de ponto deste evento
+                    </h2>
+                    <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                      A equipe registra entrada, intervalo e saída lendo este código, informando o
+                      CPF e enviando uma selfie auditável para conferência do supervisor.
+                    </p>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <p className="text-[11px] font-medium text-muted-foreground">
+                      Link público de registro
+                    </p>
+                    <div className="rounded-lg border border-border bg-muted/35 px-3 py-2 font-mono text-xs text-foreground break-all select-all">
+                      {urlPonto}
+                    </div>
+                    {e.qr_code_expira_em ? (
+                      <p className="text-xs text-muted-foreground tabular-nums">
+                        Válido até{" "}
+                        <span className="font-mono text-foreground">
+                          {dataHora(e.qr_code_expira_em)}
+                        </span>
+                        .
+                      </p>
+                    ) : null}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-9 px-3 text-xs whitespace-nowrap"
+                      onClick={() => {
+                        navigator.clipboard.writeText(urlPonto);
+                        toast.success("Link copiado.");
+                      }}
+                    >
+                      <Copy className="size-3.5" aria-hidden="true" />
+                      <span>Copiar link</span>
+                    </Button>
+                    <Button
+                      asChild
+                      size="sm"
+                      variant="outline"
+                      className="h-9 px-3 text-xs whitespace-nowrap"
+                    >
+                      <Link to="/operacao/$eventoId" params={{ eventoId }}>
+                        <Radio className="size-3.5 text-primary" aria-hidden="true" />
+                        <span>Painel de operação</span>
+                      </Link>
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-9 px-3 text-xs whitespace-nowrap"
+                      disabled={rotacionarQr.isPending}
+                      onClick={() => rotacionarQr.mutate()}
+                    >
+                      <RefreshCw
+                        className={cn("size-3.5", rotacionarQr.isPending && "animate-spin")}
+                        aria-hidden="true"
+                      />
+                      <span>{rotacionarQr.isPending ? "Gerando..." : "Trocar QR"}</span>
+                    </Button>
+                  </div>
+
+                  {typeof window !== "undefined" &&
+                  (window.location.hostname === "localhost" ||
+                    window.location.hostname === "127.0.0.1") ? (
+                    <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
+                      <p className="font-semibold">Aviso de teste local (localhost)</p>
+                      <p className="mt-0.5 leading-relaxed">
+                        Você está no computador em <code>localhost</code>. Para escanear o QR Code
+                        no celular, acesse este painel pelo IP da sua rede (ex:{" "}
+                        <code>http://192.168.x.x:3000</code>) ou pelo link público da sua publicação
+                        na Vercel.
+                      </p>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            </section>
+          </TabsContent>
+        </Tabs>
+      </div>
 
       <Dialog open={novaEquipe} onOpenChange={setNovaEquipe}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Nova equipe</DialogTitle>
+            <DialogTitle className="font-display">Nova equipe</DialogTitle>
           </DialogHeader>
           <FormEquipe
             eventoId={eventoId}
@@ -815,7 +1055,7 @@ function DetalheEvento() {
       <Dialog open={Boolean(escalando)} onOpenChange={(o) => !o && setEscalando(null)}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Escalar freelancer</DialogTitle>
+            <DialogTitle className="font-display">Escalar freelancer</DialogTitle>
           </DialogHeader>
           {escalando ? (
             <FormEscala
@@ -831,7 +1071,7 @@ function DetalheEvento() {
       <Dialog open={Boolean(substituindo)} onOpenChange={(o) => !o && setSubstituindo(null)}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Substituir freelancer</DialogTitle>
+            <DialogTitle className="font-display">Substituir freelancer</DialogTitle>
           </DialogHeader>
           {substituindo ? (
             <FormEscala

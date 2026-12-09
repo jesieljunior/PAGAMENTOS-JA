@@ -1,6 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, Link } from "@tanstack/react-router";
+import { useServerFn } from "@tanstack/react-start";
 import {
+  AlertCircle,
   Check,
   CheckCircle2,
   Clock,
@@ -10,10 +12,11 @@ import {
   Image,
   MapPin,
   Plus,
+  Radio,
   RefreshCw,
+  Search,
   X,
 } from "lucide-react";
-import { useServerFn } from "@tanstack/react-start";
 import { useState } from "react";
 import { toast } from "sonner";
 
@@ -21,7 +24,6 @@ import { AppShell } from "@/components/app-shell";
 import { EmptyState, ErrorState, LoadingBloco } from "@/components/states";
 import { StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
 import {
   Dialog,
   DialogContent,
@@ -29,6 +31,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
   Select,
@@ -38,14 +41,15 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { supabase } from "@/integrations/supabase/client";
 import { useSessao } from "@/hooks/use-sessao";
+import { supabase } from "@/integrations/supabase/client";
+import { hora, ROTULO_METODO, ROTULO_TIPO_PONTO, type TipoPonto } from "@/lib/dominio";
 import {
   carregarOperacaoEvento,
   decidirPonto as decidirPontoSeguro,
   lancarPontoManual,
 } from "@/lib/operacao.functions";
-import { hora, ROTULO_METODO, ROTULO_TIPO_PONTO, type TipoPonto } from "@/lib/dominio";
+import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/_authenticated/operacao/$eventoId")({
   head: () => ({
@@ -128,6 +132,7 @@ function OperacaoEvento() {
   const [filtro, setFiltro] = useState<
     "todos" | "pendentes" | "presentes" | "concluidos" | "sem_ponto"
   >("todos");
+  const [busca, setBusca] = useState("");
   const decidirFn = useServerFn(decidirPontoSeguro);
   const carregarFn = useServerFn(carregarOperacaoEvento);
 
@@ -340,7 +345,7 @@ function OperacaoEvento() {
   if (evento.isPending) {
     return (
       <AppShell titulo="Operação">
-        <LoadingBloco />
+        <LoadingBloco linhas={5} />
       </AppShell>
     );
   }
@@ -352,12 +357,64 @@ function OperacaoEvento() {
     );
   }
 
+  const termo = busca.trim().toLowerCase();
+  const equipesFiltradas = (equipes.data ?? [])
+    .map((q) => {
+      const escalasFiltradas = (q.escalas ?? [])
+        .filter((es) => es.status !== "substituido" && es.status !== "recusado")
+        .filter((es) => {
+          const pontosValidos = (es.pontos ?? []).filter((p) => p.status !== "recusado");
+          const temSaida = pontosValidos.some((p) => p.tipo === "saida");
+          const temEntrada = pontosValidos.some((p) => p.tipo === "entrada");
+          if (filtro === "pendentes") {
+            return (es.pontos ?? []).some((p) => p.status === "pendente");
+          }
+          if (filtro === "presentes") return temEntrada && !temSaida;
+          if (filtro === "concluidos") return temSaida;
+          if (filtro === "sem_ponto") return (es.pontos ?? []).length === 0;
+          return true;
+        })
+        .filter((es) => {
+          if (!termo) return true;
+          return (
+            (es.freelancers?.nome ?? "").toLowerCase().includes(termo) ||
+            (es.freelancers?.funcao ?? "").toLowerCase().includes(termo) ||
+            q.nome.toLowerCase().includes(termo)
+          );
+        });
+
+      return { ...q, escalasFiltradas };
+    })
+    .filter((q) => (filtro === "todos" && !termo) || q.escalasFiltradas.length > 0);
+
+  const filtrosDisponiveis: Array<{
+    id: typeof filtro;
+    rotulo: string;
+    total: number;
+  }> = [
+    { id: "todos", rotulo: "Todos", total: totalEscalados },
+    { id: "pendentes", rotulo: "Pendentes", total: totalPendentes },
+    { id: "presentes", rotulo: "Em campo", total: totalPresentes },
+    { id: "concluidos", rotulo: "Concluídos", total: totalConcluidos },
+    { id: "sem_ponto", rotulo: "Sem ponto", total: totalEscalados - totalComPonto },
+  ];
+
   return (
     <AppShell
       titulo={evento.data.nome}
-      descricao={`Operação em campo & Folha de Ponto${evento.data.local ? ` · ${evento.data.local}` : ""}`}
+      descricao={`Operação em campo e folha de ponto${evento.data.local ? ` · ${evento.data.local}` : ""}`}
       acoes={
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            asChild
+            size="sm"
+            variant="ghost"
+            className="hidden sm:inline-flex h-9 px-3 text-xs text-muted-foreground hover:text-foreground whitespace-nowrap"
+          >
+            <Link to="/eventos/$eventoId" params={{ eventoId }}>
+              Ver evento
+            </Link>
+          </Button>
           <Button
             size="sm"
             variant="outline"
@@ -366,11 +423,14 @@ function OperacaoEvento() {
               toast.success("Atualizando registros de presença...");
             }}
             disabled={equipes.isFetching}
-            className="h-8 text-xs font-medium"
+            className="h-9 px-3 text-xs font-medium whitespace-nowrap"
             title="Sincronizar batidas em tempo real"
           >
-            <RefreshCw className={cn("size-3.5 mr-1", equipes.isFetching && "animate-spin")} />
-            {equipes.isFetching ? "Sincronizando..." : "Sincronizar"}
+            <RefreshCw
+              className={cn("size-3.5", equipes.isFetching && "animate-spin")}
+              aria-hidden="true"
+            />
+            <span>{equipes.isFetching ? "Sincronizando..." : "Sincronizar"}</span>
           </Button>
 
           {totalPendentes > 0 ? (
@@ -378,164 +438,192 @@ function OperacaoEvento() {
               size="sm"
               onClick={() => aprovarTodos.mutate()}
               disabled={aprovarTodos.isPending}
-              className="bg-emerald-600 hover:bg-emerald-700 text-white h-8 text-xs"
+              className="h-9 px-3.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold whitespace-nowrap"
             >
-              <Check className="size-3.5 mr-1" />
-              {aprovarTodos.isPending ? "Aprovando..." : `Aprovar Todos (${totalPendentes})`}
+              <Check className="size-3.5" aria-hidden="true" />
+              <span>
+                {aprovarTodos.isPending ? "Aprovando..." : `Aprovar todos (${totalPendentes})`}
+              </span>
             </Button>
           ) : null}
           <StatusBadge status={evento.data.status} />
         </div>
       }
     >
-      {/* Executive KPI Cards */}
-      <div className="mb-6 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-        <div className="rounded-xl border border-border bg-card p-4 shadow-xs">
-          <p className="text-xs font-medium text-muted-foreground">Total Escalados</p>
-          <p className="mt-1.5 text-2xl font-bold text-foreground">{totalEscalados}</p>
-          <p className="text-[11px] text-muted-foreground mt-0.5">Colaboradores no evento</p>
-        </div>
-
-        <div className="rounded-xl border border-border bg-card p-4 shadow-xs">
-          <p className="text-xs font-medium text-muted-foreground">Em Campo</p>
-          <div className="mt-1.5 flex items-baseline gap-2">
-            <span className="text-2xl font-bold text-blue-600 dark:text-blue-400">
-              {totalPresentes}
-            </span>
-            <span className="text-xs text-muted-foreground">
-              ({totalEscalados > 0 ? Math.round((totalPresentes / totalEscalados) * 100) : 0}%)
-            </span>
-          </div>
-          <p className="text-[11px] text-muted-foreground mt-0.5">Com entrada ativa</p>
-        </div>
-
-        <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4 shadow-xs">
-          <p className="text-xs font-medium text-emerald-800 dark:text-emerald-300">
-            Jornadas Concluídas
-          </p>
-          <div className="mt-1.5 flex items-baseline gap-2">
-            <span className="text-2xl font-bold text-emerald-600 dark:text-emerald-400">
-              {totalConcluidos}
-            </span>
-            <span className="text-xs text-muted-foreground">
-              ({totalEscalados > 0 ? Math.round((totalConcluidos / totalEscalados) * 100) : 0}%)
-            </span>
-          </div>
-          <p className="text-[11px] text-muted-foreground mt-0.5">Saída registrada</p>
-        </div>
-
-        <div
-          className={cn(
-            "rounded-xl border p-4 shadow-xs transition-colors",
-            totalPendentes > 0 ? "border-amber-500/40 bg-amber-500/10" : "border-border bg-card",
-          )}
+      <div className="space-y-6">
+        {/* Faixa Unificada de Indicadores Operacionais */}
+        <section
+          aria-label="Indicadores de presença"
+          className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 rounded-xl border border-border bg-card overflow-hidden divide-y sm:divide-y-0 divide-x divide-border/80"
         >
-          <p className="text-xs font-medium text-muted-foreground">Pontos a Conferir</p>
-          <p
-            className={cn(
-              "mt-1.5 text-2xl font-bold",
-              totalPendentes > 0 ? "text-amber-600 dark:text-amber-400" : "text-foreground",
-            )}
+          <div className="p-4 sm:p-5">
+            <p className="text-xs font-medium text-muted-foreground">Total escalados</p>
+            <p className="mt-2 font-display text-2xl font-bold tracking-tight text-foreground tabular-nums">
+              {totalEscalados}
+            </p>
+            <p className="mt-1 text-xs text-muted-foreground">Colaboradores no evento</p>
+          </div>
+
+          <div className="p-4 sm:p-5">
+            <p className="text-xs font-medium text-muted-foreground">Em campo</p>
+            <div className="mt-2 flex items-baseline gap-2">
+              <span
+                className={cn(
+                  "font-display text-2xl font-bold tracking-tight tabular-nums",
+                  totalPresentes > 0 ? "text-primary" : "text-foreground",
+                )}
+              >
+                {totalPresentes}
+              </span>
+              <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                {totalEscalados > 0 ? Math.round((totalPresentes / totalEscalados) * 100) : 0}%
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-muted-foreground">Entrada ativa</p>
+          </div>
+
+          <div className="p-4 sm:p-5">
+            <p className="text-xs font-medium text-muted-foreground">Jornadas concluídas</p>
+            <div className="mt-2 flex items-baseline gap-2">
+              <span className="font-display text-2xl font-bold tracking-tight text-emerald-700 dark:text-emerald-400 tabular-nums">
+                {totalConcluidos}
+              </span>
+              <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                {totalEscalados > 0 ? Math.round((totalConcluidos / totalEscalados) * 100) : 0}%
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-muted-foreground">Saída registrada</p>
+          </div>
+
+          <div className="p-4 sm:p-5">
+            <p className="text-xs font-medium text-muted-foreground">Pontos a conferir</p>
+            <p
+              className={cn(
+                "mt-2 font-display text-2xl font-bold tracking-tight tabular-nums",
+                totalPendentes > 0 ? "text-amber-700 dark:text-amber-400" : "text-foreground",
+              )}
+            >
+              {totalPendentes}
+            </p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {totalPendentes > 0 ? "Aguardando decisão" : "Sem pendências"}
+            </p>
+          </div>
+
+          <div className="p-4 sm:p-5">
+            <p className="text-xs font-medium text-muted-foreground">Ocorrências</p>
+            <p className="mt-2 font-display text-2xl font-bold tracking-tight text-foreground tabular-nums">
+              {totalOcorrencias}
+            </p>
+            <p className="mt-1 text-xs text-muted-foreground">Registros de campo</p>
+          </div>
+        </section>
+
+        {/* Barra de Filtros Segmentada e Busca de Colaborador */}
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div
+            role="tablist"
+            aria-label="Filtrar colaboradores por status de presença"
+            className="inline-flex flex-wrap items-center gap-0.5 rounded-lg bg-muted/70 p-0.5 text-xs"
           >
-            {totalPendentes}
-          </p>
-          <p className="text-[11px] text-muted-foreground mt-0.5">Aguardando decisão</p>
+            {filtrosDisponiveis.map((item) => {
+              const ativo = filtro === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={ativo}
+                  onClick={() => setFiltro(item.id)}
+                  className={cn(
+                    "h-8 px-2.5 rounded-md transition-colors text-xs whitespace-nowrap tabular-nums cursor-pointer",
+                    ativo
+                      ? "bg-card text-foreground font-semibold shadow-2xs"
+                      : "text-muted-foreground font-medium hover:text-foreground",
+                  )}
+                >
+                  {item.rotulo} ({item.total})
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="relative w-full sm:w-64">
+            <Search
+              className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 size-3.5 text-muted-foreground"
+              aria-hidden="true"
+            />
+            <Input
+              type="search"
+              placeholder="Buscar colaborador ou função"
+              aria-label="Buscar colaborador ou função"
+              value={busca}
+              onChange={(e) => setBusca(e.target.value)}
+              className="h-9 w-full pl-8 text-xs rounded-lg bg-card"
+            />
+          </div>
         </div>
 
-        <div className="rounded-xl border border-border bg-card p-4 shadow-xs">
-          <p className="text-xs font-medium text-muted-foreground">Ocorrências</p>
-          <p className="mt-1.5 text-2xl font-bold text-foreground">{totalOcorrencias}</p>
-          <p className="text-[11px] text-muted-foreground mt-0.5">Registros da equipe</p>
-        </div>
-      </div>
+        {/* Lista de Equipes e Batidas */}
+        {equipes.isPending ? (
+          <LoadingBloco linhas={5} />
+        ) : equipes.isError ? (
+          <ErrorState error={equipes.error} onRetry={() => equipes.refetch()} />
+        ) : !equipes.data || equipes.data.length === 0 ? (
+          <div className="rounded-xl border border-border bg-card p-6 sm:p-8">
+            <EmptyState
+              titulo="Sem equipes cadastradas"
+              descricao="Monte as equipes e a escala na tela do evento para acompanhar a presença aqui."
+              acao={
+                <Button asChild size="sm" variant="outline">
+                  <Link to="/eventos/$eventoId" params={{ eventoId }}>
+                    Ir para equipes do evento
+                  </Link>
+                </Button>
+              }
+            />
+          </div>
+        ) : equipesFiltradas.length === 0 ? (
+          <div className="rounded-xl border border-border bg-card p-6 sm:p-8">
+            <EmptyState
+              titulo="Nenhum colaborador encontrado"
+              descricao="Ajuste o filtro de presença ou a busca para visualizar os registros."
+              acao={
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setFiltro("todos");
+                    setBusca("");
+                  }}
+                >
+                  Limpar filtros
+                </Button>
+              }
+            />
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {equipesFiltradas.map((q) => (
+              <section
+                key={q.id}
+                className="rounded-xl border border-border bg-card overflow-hidden"
+              >
+                <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3 sm:px-5 bg-muted/20">
+                  <h2 className="font-display text-sm font-semibold text-foreground">{q.nome}</h2>
+                  <span className="text-xs text-muted-foreground tabular-nums">
+                    {q.escalasFiltradas.length}{" "}
+                    {q.escalasFiltradas.length === 1 ? "colaborador" : "colaboradores"}
+                  </span>
+                </div>
 
-      {/* Filter Tabs */}
-      <div className="mb-4 flex flex-wrap items-center gap-2">
-        <Button
-          size="sm"
-          variant={filtro === "todos" ? "default" : "outline"}
-          onClick={() => setFiltro("todos")}
-          className="h-8 text-xs font-medium"
-        >
-          Todos ({totalEscalados})
-        </Button>
-        <Button
-          size="sm"
-          variant={filtro === "pendentes" ? "default" : "outline"}
-          onClick={() => setFiltro("pendentes")}
-          className={cn(
-            "h-8 text-xs font-medium",
-            totalPendentes > 0 && filtro !== "pendentes" && "border-amber-500/50 text-amber-600",
-          )}
-        >
-          Pendentes ({totalPendentes})
-        </Button>
-        <Button
-          size="sm"
-          variant={filtro === "presentes" ? "default" : "outline"}
-          onClick={() => setFiltro("presentes")}
-          className="h-8 text-xs font-medium"
-        >
-          Em Campo ({totalPresentes})
-        </Button>
-        <Button
-          size="sm"
-          variant={filtro === "concluidos" ? "default" : "outline"}
-          onClick={() => setFiltro("concluidos")}
-          className={cn(
-            "h-8 text-xs font-medium",
-            totalConcluidos > 0 &&
-              filtro !== "concluidos" &&
-              "border-emerald-500/50 text-emerald-600",
-          )}
-        >
-          Jornada Concluída ({totalConcluidos})
-        </Button>
-        <Button
-          size="sm"
-          variant={filtro === "sem_ponto" ? "default" : "outline"}
-          onClick={() => setFiltro("sem_ponto")}
-          className="h-8 text-xs font-medium"
-        >
-          Sem Ponto ({totalEscalados - totalComPonto})
-        </Button>
-      </div>
-      {equipes.isPending ? (
-        <LoadingBloco />
-      ) : equipes.isError ? (
-        <ErrorState error={equipes.error} onRetry={() => equipes.refetch()} />
-      ) : !equipes.data || equipes.data.length === 0 ? (
-        <EmptyState titulo="Sem equipes" descricao="Monte a equipe e a escala na tela do evento." />
-      ) : (
-        <div className="space-y-4">
-          {(equipes.data ?? []).map((q) => {
-            const escalasFiltradas = (q.escalas ?? [])
-              .filter((es) => es.status !== "substituido" && es.status !== "recusado")
-              .filter((es) => {
-                const pontosValidos = (es.pontos ?? []).filter((p) => p.status !== "recusado");
-                const temSaida = pontosValidos.some((p) => p.tipo === "saida");
-                const temEntrada = pontosValidos.some((p) => p.tipo === "entrada");
-                if (filtro === "pendentes") {
-                  return (es.pontos ?? []).some((p) => p.status === "pendente");
-                }
-                if (filtro === "presentes") return temEntrada && !temSaida;
-                if (filtro === "concluidos") return temSaida;
-                if (filtro === "sem_ponto") return (es.pontos ?? []).length === 0;
-                return true;
-              });
-
-            if (filtro !== "todos" && escalasFiltradas.length === 0) return null;
-
-            return (
-              <section key={q.id} className="rounded-md border border-border bg-card">
-                <h2 className="border-b border-border px-4 py-2 text-sm font-semibold">{q.nome}</h2>
-                <ul className="divide-y divide-border">
-                  {escalasFiltradas.length === 0 ? (
-                    <li className="px-4 py-6 text-center text-xs text-muted-foreground">
-                      Nenhum colaborador nesta equipe com o filtro selecionado.
+                <ul className="divide-y divide-border/80">
+                  {q.escalasFiltradas.length === 0 ? (
+                    <li className="px-5 py-6 text-center text-xs text-muted-foreground">
+                      Nenhum colaborador escalado nesta equipe.
                     </li>
                   ) : (
-                    escalasFiltradas.map((es) => {
+                    q.escalasFiltradas.map((es) => {
                       const pontosValidos = (es.pontos ?? []).filter(
                         (p) => p.status !== "recusado",
                       );
@@ -550,37 +638,42 @@ function OperacaoEvento() {
                       const isEmCampo = temEntrada && !temSaida && !isEmIntervalo;
 
                       return (
-                        <li key={es.id} className="px-4 py-3">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
+                        <li key={es.id} className="p-4 sm:px-5 sm:py-4 space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-3">
                             <div className="min-w-0">
-                              <p className="truncate text-sm font-medium">{es.freelancers?.nome}</p>
-                              <p className="truncate text-xs text-muted-foreground">
-                                {es.freelancers?.funcao ?? "sem função definida"}
+                              <div className="flex flex-wrap items-center gap-2.5">
+                                <p className="truncate text-sm font-semibold text-foreground">
+                                  {es.freelancers?.nome}
+                                </p>
+                                {isJornadaConcluida ? (
+                                  <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                                    <CheckCircle2 className="size-3.5" aria-hidden="true" />
+                                    <span>Jornada concluída</span>
+                                  </span>
+                                ) : isEmIntervalo ? (
+                                  <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-700 dark:text-amber-400">
+                                    <Clock className="size-3.5" aria-hidden="true" />
+                                    <span>Em intervalo</span>
+                                  </span>
+                                ) : isEmCampo ? (
+                                  <span className="inline-flex items-center gap-1 text-xs font-medium text-primary">
+                                    <Radio className="size-3.5" aria-hidden="true" />
+                                    <span>Em campo</span>
+                                  </span>
+                                ) : (
+                                  <StatusBadge status={es.status} />
+                                )}
+                              </div>
+                              <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                                {es.freelancers?.funcao ?? "Sem função definida"}
                               </p>
                             </div>
-                            <div className="flex flex-wrap items-center gap-2">
-                              {/* Status da Jornada e Presença */}
-                              {isJornadaConcluida ? (
-                                <span className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 shadow-xs">
-                                  <CheckCircle2 className="size-3 text-emerald-600 dark:text-emerald-400" />
-                                  Jornada concluída
-                                </span>
-                              ) : isEmIntervalo ? (
-                                <span className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300 shadow-xs">
-                                  <Clock className="size-3 text-amber-600 dark:text-amber-400" />
-                                  Em intervalo
-                                </span>
-                              ) : isEmCampo ? (
-                                <span className="inline-flex items-center gap-1.5 rounded-md border border-blue-500/40 bg-blue-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-blue-700 dark:text-blue-300 shadow-xs">
-                                  <span className="size-1.5 rounded-full bg-blue-500 animate-pulse" />
-                                  Em campo
-                                </span>
-                              ) : (
-                                <StatusBadge status={es.status} />
-                              )}
+
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <Button
                                 size="sm"
                                 variant="outline"
+                                className="h-8 px-2.5 text-xs whitespace-nowrap"
                                 onClick={() =>
                                   setManual({
                                     escalaId: es.id,
@@ -588,11 +681,13 @@ function OperacaoEvento() {
                                   })
                                 }
                               >
-                                <Plus className="size-4" /> Ponto manual
+                                <Plus className="size-3.5" aria-hidden="true" />
+                                <span>Ponto manual</span>
                               </Button>
                               <Button
                                 size="sm"
                                 variant="ghost"
+                                className="h-8 px-2.5 text-xs text-muted-foreground hover:text-foreground whitespace-nowrap"
                                 onClick={() =>
                                   setOcorrencia({
                                     escalaId: es.id,
@@ -605,8 +700,9 @@ function OperacaoEvento() {
                             </div>
                           </div>
 
+                          {/* Registros de ponto */}
                           {es.pontos.length > 0 ? (
-                            <ul className="mt-2 space-y-1">
+                            <ul className="divide-y divide-border/70 rounded-lg border border-border/80 bg-background/70">
                               {[...es.pontos]
                                 .sort(
                                   (a, b) =>
@@ -616,34 +712,38 @@ function OperacaoEvento() {
                                 .map((p) => (
                                   <li
                                     key={p.id}
-                                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-md bg-muted/40 border border-border/50 px-2.5 py-2 text-xs hover:bg-muted/60 transition-colors"
+                                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-3 py-2.5 text-xs"
                                   >
-                                    <div className="flex flex-wrap items-center gap-2">
-                                      <span className="font-semibold text-foreground">
-                                        {ROTULO_TIPO_PONTO[p.tipo]}
-                                      </span>
-                                      <span className="text-muted-foreground">
-                                        {hora(p.registrado_em)} · {ROTULO_METODO[p.metodo]}
-                                      </span>
-                                      {p.fora_horario ? (
-                                        <span className="rounded-sm bg-status-pendente px-1.5 py-0.5 text-status-pendente-foreground font-medium">
-                                          Fora do horário
+                                    <div className="min-w-0 space-y-0.5">
+                                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                                        <span className="font-semibold text-foreground">
+                                          {ROTULO_TIPO_PONTO[p.tipo]}
                                         </span>
-                                      ) : null}
+                                        <span className="font-mono text-[11px] font-medium text-foreground tabular-nums">
+                                          {hora(p.registrado_em)}
+                                        </span>
+                                        <span className="text-muted-foreground">
+                                          {ROTULO_METODO[p.metodo]}
+                                        </span>
+                                        {p.fora_horario ? (
+                                          <span className="font-medium text-amber-700 dark:text-amber-400">
+                                            · Fora do horário
+                                          </span>
+                                        ) : null}
+                                      </div>
                                       {p.motivo_recusa ? (
-                                        <span className="block w-full font-normal text-destructive">
-                                          Motivo: {p.motivo_recusa}
-                                        </span>
+                                        <p className="text-xs text-destructive">
+                                          Motivo da recusa: {p.motivo_recusa}
+                                        </p>
                                       ) : null}
                                     </div>
 
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                      {/* Botão Ver Foto e Localização */}
+                                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                                       <Button
                                         size="sm"
                                         variant="outline"
-                                        className="h-7 px-2 text-xs font-medium gap-1 text-primary hover:bg-primary/5"
-                                        title="Visualizar foto, horário e dados de localização"
+                                        className="h-8 px-2.5 text-xs font-medium gap-1.5 whitespace-nowrap"
+                                        title="Visualizar selfie auditável, horário e localização"
                                         onClick={() =>
                                           void abrirEvidencia(
                                             p,
@@ -654,44 +754,53 @@ function OperacaoEvento() {
                                         }
                                       >
                                         {p.foto_url ? (
-                                          <Image className="size-3.5 text-emerald-600" />
+                                          <Image
+                                            className="size-3.5 text-primary"
+                                            aria-hidden="true"
+                                          />
                                         ) : (
-                                          <Eye className="size-3.5 text-muted-foreground" />
+                                          <Eye
+                                            className="size-3.5 text-muted-foreground"
+                                            aria-hidden="true"
+                                          />
                                         )}
                                         <span>{p.foto_url ? "Foto & Local" : "Ver Local"}</span>
                                       </Button>
 
-                                      {/* Botão / Link GPS Direto */}
                                       {p.gps_lat != null && p.gps_lng != null ? (
                                         <a
                                           href={`https://www.google.com/maps?q=${p.gps_lat},${p.gps_lng}`}
                                           target="_blank"
                                           rel="noreferrer"
-                                          className="inline-flex items-center gap-1 h-7 rounded-md border border-border bg-card px-2 text-xs font-medium text-foreground hover:bg-muted transition-colors"
-                                          title={`Ver localização no Google Maps (${p.gps_lat.toFixed(4)}, ${p.gps_lng.toFixed(4)})`}
+                                          className="inline-flex items-center gap-1 h-8 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground hover:bg-muted transition-colors whitespace-nowrap"
+                                          title={`Abrir no Google Maps (${p.gps_lat.toFixed(4)}, ${p.gps_lng.toFixed(4)})`}
                                         >
-                                          <MapPin className="size-3 text-rose-500" />
+                                          <MapPin
+                                            className="size-3 text-muted-foreground"
+                                            aria-hidden="true"
+                                          />
                                           <span>GPS</span>
-                                          <ExternalLink className="size-2.5 text-muted-foreground" />
+                                          <ExternalLink
+                                            className="size-2.5 text-muted-foreground"
+                                            aria-hidden="true"
+                                          />
                                         </a>
                                       ) : (
                                         <span
-                                          className="inline-flex items-center gap-1 h-7 rounded-md border border-dashed border-border/70 px-1.5 text-[11px] text-muted-foreground opacity-70"
+                                          className="px-1.5 text-[11px] text-muted-foreground whitespace-nowrap"
                                           title="GPS não informado"
                                         >
-                                          <MapPin className="size-3 opacity-40" />
-                                          <span>Sem GPS</span>
+                                          Sem GPS
                                         </span>
                                       )}
 
                                       <StatusBadge status={p.status} />
 
-                                      {/* Ações de Aprovação / Recusa */}
                                       {p.status === "pendente" ? (
-                                        <div className="flex items-center gap-1">
+                                        <div className="inline-flex items-center gap-1">
                                           <Button
                                             size="sm"
-                                            className="h-7 px-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-medium"
+                                            className="h-8 px-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium whitespace-nowrap"
                                             onClick={() =>
                                               decidirPonto.mutate({
                                                 pontoId: p.id,
@@ -701,19 +810,21 @@ function OperacaoEvento() {
                                             }
                                             disabled={decidirPonto.isPending}
                                           >
-                                            <Check className="size-3.5 mr-1" /> Aprovar
+                                            <Check className="size-3.5" aria-hidden="true" />
+                                            <span>Aprovar</span>
                                           </Button>
                                           <Button
                                             size="sm"
                                             variant="outline"
-                                            className="h-7 px-2 text-destructive hover:bg-destructive/10 border-border"
+                                            className="h-8 w-8 p-0 text-destructive hover:bg-destructive/10 hover:text-destructive"
                                             title="Recusar ponto"
+                                            aria-label="Recusar ponto"
                                             onClick={() =>
                                               setRecusando({ pontoId: p.id, escalaId: es.id })
                                             }
                                             disabled={decidirPonto.isPending}
                                           >
-                                            <X className="size-3.5" />
+                                            <X className="size-3.5" aria-hidden="true" />
                                           </Button>
                                         </div>
                                       ) : null}
@@ -722,19 +833,29 @@ function OperacaoEvento() {
                                 ))}
                             </ul>
                           ) : (
-                            <p className="mt-2 text-xs text-muted-foreground">
-                              Nenhum ponto registrado.
+                            <p className="text-xs text-muted-foreground">
+                              Nenhum ponto registrado até o momento.
                             </p>
                           )}
 
+                          {/* Ocorrências */}
                           {es.ocorrencias.length > 0 ? (
-                            <ul className="mt-2 space-y-1">
+                            <ul className="space-y-1.5 pt-1">
                               {es.ocorrencias.map((o) => (
                                 <li
                                   key={o.id}
-                                  className="rounded-sm border border-dashed border-border px-2 py-1.5 text-xs text-muted-foreground"
+                                  className="flex items-start gap-2 text-xs text-muted-foreground"
                                 >
-                                  {o.descricao}
+                                  <AlertCircle
+                                    className="size-3.5 text-amber-600 shrink-0 mt-0.5"
+                                    aria-hidden="true"
+                                  />
+                                  <span>
+                                    <strong className="font-medium text-foreground">
+                                      Ocorrência:
+                                    </strong>{" "}
+                                    {o.descricao}
+                                  </span>
                                 </li>
                               ))}
                             </ul>
@@ -745,15 +866,15 @@ function OperacaoEvento() {
                   )}
                 </ul>
               </section>
-            );
-          })}
-        </div>
-      )}
+            ))}
+          </div>
+        )}
+      </div>
 
       <Dialog open={Boolean(manual)} onOpenChange={(o) => !o && setManual(null)}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Ponto manual — {manual?.nome}</DialogTitle>
+            <DialogTitle className="font-display">Ponto manual — {manual?.nome}</DialogTitle>
           </DialogHeader>
           {manual ? (
             <FormPontoManual
@@ -768,7 +889,7 @@ function OperacaoEvento() {
       <Dialog open={Boolean(recusando)} onOpenChange={(o) => !o && setRecusando(null)}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Recusar ponto</DialogTitle>
+            <DialogTitle className="font-display">Recusar ponto</DialogTitle>
           </DialogHeader>
           {recusando ? (
             <FormRecusa
@@ -785,7 +906,7 @@ function OperacaoEvento() {
       <Dialog open={Boolean(ocorrencia)} onOpenChange={(o) => !o && setOcorrencia(null)}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Ocorrência — {ocorrencia?.nome}</DialogTitle>
+            <DialogTitle className="font-display">Ocorrência — {ocorrencia?.nome}</DialogTitle>
           </DialogHeader>
           {ocorrencia ? (
             <FormOcorrencia
@@ -801,84 +922,87 @@ function OperacaoEvento() {
       <Dialog open={Boolean(evidenciaAberta)} onOpenChange={(o) => !o && setEvidenciaAberta(null)}>
         <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle className="flex items-center justify-between gap-2 pr-4 text-base">
-              <span>Evidência de Ponto — {evidenciaAberta?.nome}</span>
+            <DialogTitle className="font-display flex items-center justify-between gap-2 pr-6 text-base">
+              <span className="truncate">Evidência — {evidenciaAberta?.nome}</span>
               {evidenciaAberta ? <StatusBadge status={evidenciaAberta.status} /> : null}
             </DialogTitle>
           </DialogHeader>
           {evidenciaAberta ? (
             <div className="space-y-4 pt-1">
               {/* Metadados do ponto */}
-              <div className="flex flex-wrap items-center gap-2 text-xs bg-muted/50 p-2.5 rounded-lg border border-border">
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs rounded-lg border border-border bg-muted/35 px-3 py-2.5">
                 <span className="font-semibold text-foreground">
                   {ROTULO_TIPO_PONTO[evidenciaAberta.tipo]}
                 </span>
-                <span className="text-muted-foreground">•</span>
-                <span>{ROTULO_METODO[evidenciaAberta.metodo]}</span>
-                <span className="text-muted-foreground">•</span>
-                <span>
+                <span className="text-muted-foreground">·</span>
+                <span className="text-muted-foreground">
+                  {ROTULO_METODO[evidenciaAberta.metodo]}
+                </span>
+                <span className="text-muted-foreground">·</span>
+                <span className="font-mono text-[11px] text-foreground tabular-nums">
                   {new Date(evidenciaAberta.registradoEm).toLocaleString("pt-BR", {
                     dateStyle: "short",
                     timeStyle: "medium",
                   })}
                 </span>
                 {evidenciaAberta.foraHorario ? (
-                  <span className="rounded-sm bg-status-pendente px-1.5 py-0.5 text-status-pendente-foreground font-medium">
-                    Fora do horário
+                  <span className="font-medium text-amber-700 dark:text-amber-400">
+                    · Fora do horário
                   </span>
                 ) : null}
               </div>
 
               {/* Foto do colaborador */}
-              <div className="space-y-1.5">
+              <div className="space-y-2">
                 <div className="flex items-center justify-between text-xs font-medium text-foreground">
-                  <span className="flex items-center gap-1.5">
-                    <Image className="size-3.5 text-primary" />
-                    Selfie de Presença
+                  <span className="inline-flex items-center gap-1.5">
+                    <Image className="size-3.5 text-primary" aria-hidden="true" />
+                    <span>Selfie de conferência</span>
                   </span>
                   {evidenciaAberta.url ? (
                     <Button
                       asChild
                       size="sm"
                       variant="ghost"
-                      className="h-6 text-xs text-muted-foreground hover:text-foreground"
+                      className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
                     >
                       <a href={evidenciaAberta.url} download={`ponto-${evidenciaAberta.nome}.jpg`}>
-                        <Download className="size-3 mr-1" /> Baixar Imagem
+                        <Download className="size-3" aria-hidden="true" />
+                        <span>Baixar imagem</span>
                       </a>
                     </Button>
                   ) : null}
                 </div>
 
                 {evidenciaAberta.url ? (
-                  <div className="relative overflow-hidden rounded-lg border border-border bg-black/5 dark:bg-black/30 flex items-center justify-center p-1">
+                  <div className="relative overflow-hidden rounded-xl border border-border bg-muted/30 flex items-center justify-center p-1.5">
                     <img
                       src={evidenciaAberta.url}
                       alt={`Registro de ponto de ${evidenciaAberta.nome}`}
-                      className="max-h-[46vh] w-full rounded object-contain"
+                      className="max-h-[44vh] w-full rounded-lg object-contain"
                     />
                   </div>
                 ) : (
-                  <div className="p-8 text-center rounded-lg border border-dashed border-border text-muted-foreground text-xs">
-                    <Image className="size-8 mx-auto mb-2 opacity-30" />
+                  <div className="p-8 text-center rounded-xl border border-dashed border-border text-muted-foreground text-xs">
+                    <Image className="size-7 mx-auto mb-2 opacity-35" aria-hidden="true" />
                     Nenhuma foto associada a este ponto.
                   </div>
                 )}
-                <p className="text-[11px] text-muted-foreground">
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
                   A foto é evidência humana de conferência registrada com consentimento do
                   colaborador e não compõe cálculo financeiro.
                 </p>
               </div>
 
               {/* Localização GPS */}
-              <div className="space-y-2 rounded-lg border border-border bg-card p-3 shadow-xs">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-foreground flex items-center gap-1.5">
-                    <MapPin className="size-4 text-rose-500" />
-                    Localização no Momento da Marcação
+              <div className="space-y-2.5 rounded-xl border border-border bg-card p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-foreground inline-flex items-center gap-1.5">
+                    <MapPin className="size-3.5 text-primary" aria-hidden="true" />
+                    <span>Localização no momento da marcação</span>
                   </span>
                   {evidenciaAberta.gpsLat != null && evidenciaAberta.gpsLng != null ? (
-                    <span className="text-[11px] font-mono text-muted-foreground bg-muted px-2 py-0.5 rounded">
+                    <span className="text-[11px] font-mono text-muted-foreground tabular-nums">
                       {evidenciaAberta.gpsLat.toFixed(5)}, {evidenciaAberta.gpsLng.toFixed(5)}
                     </span>
                   ) : null}
@@ -894,23 +1018,26 @@ function OperacaoEvento() {
                       asChild
                       variant="outline"
                       size="sm"
-                      className="w-full gap-1.5 border-border hover:bg-muted font-medium"
+                      className="w-full h-9 gap-1.5 font-medium text-xs"
                     >
                       <a
                         href={`https://www.google.com/maps?q=${evidenciaAberta.gpsLat},${evidenciaAberta.gpsLng}`}
                         target="_blank"
                         rel="noreferrer"
                       >
-                        <MapPin className="size-3.5 text-rose-500" />
-                        Abrir Localização no Google Maps
-                        <ExternalLink className="size-3 ml-auto text-muted-foreground" />
+                        <MapPin className="size-3.5 text-primary" aria-hidden="true" />
+                        <span>Abrir localização no Google Maps</span>
+                        <ExternalLink
+                          className="size-3 ml-auto text-muted-foreground"
+                          aria-hidden="true"
+                        />
                       </a>
                     </Button>
                   </div>
                 ) : (
-                  <div className="rounded border border-dashed border-border/80 p-2.5 text-center text-xs text-muted-foreground">
+                  <p className="text-xs text-muted-foreground">
                     Localização GPS não fornecida pelo navegador ou aparelho no momento do registro.
-                  </div>
+                  </p>
                 )}
               </div>
 
@@ -919,7 +1046,7 @@ function OperacaoEvento() {
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-end gap-2 pt-3 border-t border-border">
                   <Button
                     variant="outline"
-                    className="text-destructive hover:bg-destructive/10 border-border"
+                    className="h-9 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
                     onClick={() => {
                       const pend = {
                         pontoId: evidenciaAberta.pontoId,
@@ -930,10 +1057,11 @@ function OperacaoEvento() {
                     }}
                     disabled={decidirPonto.isPending}
                   >
-                    <X className="size-4 mr-1" /> Recusar Ponto...
+                    <X className="size-3.5" aria-hidden="true" />
+                    <span>Recusar ponto</span>
                   </Button>
                   <Button
-                    className="bg-emerald-600 hover:bg-emerald-700 text-white font-medium"
+                    className="h-9 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
                     onClick={() => {
                       decidirPonto.mutate({
                         pontoId: evidenciaAberta.pontoId,
@@ -944,12 +1072,18 @@ function OperacaoEvento() {
                     }}
                     disabled={decidirPonto.isPending}
                   >
-                    <Check className="size-4 mr-1" /> Aprovar Registro de Ponto
+                    <Check className="size-3.5" aria-hidden="true" />
+                    <span>Aprovar registro de ponto</span>
                   </Button>
                 </div>
               ) : (
                 <div className="flex justify-end pt-2 border-t border-border">
-                  <Button variant="outline" onClick={() => setEvidenciaAberta(null)}>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-9"
+                    onClick={() => setEvidenciaAberta(null)}
+                  >
                     Fechar
                   </Button>
                 </div>
@@ -991,14 +1125,16 @@ function FormPontoManual({
 
   return (
     <form
-      className="space-y-3"
+      className="space-y-4 pt-1"
       onSubmit={(e) => {
         e.preventDefault();
         salvar.mutate();
       }}
     >
       <div className="space-y-1.5">
-        <Label htmlFor="pm-tipo">Tipo</Label>
+        <Label htmlFor="pm-tipo" className="text-xs font-medium text-foreground">
+          Tipo de marcação
+        </Label>
         <Select value={tipo} onValueChange={(v) => setTipo(v as TipoPonto)}>
           <SelectTrigger id="pm-tipo">
             <SelectValue />
@@ -1013,22 +1149,26 @@ function FormPontoManual({
         </Select>
       </div>
       <div className="space-y-1.5">
-        <Label htmlFor="pm-quando">Data e hora</Label>
-        <input
+        <Label htmlFor="pm-quando" className="text-xs font-medium text-foreground">
+          Data e hora
+        </Label>
+        <Input
           id="pm-quando"
           type="datetime-local"
           required
           value={quando}
           onChange={(e) => setQuando(e.target.value)}
-          className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
         />
       </div>
-      <p className="text-xs text-muted-foreground">
+      <p className="text-xs leading-relaxed text-muted-foreground">
         Lançamento manual entra já aprovado, sob responsabilidade do supervisor.
       </p>
-      <DialogFooter>
+      <DialogFooter className="pt-2">
+        <Button type="button" variant="outline" onClick={onFechar}>
+          Cancelar
+        </Button>
         <Button type="submit" disabled={salvar.isPending}>
-          Lançar ponto
+          {salvar.isPending ? "Lançando..." : "Lançar ponto"}
         </Button>
       </DialogFooter>
     </form>
@@ -1047,7 +1187,7 @@ function FormRecusa({
   const [motivo, setMotivo] = useState("");
   return (
     <form
-      className="space-y-3"
+      className="space-y-4 pt-1"
       onSubmit={(event) => {
         event.preventDefault();
         if (!motivo.trim()) return;
@@ -1055,21 +1195,25 @@ function FormRecusa({
       }}
     >
       <div className="space-y-1.5">
-        <Label htmlFor="motivo-recusa">Motivo da recusa</Label>
+        <Label htmlFor="motivo-recusa" className="text-xs font-medium text-foreground">
+          Motivo da recusa
+        </Label>
         <Textarea
           id="motivo-recusa"
           required
           maxLength={500}
+          rows={4}
+          placeholder="Descreva o motivo para registro no histórico de auditoria..."
           value={motivo}
           onChange={(e) => setMotivo(e.target.value)}
         />
       </div>
-      <DialogFooter>
+      <DialogFooter className="pt-2">
         <Button type="button" variant="outline" onClick={onCancelar}>
           Cancelar
         </Button>
         <Button type="submit" variant="destructive" disabled={salvando || !motivo.trim()}>
-          Recusar ponto
+          {salvando ? "Recusando..." : "Recusar ponto"}
         </Button>
       </DialogFooter>
     </form>
@@ -1107,14 +1251,16 @@ function FormOcorrencia({
 
   return (
     <form
-      className="space-y-3"
+      className="space-y-4 pt-1"
       onSubmit={(e) => {
         e.preventDefault();
         salvar.mutate();
       }}
     >
       <div className="space-y-1.5">
-        <Label htmlFor="oc-desc">O que aconteceu</Label>
+        <Label htmlFor="oc-desc" className="text-xs font-medium text-foreground">
+          O que aconteceu
+        </Label>
         <Textarea
           id="oc-desc"
           required
@@ -1124,9 +1270,12 @@ function FormOcorrencia({
           placeholder="Atraso, saída antecipada, troca de posto…"
         />
       </div>
-      <DialogFooter>
+      <DialogFooter className="pt-2">
+        <Button type="button" variant="outline" onClick={onFechar}>
+          Cancelar
+        </Button>
         <Button type="submit" disabled={salvar.isPending}>
-          Registrar
+          {salvar.isPending ? "Registrando..." : "Registrar"}
         </Button>
       </DialogFooter>
     </form>

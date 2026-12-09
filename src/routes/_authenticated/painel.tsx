@@ -4,25 +4,20 @@ import { useServerFn } from "@tanstack/react-start";
 import {
   ArrowUpRight,
   CalendarDays,
-  CheckCircle2,
   ChevronRight,
-  Clock,
-  CreditCard,
-  FileCheck2,
   MapPin,
   Plus,
   Radio,
-  ShieldAlert,
-  Users,
-  Wallet,
+  Search,
 } from "lucide-react";
 import { useMemo, useState } from "react";
 
-import { AppShell } from "@/components/app-shell";
 import { AlertaAssinaturaMercadoPago } from "@/components/alerta-assinatura-mercadopago";
+import { AppShell } from "@/components/app-shell";
 import { EmptyState, ErrorState, LoadingBloco } from "@/components/states";
 import { StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { useSessao } from "@/hooks/use-sessao";
 import { supabase } from "@/integrations/supabase/client";
 import { carregarCobranca } from "@/lib/cobranca.functions";
@@ -64,16 +59,14 @@ async function carregarDadosPainel(empresaId: string) {
     pagamentosRes,
     saldoRes,
   ] = await Promise.all([
-    // 1. Eventos ativos da empresa ordenados cronologicamente
     supabase
       .from("eventos")
       .select("id, nome, local, data_inicio, data_fim, status, qr_code_token")
       .eq("empresa_id", empresaId)
       .not("status", "in", "(concluido,arquivado,cancelado)")
       .order("data_inicio", { ascending: true })
-      .limit(10),
+      .limit(20),
 
-    // 2. Total de escalas confirmadas
     supabase
       .from("escalas")
       .select("id, equipes!inner(eventos!inner(empresa_id))", {
@@ -83,14 +76,12 @@ async function carregarDadosPainel(empresaId: string) {
       .eq("status", "confirmado")
       .eq("equipes.eventos.empresa_id", empresaId),
 
-    // 3. Colaboradores ativos cadastrados
     supabase
       .from("freelancers")
       .select("id", { count: "exact", head: true })
       .eq("empresa_id", empresaId)
       .eq("ativo", true),
 
-    // 4. Pontos pendentes de validação
     supabase
       .from("pontos")
       .select("id, escalas!inner(equipes!inner(eventos!inner(empresa_id)))", {
@@ -100,7 +91,6 @@ async function carregarDadosPainel(empresaId: string) {
       .eq("status", "pendente")
       .eq("escalas.equipes.eventos.empresa_id", empresaId),
 
-    // 5. Fechamentos aguardando aprovação
     supabase
       .from("fechamentos")
       .select("id, escalas!inner(equipes!inner(eventos!inner(empresa_id)))", {
@@ -110,7 +100,6 @@ async function carregarDadosPainel(empresaId: string) {
       .eq("escalas.equipes.eventos.empresa_id", empresaId)
       .eq("status", "pendente_aprovacao"),
 
-    // 6. Pagamentos da empresa
     supabase
       .from("pagamentos")
       .select(
@@ -118,7 +107,6 @@ async function carregarDadosPainel(empresaId: string) {
       )
       .eq("fechamentos.escalas.equipes.eventos.empresa_id", empresaId),
 
-    // 7. Saldo real disponível em conta
     supabase.rpc("saldo_empresa", { _empresa_id: empresaId }),
   ]);
 
@@ -182,6 +170,7 @@ async function carregarDadosPainel(empresaId: string) {
 function Painel() {
   const { sessao, pode, empresaId } = useSessao();
   const [filtroEventos, setFiltroEventos] = useState<"todos" | "aovivo" | "proximos">("todos");
+  const [buscaEvento, setBuscaEvento] = useState("");
 
   const q = useQuery({
     queryKey: ["painel", empresaId],
@@ -212,11 +201,21 @@ function Painel() {
   );
 
   const eventosFiltrados = useMemo(() => {
-    if (filtroEventos === "aovivo") return eventosAoVivo;
-    if (filtroEventos === "proximos")
-      return eventos.filter((e) => !["em_execucao", "pronto", "encerrando"].includes(e.status));
-    return eventos;
-  }, [eventos, eventosAoVivo, filtroEventos]);
+    const base =
+      filtroEventos === "aovivo"
+        ? eventosAoVivo
+        : filtroEventos === "proximos"
+          ? eventos.filter((e) => !["em_execucao", "pronto", "encerrando"].includes(e.status))
+          : eventos;
+
+    const termo = buscaEvento.trim().toLowerCase();
+    if (!termo) return base;
+    return base.filter(
+      (ev) =>
+        ev.nome.toLowerCase().includes(termo) ||
+        (ev.local ? ev.local.toLowerCase().includes(termo) : false),
+    );
+  }, [buscaEvento, eventos, eventosAoVivo, filtroEventos]);
 
   const totalPendencias =
     (q.data?.pontosPendentes ?? 0) +
@@ -227,102 +226,57 @@ function Painel() {
   const saldoLiquido = (q.data?.saldoReal ?? 0) - (q.data?.aPagar ?? 0);
   const saldoDeficitario = saldoLiquido < 0 && (q.data?.aPagar ?? 0) > 0;
 
+  const acoesTopo = (
+    <div className="flex items-center gap-2">
+      {cobranca.data && pode("configuracoes.gerenciar") ? (
+        <Button
+          asChild
+          variant="ghost"
+          size="sm"
+          className="hidden sm:inline-flex h-9 px-3 text-xs font-medium text-muted-foreground hover:text-foreground whitespace-nowrap"
+        >
+          <Link to="/plano">Plano e faturas</Link>
+        </Button>
+      ) : null}
+      {pode("eventos.gerenciar") ? (
+        <Button
+          asChild
+          size="sm"
+          className="h-9 px-3.5 text-xs font-semibold gap-1.5 rounded-lg whitespace-nowrap shrink-0"
+        >
+          <Link to="/eventos">
+            <Plus className="size-3.5" aria-hidden="true" />
+            <span>Novo evento</span>
+          </Link>
+        </Button>
+      ) : null}
+    </div>
+  );
+
   return (
-    <AppShell titulo="Painel" descricao="Acompanhamento operacional e financeiro da agência">
+    <AppShell
+      titulo="Painel"
+      descricao="Acompanhamento operacional e financeiro da organização"
+      acoes={acoesTopo}
+    >
       <AlertaAssinaturaMercadoPago />
-      {/* Mobile App Header & Quick Action Bar (Mobile Only) */}
-      <div className="sm:hidden mb-5 space-y-3">
-        <div className="flex items-center justify-between">
-          <div className="min-w-0">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              {sessao?.papeis && sessao.papeis.length > 0
-                ? ROTULO_PAPEL[sessao.papeis[0]!]
-                : "Organização"}
-            </p>
-            <h1 className="text-lg font-bold text-foreground tracking-tight truncate">
-              {sessao?.empresa?.nome ?? "Já Gestão"}
-            </h1>
-          </div>
-          <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold shrink-0">
-            <span className="size-2 rounded-full bg-emerald-500 animate-pulse" />
-            Em operação
-          </div>
-        </div>
 
-        {/* Quick Action Carousel */}
-        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar py-1 -mx-4 px-4">
-          {pode("eventos.gerenciar") ? (
-            <Link
-              to="/eventos"
-              className="flex items-center gap-1.5 shrink-0 px-3.5 py-2 rounded-xl bg-primary text-primary-foreground font-semibold text-xs shadow-xs active:scale-95 transition-transform"
-            >
-              <Plus className="size-3.5" />
-              Novo evento
-            </Link>
-          ) : null}
-          <Link
-            to="/operacao"
-            className="flex items-center gap-1.5 shrink-0 px-3 py-2 rounded-xl bg-card border border-border text-foreground font-medium text-xs shadow-2xs active:scale-95 transition-transform"
-          >
-            <Radio className="size-3.5 text-primary" />
-            Ponto Digital
-            {(q.data?.pontosPendentes ?? 0) > 0 ? (
-              <span className="size-2 rounded-full bg-amber-500" />
-            ) : null}
-          </Link>
-          <Link
-            to="/freelancers"
-            className="flex items-center gap-1.5 shrink-0 px-3 py-2 rounded-xl bg-card border border-border text-foreground font-medium text-xs shadow-2xs active:scale-95 transition-transform"
-          >
-            <Users className="size-3.5 text-indigo-500" />
-            Equipes
-          </Link>
-          <Link
-            to="/saldo"
-            className="flex items-center gap-1.5 shrink-0 px-3 py-2 rounded-xl bg-card border border-border text-foreground font-medium text-xs shadow-2xs active:scale-95 transition-transform"
-          >
-            <Wallet className="size-3.5 text-emerald-500" />
-            Saldo Pix
-          </Link>
-          <Link
-            to="/fechamento"
-            className="flex items-center gap-1.5 shrink-0 px-3 py-2 rounded-xl bg-card border border-border text-foreground font-medium text-xs shadow-2xs active:scale-95 transition-transform"
-          >
-            <FileCheck2 className="size-3.5 text-sky-500" />
-            Fechamentos
-          </Link>
-          {cobranca.data && pode("configuracoes.gerenciar") ? (
-            <Link
-              to="/plano"
-              className="flex items-center gap-1.5 shrink-0 px-3 py-2 rounded-xl bg-card border border-border text-foreground font-medium text-xs shadow-2xs active:scale-95 transition-transform"
-            >
-              <CreditCard className="size-3.5 text-purple-500" />
-              Meu plano
-            </Link>
-          ) : null}
-        </div>
-      </div>
-
-      {/* 1. Barra de Contexto Superior Factual (Desktop / Tablet) */}
-      <div className="hidden sm:flex mb-6 flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
-        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+      {/* Contexto Factual da Organização (Unboxed, Zero Pills) */}
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b border-border/80 pb-4">
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted-foreground">
           <span className="font-semibold text-foreground">
             {sessao?.empresa?.nome ?? "Organização"}
           </span>
           {sessao?.papeis && sessao.papeis.length > 0 ? (
             <>
-              <span aria-hidden="true" className="text-border">
-                ·
-              </span>
+              <span aria-hidden="true">·</span>
               <span>{ROTULO_PAPEL[sessao.papeis[0]!]}</span>
             </>
           ) : null}
           {cobranca.data?.uso ? (
             <>
-              <span aria-hidden="true" className="text-border">
-                ·
-              </span>
-              <span>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">
                 {cobranca.data.uso.plano_codigo === "free"
                   ? `Plano ${cobranca.data.uso.plano_nome ?? "Gratuito"} (${cobranca.data.uso.eventos_usados ?? 0}/${cobranca.data.uso.limite_eventos ?? 1} eventos)`
                   : `Plano ${cobranca.data.uso.plano_nome ?? "Pro"} (${cobranca.data.uso.participacoes_usadas ?? 0} participações)`}
@@ -331,24 +285,37 @@ function Painel() {
           ) : null}
         </div>
 
-        <div className="flex items-center gap-2">
-          {cobranca.data && pode("configuracoes.gerenciar") ? (
-            <Button
-              asChild
-              variant="ghost"
-              size="sm"
-              className="h-8 text-xs text-muted-foreground hover:text-foreground"
-            >
-              <Link to="/plano">Plano e faturas</Link>
-            </Button>
-          ) : null}
-          {pode("eventos.gerenciar") ? (
-            <Button asChild size="sm" className="h-8 text-xs gap-1.5 font-medium shadow-2xs">
-              <Link to="/eventos">
-                <Plus className="size-3.5" /> Novo evento
-              </Link>
-            </Button>
-          ) : null}
+        {/* Atalhos horizontais no mobile */}
+        <div className="flex sm:hidden items-center gap-2 overflow-x-auto no-scrollbar w-full pt-1">
+          <Link
+            to="/operacao"
+            className="inline-flex min-h-[38px] items-center gap-1.5 shrink-0 rounded-lg border border-border bg-card px-3 text-xs font-medium text-foreground whitespace-nowrap"
+          >
+            <span>Ponto digital</span>
+            {(q.data?.pontosPendentes ?? 0) > 0 ? (
+              <span className="font-mono text-[11px] font-semibold text-primary tabular-nums">
+                ({q.data?.pontosPendentes})
+              </span>
+            ) : null}
+          </Link>
+          <Link
+            to="/fechamento"
+            className="inline-flex min-h-[38px] items-center gap-1.5 shrink-0 rounded-lg border border-border bg-card px-3 text-xs font-medium text-foreground whitespace-nowrap"
+          >
+            Fechamentos
+          </Link>
+          <Link
+            to="/saldo"
+            className="inline-flex min-h-[38px] items-center gap-1.5 shrink-0 rounded-lg border border-border bg-card px-3 text-xs font-medium text-foreground whitespace-nowrap"
+          >
+            Saldo Pix
+          </Link>
+          <Link
+            to="/freelancers"
+            className="inline-flex min-h-[38px] items-center gap-1.5 shrink-0 rounded-lg border border-border bg-card px-3 text-xs font-medium text-foreground whitespace-nowrap"
+          >
+            Equipes
+          </Link>
         </div>
       </div>
 
@@ -358,386 +325,235 @@ function Painel() {
         <ErrorState error={q.error} onRetry={() => q.refetch()} />
       ) : (
         <div className="space-y-6">
-          {/* 2. Mobile Native App Indicators (Mobile Only) */}
-          <section
-            aria-label="Indicadores da agência"
-            className="grid grid-cols-2 gap-2.5 sm:hidden"
-          >
-            {/* Eventos */}
-            <Link
-              to="/eventos"
-              className="p-3.5 rounded-2xl border border-border bg-card shadow-2xs active:scale-[0.98] transition-transform space-y-2 block"
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-muted-foreground uppercase tracking-wide">
-                  Eventos
-                </span>
-                <span className="size-7 rounded-xl bg-blue-500/10 text-blue-600 dark:text-blue-400 flex items-center justify-center">
-                  <CalendarDays className="size-3.5" />
-                </span>
-              </div>
-              <div>
-                <p className="text-2xl font-bold tracking-tight text-foreground tabular-nums">
-                  {q.data.eventos.length}
-                </p>
-                <p className="text-[11px] text-muted-foreground truncate">
-                  {eventosAoVivo.length > 0 ? `${eventosAoVivo.length} em campo` : "Ativos"}
-                </p>
-              </div>
-            </Link>
-
-            {/* Escalas */}
-            <Link
-              to="/freelancers"
-              className="p-3.5 rounded-2xl border border-border bg-card shadow-2xs active:scale-[0.98] transition-transform space-y-2 block"
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-muted-foreground uppercase tracking-wide">
-                  Escalas
-                </span>
-                <span className="size-7 rounded-xl bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
-                  <Users className="size-3.5" />
-                </span>
-              </div>
-              <div>
-                <p className="text-2xl font-bold tracking-tight text-foreground tabular-nums">
-                  {q.data.escalasConfirmadas}
-                </p>
-                <p className="text-[11px] text-muted-foreground truncate">
-                  {q.data.colaboradoresAtivos} colaboradores
-                </p>
-              </div>
-            </Link>
-
-            {/* Pontos a Revisar */}
-            <Link
-              to="/operacao"
-              className={cn(
-                "p-3.5 rounded-2xl border bg-card shadow-2xs active:scale-[0.98] transition-transform space-y-2 block",
-                q.data.pontosPendentes > 0
-                  ? "border-amber-500/40 bg-amber-500/[0.03]"
-                  : "border-border",
-              )}
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-muted-foreground uppercase tracking-wide">
-                  Ponto
-                </span>
-                <span
-                  className={cn(
-                    "size-7 rounded-xl flex items-center justify-center",
-                    q.data.pontosPendentes > 0
-                      ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
-                      : "bg-muted text-muted-foreground",
-                  )}
-                >
-                  <Clock className="size-3.5" />
-                </span>
-              </div>
-              <div>
-                <p
-                  className={cn(
-                    "text-2xl font-bold tracking-tight tabular-nums",
-                    q.data.pontosPendentes > 0
-                      ? "text-amber-600 dark:text-amber-400"
-                      : "text-foreground",
-                  )}
-                >
-                  {q.data.pontosPendentes}
-                </p>
-                <p className="text-[11px] text-muted-foreground truncate">
-                  {q.data.pontosPendentes > 0 ? "Aprovação pendente" : "Tudo conferido"}
-                </p>
-              </div>
-            </Link>
-
-            {/* Fechamentos */}
-            <Link
-              to="/fechamento"
-              className={cn(
-                "p-3.5 rounded-2xl border bg-card shadow-2xs active:scale-[0.98] transition-transform space-y-2 block",
-                q.data.fechamentosPendentes > 0
-                  ? "border-sky-500/40 bg-sky-500/[0.03]"
-                  : "border-border",
-              )}
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-muted-foreground uppercase tracking-wide">
-                  Fechamento
-                </span>
-                <span className="size-7 rounded-xl bg-sky-500/10 text-sky-600 dark:text-sky-400 flex items-center justify-center">
-                  <FileCheck2 className="size-3.5" />
-                </span>
-              </div>
-              <div>
-                <p
-                  className={cn(
-                    "text-2xl font-bold tracking-tight tabular-nums",
-                    q.data.fechamentosPendentes > 0
-                      ? "text-sky-600 dark:text-sky-400"
-                      : "text-foreground",
-                  )}
-                >
-                  {q.data.fechamentosPendentes}
-                </p>
-                <p className="text-[11px] text-muted-foreground truncate">
-                  {q.data.fechamentosPendentes > 0 ? "A conferir" : "Sem pendências"}
-                </p>
-              </div>
-            </Link>
-
-            {/* Saldo Disponível */}
-            <Link
-              to="/saldo"
-              className="p-3.5 rounded-2xl border border-border bg-card shadow-2xs active:scale-[0.98] transition-transform space-y-2 block"
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-muted-foreground uppercase tracking-wide">
-                  Saldo Pix
-                </span>
-                <span className="size-7 rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
-                  <Wallet className="size-3.5" />
-                </span>
-              </div>
-              <div>
-                <p className="text-xl font-bold tracking-tight text-foreground tabular-nums truncate">
-                  {moeda(q.data.saldoReal)}
-                </p>
-                <p className="text-[11px] text-muted-foreground truncate">Conta da agência</p>
-              </div>
-            </Link>
-
-            {/* A Transferir */}
-            <Link
-              to="/financeiro"
-              className={cn(
-                "p-3.5 rounded-2xl border bg-card shadow-2xs active:scale-[0.98] transition-transform space-y-2 block",
-                saldoDeficitario ? "border-rose-500/40 bg-rose-500/[0.03]" : "border-border",
-              )}
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-muted-foreground uppercase tracking-wide">
-                  Repasses
-                </span>
-                <span
-                  className={cn(
-                    "size-7 rounded-xl flex items-center justify-center",
-                    saldoDeficitario
-                      ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
-                      : "bg-muted text-muted-foreground",
-                  )}
-                >
-                  <CreditCard className="size-3.5" />
-                </span>
-              </div>
-              <div>
-                <p
-                  className={cn(
-                    "text-xl font-bold tracking-tight tabular-nums truncate",
-                    saldoDeficitario ? "text-rose-600 dark:text-rose-400" : "text-foreground",
-                  )}
-                >
-                  {moeda(q.data.aPagar)}
-                </p>
-                <p className="text-[11px] text-muted-foreground truncate">
-                  {saldoDeficitario ? "Aporte requerido" : `Pago: ${moeda(q.data.pago)}`}
-                </p>
-              </div>
-            </Link>
-          </section>
-
-          {/* 2b. Indicadores Clássicos para Desktop / Tablet */}
+          {/* 1. Faixa Unificada de Indicadores Operacionais e Financeiros */}
           <section
             aria-label="Indicadores principais"
-            className="hidden sm:grid grid-cols-3 divide-y divide-border border border-border bg-card sm:divide-y-0 sm:divide-x lg:grid-cols-6 rounded-lg shadow-2xs"
+            className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 rounded-xl border border-border bg-card overflow-hidden divide-y md:divide-y-0 divide-x divide-border/80"
           >
-            {/* Eventos */}
             <Link
               to="/eventos"
-              className="group p-4 transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+              className="group p-4 sm:p-5 transition-colors hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
             >
-              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground group-hover:text-foreground">
+              <p className="text-xs font-medium text-muted-foreground group-hover:text-foreground transition-colors">
                 Eventos ativos
               </p>
-              <p className="mt-1.5 text-2xl font-bold tracking-tight text-foreground tabular-nums">
+              <p className="mt-2 font-display text-2xl font-bold tracking-tight text-foreground tabular-nums">
                 {q.data.eventos.length}
               </p>
-              <p className="mt-0.5 text-[11px] text-muted-foreground">
+              <p className="mt-1 text-xs text-muted-foreground truncate">
                 {eventosAoVivo.length > 0
                   ? `${eventosAoVivo.length} em campo agora`
-                  : "Programação ativa"}
+                  : "Agenda ativa"}
               </p>
             </Link>
 
-            {/* Escalas */}
             <Link
               to="/freelancers"
-              className="group p-4 transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+              className="group p-4 sm:p-5 transition-colors hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
             >
-              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground group-hover:text-foreground">
+              <p className="text-xs font-medium text-muted-foreground group-hover:text-foreground transition-colors">
                 Escalas ativas
               </p>
-              <p className="mt-1.5 text-2xl font-bold tracking-tight text-foreground tabular-nums">
+              <p className="mt-2 font-display text-2xl font-bold tracking-tight text-foreground tabular-nums">
                 {q.data.escalasConfirmadas}
               </p>
-              <p className="mt-0.5 text-[11px] text-muted-foreground truncate">
-                de {q.data.colaboradoresAtivos} colaboradores
+              <p className="mt-1 text-xs text-muted-foreground truncate tabular-nums">
+                {q.data.colaboradoresAtivos} colaboradores ativos
               </p>
             </Link>
 
-            {/* Pontos a Aprovar */}
             <Link
               to="/operacao"
-              className="group p-4 transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+              className="group p-4 sm:p-5 transition-colors hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
             >
-              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground group-hover:text-foreground">
+              <p className="text-xs font-medium text-muted-foreground group-hover:text-foreground transition-colors">
                 Pontos a revisar
               </p>
-              <div className="mt-1.5 flex items-baseline gap-1.5">
-                <p
-                  className={cn(
-                    "text-2xl font-bold tracking-tight tabular-nums",
-                    q.data.pontosPendentes > 0 ? "text-primary" : "text-foreground",
-                  )}
-                >
-                  {q.data.pontosPendentes}
-                </p>
-              </div>
-              <p className="mt-0.5 text-[11px] text-muted-foreground truncate">
+              <p
+                className={cn(
+                  "mt-2 font-display text-2xl font-bold tracking-tight tabular-nums",
+                  q.data.pontosPendentes > 0 ? "text-primary" : "text-foreground",
+                )}
+              >
+                {q.data.pontosPendentes}
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground truncate">
                 {q.data.pontosForaHorario > 0
                   ? `${q.data.pontosForaHorario} fora do horário`
-                  : "Supervisão de presença"}
+                  : q.data.pontosPendentes > 0
+                    ? "Aguardando aprovação"
+                    : "Tudo conferido"}
               </p>
             </Link>
 
-            {/* Fechamentos */}
             <Link
               to="/fechamento"
-              className="group p-4 transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+              className="group p-4 sm:p-5 transition-colors hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
             >
-              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground group-hover:text-foreground">
+              <p className="text-xs font-medium text-muted-foreground group-hover:text-foreground transition-colors">
                 Fechamentos
               </p>
               <p
                 className={cn(
-                  "mt-1.5 text-2xl font-bold tracking-tight tabular-nums",
+                  "mt-2 font-display text-2xl font-bold tracking-tight tabular-nums",
                   q.data.fechamentosPendentes > 0 ? "text-primary" : "text-foreground",
                 )}
               >
                 {q.data.fechamentosPendentes}
               </p>
-              <p className="mt-0.5 text-[11px] text-muted-foreground truncate">
+              <p className="mt-1 text-xs text-muted-foreground truncate">
                 {q.data.fechamentosPendentes > 0 ? "Aprovação pendente" : "Sem pendências"}
               </p>
             </Link>
 
-            {/* Saldo Disponível */}
             <Link
               to="/saldo"
-              className="group p-4 transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+              className="group p-4 sm:p-5 transition-colors hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
             >
-              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground group-hover:text-foreground">
+              <p className="text-xs font-medium text-muted-foreground group-hover:text-foreground transition-colors">
                 Saldo disponível
               </p>
-              <p className="mt-1.5 text-2xl font-bold tracking-tight text-foreground tabular-nums">
+              <p className="mt-2 font-display text-xl sm:text-2xl font-bold tracking-tight text-foreground tabular-nums truncate">
                 {moeda(q.data.saldoReal)}
               </p>
-              <p className="mt-0.5 text-[11px] text-muted-foreground">Conta Pix da agência</p>
+              <p className="mt-1 text-xs text-muted-foreground truncate">Conta Pix da agência</p>
             </Link>
 
-            {/* A Transferir */}
             <Link
               to="/financeiro"
-              className="group p-4 transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+              className="group p-4 sm:p-5 transition-colors hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
             >
-              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground group-hover:text-foreground">
+              <p className="text-xs font-medium text-muted-foreground group-hover:text-foreground transition-colors">
                 A transferir
               </p>
               <p
                 className={cn(
-                  "mt-1.5 text-2xl font-bold tracking-tight tabular-nums",
-                  saldoDeficitario ? "text-rose-600 dark:text-rose-400" : "text-foreground",
+                  "mt-2 font-display text-xl sm:text-2xl font-bold tracking-tight tabular-nums truncate",
+                  saldoDeficitario ? "text-destructive" : "text-foreground",
                 )}
               >
                 {moeda(q.data.aPagar)}
               </p>
-              <p className="mt-0.5 text-[11px] text-muted-foreground truncate">
-                Pago no ciclo: {moeda(q.data.pago)}
+              <p className="mt-1 text-xs text-muted-foreground truncate tabular-nums">
+                {saldoDeficitario ? "Aporte necessário" : `Pago: ${moeda(q.data.pago)}`}
               </p>
             </Link>
           </section>
 
-          {/* 3. Grid Principal: Operação de Eventos (Esq) + Central de Pendências e Finanças (Dir) */}
+          {/* 2. Grid Principal 8+4: Operação de Eventos + Atenção e Tesouraria */}
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
-            {/* Coluna Principal: Eventos e Operação em Campo */}
-            <section className="lg:col-span-8 rounded-2xl border border-border bg-card shadow-2xs overflow-hidden">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3 sm:px-5">
-                <div className="flex items-center gap-2">
-                  <h2 className="text-sm font-semibold text-foreground">Eventos da agência</h2>
+            {/* Coluna Esquerda (8 cols): Eventos e Operação em Campo */}
+            <section className="lg:col-span-8 rounded-xl border border-border bg-card overflow-hidden">
+              <div className="flex flex-col gap-3 border-b border-border px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-5">
+                <div className="flex items-baseline gap-2">
+                  <h2 className="font-display text-sm font-semibold text-foreground">
+                    Eventos da agência
+                  </h2>
                   <span className="text-xs text-muted-foreground tabular-nums">
-                    ({eventos.length})
+                    {eventosFiltrados.length}
+                    {eventosFiltrados.length !== eventos.length ? ` de ${eventos.length}` : ""}
                   </span>
                 </div>
 
-                {/* Filtro segmentado estilo iOS */}
-                <div className="flex items-center gap-1 text-xs bg-muted/60 p-1 rounded-xl">
-                  <button
-                    type="button"
-                    onClick={() => setFiltroEventos("todos")}
-                    className={cn(
-                      "px-2.5 py-1 rounded-lg transition-colors font-medium text-xs",
-                      filtroEventos === "todos"
-                        ? "bg-card text-foreground shadow-2xs font-semibold"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
+                <div className="flex flex-wrap items-center gap-2">
+                  {eventos.length > 0 ? (
+                    <div className="relative flex-1 sm:flex-initial">
+                      <Search
+                        className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 size-3.5 text-muted-foreground"
+                        aria-hidden="true"
+                      />
+                      <Input
+                        type="search"
+                        value={buscaEvento}
+                        onChange={(e) => setBuscaEvento(e.target.value)}
+                        placeholder="Buscar evento ou local"
+                        aria-label="Buscar evento ou local"
+                        className="h-8 w-full sm:w-48 pl-8 text-xs rounded-lg bg-background"
+                      />
+                    </div>
+                  ) : null}
+
+                  <div
+                    role="tablist"
+                    aria-label="Filtrar eventos por fase"
+                    className="inline-flex items-center gap-0.5 rounded-lg bg-muted/70 p-0.5 text-xs"
                   >
-                    Todos
-                  </button>
-                  {eventosAoVivo.length > 0 ? (
                     <button
                       type="button"
-                      onClick={() => setFiltroEventos("aovivo")}
+                      role="tab"
+                      aria-selected={filtroEventos === "todos"}
+                      onClick={() => setFiltroEventos("todos")}
                       className={cn(
-                        "px-2.5 py-1 rounded-lg transition-colors inline-flex items-center gap-1.5 font-medium text-xs",
-                        filtroEventos === "aovivo"
-                          ? "bg-card text-foreground shadow-2xs font-semibold"
-                          : "text-muted-foreground hover:text-foreground",
+                        "h-7 px-2.5 rounded-md transition-colors text-xs whitespace-nowrap cursor-pointer",
+                        filtroEventos === "todos"
+                          ? "bg-card text-foreground font-semibold shadow-2xs"
+                          : "text-muted-foreground font-medium hover:text-foreground",
                       )}
                     >
-                      <span className="size-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                      Em campo ({eventosAoVivo.length})
+                      Todos
                     </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    onClick={() => setFiltroEventos("proximos")}
-                    className={cn(
-                      "px-2.5 py-1 rounded-lg transition-colors font-medium text-xs",
-                      filtroEventos === "proximos"
-                        ? "bg-card text-foreground shadow-2xs font-semibold"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    Próximos
-                  </button>
+                    {eventosAoVivo.length > 0 ? (
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={filtroEventos === "aovivo"}
+                        onClick={() => setFiltroEventos("aovivo")}
+                        className={cn(
+                          "h-7 px-2.5 rounded-md transition-colors text-xs whitespace-nowrap tabular-nums cursor-pointer",
+                          filtroEventos === "aovivo"
+                            ? "bg-card text-foreground font-semibold shadow-2xs"
+                            : "text-muted-foreground font-medium hover:text-foreground",
+                        )}
+                      >
+                        Em campo ({eventosAoVivo.length})
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={filtroEventos === "proximos"}
+                      onClick={() => setFiltroEventos("proximos")}
+                      className={cn(
+                        "h-7 px-2.5 rounded-md transition-colors text-xs whitespace-nowrap cursor-pointer",
+                        filtroEventos === "proximos"
+                          ? "bg-card text-foreground font-semibold shadow-2xs"
+                          : "text-muted-foreground font-medium hover:text-foreground",
+                      )}
+                    >
+                      Próximos
+                    </button>
+                  </div>
                 </div>
               </div>
 
               {eventosFiltrados.length === 0 ? (
-                <div className="p-8">
+                <div className="p-6 sm:p-8">
                   <EmptyState
                     titulo={
-                      filtroEventos === "aovivo"
-                        ? "Nenhum evento em campo neste momento"
-                        : "Nenhum evento ativo na programação"
+                      buscaEvento.trim()
+                        ? "Nenhum evento encontrado para esta busca"
+                        : filtroEventos === "aovivo"
+                          ? "Nenhum evento em campo neste momento"
+                          : "Nenhum evento ativo na programação"
                     }
                     descricao={
-                      filtroEventos === "aovivo"
-                        ? "Os eventos entram em campo quando atingem os status 'Pronto', 'Em Execução' ou 'Encerrando'."
-                        : "Crie um novo evento para definir locais, horários, escalar equipes e liberar o ponto por QR Code."
+                      buscaEvento.trim()
+                        ? "Limpe o filtro de pesquisa para visualizar todos os eventos programados."
+                        : filtroEventos === "aovivo"
+                          ? "Os eventos aparecem aqui quando atingem os status Pronto, Em execução ou Encerrando."
+                          : "Crie um novo evento para definir locais, horários, escalar equipes e liberar o ponto digital."
                     }
                     acao={
-                      pode("eventos.gerenciar") ? (
+                      buscaEvento.trim() ? (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setBuscaEvento("")}
+                          className="cursor-pointer"
+                        >
+                          Limpar busca
+                        </Button>
+                      ) : pode("eventos.gerenciar") ? (
                         <Button asChild size="sm">
                           <Link to="/eventos">Criar evento</Link>
                         </Button>
@@ -747,20 +563,17 @@ function Painel() {
                 </div>
               ) : (
                 <>
-                  {/* Visão Mobile: Lista de cartões com toques rápidos (Mobile App Style) */}
-                  <div className="sm:hidden divide-y divide-border/60">
+                  {/* Mobile: Lista limpa e tátil */}
+                  <div className="sm:hidden divide-y divide-border/70">
                     {eventosFiltrados.map((ev) => {
                       const emCampo = ["em_execucao", "pronto", "encerrando"].includes(ev.status);
                       return (
-                        <div
-                          key={ev.id}
-                          className="p-3.5 space-y-2.5 active:bg-muted/40 transition-colors"
-                        >
+                        <div key={ev.id} className="p-4 space-y-2.5">
                           <div className="flex items-start justify-between gap-2">
                             <Link
                               to="/eventos/$eventoId"
                               params={{ eventoId: ev.id }}
-                              className="font-bold text-sm text-foreground hover:text-primary transition-colors line-clamp-1"
+                              className="font-display font-semibold text-sm text-foreground hover:text-primary transition-colors line-clamp-1"
                             >
                               {ev.nome}
                             </Link>
@@ -769,117 +582,92 @@ function Painel() {
 
                           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
                             <span className="inline-flex items-center gap-1.5 tabular-nums">
-                              <CalendarDays className="size-3 text-muted-foreground/70" />
+                              <CalendarDays className="size-3.5 text-muted-foreground/70" />
                               {dataHora(ev.data_inicio)}
                             </span>
                             {ev.local ? (
-                              <span className="inline-flex items-center gap-1.5 truncate max-w-[170px]">
-                                <MapPin className="size-3 text-muted-foreground/70 shrink-0" />
+                              <span className="inline-flex items-center gap-1.5 truncate max-w-[200px]">
+                                <MapPin className="size-3.5 text-muted-foreground/70 shrink-0" />
                                 {ev.local}
                               </span>
                             ) : null}
                           </div>
 
-                          <div className="flex items-center justify-between pt-1">
-                            {emCampo ? (
-                              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
-                                <span className="size-2 rounded-full bg-emerald-500 animate-pulse" />
-                                Em campo agora
-                              </span>
-                            ) : (
-                              <span className="text-[11px] text-muted-foreground">
-                                Detalhes e equipe
-                              </span>
-                            )}
-
-                            <div className="flex items-center gap-1.5">
-                              {emCampo && pode("operacao.supervisionar") ? (
-                                <Button
-                                  asChild
-                                  size="sm"
-                                  className="h-8 px-2.5 text-xs gap-1 font-semibold shadow-2xs"
-                                >
-                                  <Link to="/operacao/$eventoId" params={{ eventoId: ev.id }}>
-                                    <Radio className="size-3" /> Ponto
-                                  </Link>
-                                </Button>
-                              ) : null}
-                              <Button
-                                asChild
-                                size="sm"
-                                variant="outline"
-                                className="h-8 px-2.5 text-xs text-muted-foreground hover:text-foreground"
-                              >
-                                <Link to="/eventos/$eventoId" params={{ eventoId: ev.id }}>
-                                  Abrir <ChevronRight className="size-3 ml-0.5" />
+                          <div className="flex items-center justify-end gap-2 pt-1">
+                            {emCampo && pode("operacao.supervisionar") ? (
+                              <Button asChild size="sm" className="h-9 px-3 text-xs gap-1.5">
+                                <Link to="/operacao/$eventoId" params={{ eventoId: ev.id }}>
+                                  <Radio className="size-3.5" aria-hidden="true" />
+                                  <span>Ponto</span>
                                 </Link>
                               </Button>
-                            </div>
+                            ) : null}
+                            <Button
+                              asChild
+                              size="sm"
+                              variant="outline"
+                              className="h-9 px-3 text-xs"
+                            >
+                              <Link to="/eventos/$eventoId" params={{ eventoId: ev.id }}>
+                                Abrir
+                                <ChevronRight className="size-3.5 ml-0.5" aria-hidden="true" />
+                              </Link>
+                            </Button>
                           </div>
                         </div>
                       );
                     })}
                   </div>
 
-                  {/* Visão Desktop / Tablet: Tabela Limpa */}
+                  {/* Desktop / Tablet: Tabela de alta legibilidade */}
                   <div className="hidden sm:block overflow-x-auto">
                     <table className="w-full text-left text-xs">
-                      <thead className="border-b border-border bg-muted/25 text-[11px] font-medium text-muted-foreground uppercase tracking-wider">
+                      <thead className="border-b border-border bg-muted/30 text-xs font-medium text-muted-foreground">
                         <tr>
-                          <th className="px-4 py-2.5 sm:px-5">Evento</th>
-                          <th className="px-3 py-2.5">Início</th>
-                          <th className="px-3 py-2.5">Local</th>
-                          <th className="px-3 py-2.5">Status</th>
-                          <th className="px-4 py-2.5 text-right sm:px-5">Ação</th>
+                          <th className="px-5 py-3 font-medium">Evento</th>
+                          <th className="px-3 py-3 font-medium">Início</th>
+                          <th className="px-3 py-3 font-medium">Local</th>
+                          <th className="px-3 py-3 font-medium">Status</th>
+                          <th className="px-5 py-3 text-right font-medium">Ações</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-border/60">
+                      <tbody className="divide-y divide-border/70">
                         {eventosFiltrados.map((ev) => {
                           const emCampo = ["em_execucao", "pronto", "encerrando"].includes(
                             ev.status,
                           );
                           return (
-                            <tr
-                              key={ev.id}
-                              className={cn(
-                                "transition-colors hover:bg-muted/40",
-                                emCampo && "bg-muted/15",
-                              )}
-                            >
-                              <td className="px-4 py-3 sm:px-5">
+                            <tr key={ev.id} className="transition-colors hover:bg-muted/35">
+                              <td className="px-5 py-3.5">
                                 <Link
                                   to="/eventos/$eventoId"
                                   params={{ eventoId: ev.id }}
-                                  className="font-semibold text-foreground hover:text-primary hover:underline transition-colors block"
+                                  className="font-semibold text-foreground hover:text-primary transition-colors block truncate max-w-[260px]"
                                 >
                                   {ev.nome}
                                 </Link>
-                                {emCampo ? (
-                                  <span className="inline-flex items-center gap-1 text-[10px] text-emerald-700 dark:text-emerald-400 font-medium mt-0.5">
-                                    <span className="size-1 rounded-full bg-emerald-500" /> Em campo
-                                  </span>
-                                ) : null}
                               </td>
-                              <td className="px-3 py-3 text-muted-foreground whitespace-nowrap tabular-nums">
+                              <td className="px-3 py-3.5 text-muted-foreground whitespace-nowrap font-mono text-[11px] tabular-nums">
                                 {dataHora(ev.data_inicio)}
                               </td>
-                              <td className="px-3 py-3 text-muted-foreground truncate max-w-[160px] sm:max-w-[200px]">
+                              <td className="px-3 py-3.5 text-muted-foreground truncate max-w-[180px]">
                                 {ev.local || "—"}
                               </td>
-                              <td className="px-3 py-3 whitespace-nowrap">
+                              <td className="px-3 py-3.5 whitespace-nowrap">
                                 <StatusBadge status={ev.status} />
                               </td>
-                              <td className="px-4 py-3 text-right whitespace-nowrap sm:px-5">
-                                <div className="flex items-center justify-end gap-1.5">
+                              <td className="px-5 py-3.5 text-right whitespace-nowrap">
+                                <div className="inline-flex items-center justify-end gap-1.5">
                                   {emCampo && pode("operacao.supervisionar") ? (
                                     <Button
                                       asChild
                                       size="sm"
                                       variant="outline"
-                                      className="h-7 px-2 text-[11px] gap-1 font-medium"
+                                      className="h-8 px-2.5 text-xs gap-1.5 font-medium"
                                     >
                                       <Link to="/operacao/$eventoId" params={{ eventoId: ev.id }}>
-                                        <Radio className="size-3 text-primary" /> Ponto
+                                        <Radio className="size-3.5 text-primary" />
+                                        <span>Ponto</span>
                                       </Link>
                                     </Button>
                                   ) : null}
@@ -887,7 +675,7 @@ function Painel() {
                                     asChild
                                     size="sm"
                                     variant="ghost"
-                                    className="h-7 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                                    className="h-8 px-2.5 text-xs text-muted-foreground hover:text-foreground"
                                   >
                                     <Link to="/eventos/$eventoId" params={{ eventoId: ev.id }}>
                                       Detalhes
@@ -904,129 +692,134 @@ function Painel() {
                 </>
               )}
 
-              <div className="flex items-center justify-between border-t border-border px-4 py-2.5 sm:px-5 text-xs text-muted-foreground">
-                <span className="text-[11px]">Exibindo eventos programados da agência</span>
+              <div className="flex items-center justify-between border-t border-border px-4 py-3 sm:px-5 text-xs text-muted-foreground">
+                <span>Agenda ativa da organização</span>
                 <Link
                   to="/eventos"
-                  className="inline-flex items-center gap-1 font-medium text-foreground hover:text-primary transition-colors text-xs"
+                  className="inline-flex items-center gap-1 font-semibold text-foreground hover:text-primary transition-colors whitespace-nowrap"
                 >
-                  Ver agenda completa <ChevronRight className="size-3" />
+                  <span>Ver agenda completa</span>
+                  <ChevronRight className="size-3.5" aria-hidden="true" />
                 </Link>
               </div>
             </section>
 
-            {/* Coluna Lateral: Atenção Necessária + Posição Financeira */}
-            <aside className="lg:col-span-4 space-y-6">
-              {/* Painel de Atenção / Pendências Operacionais */}
-              <div className="rounded-lg border border-border bg-card p-4 shadow-2xs">
-                <div className="flex items-center justify-between border-b border-border pb-3">
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+            {/* Coluna Direita (4 cols): Atenção Necessária + Posição Financeira + Atalhos */}
+            <aside className="lg:col-span-4 space-y-5">
+              {/* Atenção necessária */}
+              <div className="rounded-xl border border-border bg-card p-5">
+                <div className="flex items-center justify-between border-b border-border/80 pb-3">
+                  <h2 className="font-display text-sm font-semibold text-foreground">
                     Atenção necessária
                   </h2>
                   {totalPendencias > 0 ? (
-                    <span className="text-[11px] font-bold text-amber-700 dark:text-amber-400 tabular-nums">
-                      {totalPendencias} ação(ões)
+                    <span className="text-xs font-semibold text-amber-700 dark:text-amber-400 tabular-nums">
+                      {totalPendencias} pendente{totalPendencias > 1 ? "s" : ""}
                     </span>
-                  ) : null}
+                  ) : (
+                    <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                      Em dia
+                    </span>
+                  )}
                 </div>
 
                 {totalPendencias === 0 ? (
-                  <p className="mt-3 text-xs text-muted-foreground">
+                  <p className="mt-3.5 text-xs leading-relaxed text-muted-foreground">
                     Nenhuma pendência operacional ou financeira aberta no momento.
                   </p>
                 ) : (
-                  <ul className="mt-3 divide-y divide-border/60 text-xs">
+                  <ul className="mt-2 divide-y divide-border/70 text-xs">
                     {q.data.pontosPendentes > 0 ? (
-                      <li className="py-2.5 first:pt-0">
+                      <li className="py-3 first:pt-2">
                         <Link
                           to="/operacao"
                           className="flex items-start justify-between gap-2 group"
                         >
                           <div>
-                            <p className="font-semibold text-foreground group-hover:text-primary transition-colors">
+                            <p className="font-semibold text-foreground group-hover:text-primary transition-colors tabular-nums">
                               {q.data.pontosPendentes} ponto(s) aguardando aprovação
                             </p>
-                            <p className="text-[11px] text-muted-foreground mt-0.5">
+                            <p className="text-xs text-muted-foreground mt-0.5">
                               Supervisão de entrada e saída em campo
                             </p>
                           </div>
-                          <ArrowUpRight className="size-3.5 text-muted-foreground group-hover:text-primary shrink-0 mt-0.5" />
+                          <ArrowUpRight className="size-4 text-muted-foreground group-hover:text-primary shrink-0 mt-0.5" />
                         </Link>
                       </li>
                     ) : null}
 
                     {q.data.pontosForaHorario > 0 ? (
-                      <li className="py-2.5">
+                      <li className="py-3">
                         <Link
                           to="/operacao"
                           className="flex items-start justify-between gap-2 group"
                         >
                           <div>
-                            <p className="font-semibold text-foreground group-hover:text-primary transition-colors">
+                            <p className="font-semibold text-foreground group-hover:text-primary transition-colors tabular-nums">
                               {q.data.pontosForaHorario} registro(s) fora da tolerância
                             </p>
-                            <p className="text-[11px] text-muted-foreground mt-0.5">
-                              Marcações efetuadas fora do horário previsto
+                            <p className="text-xs text-muted-foreground mt-0.5">
+                              Marcações fora do horário previsto
                             </p>
                           </div>
-                          <ArrowUpRight className="size-3.5 text-muted-foreground group-hover:text-primary shrink-0 mt-0.5" />
+                          <ArrowUpRight className="size-4 text-muted-foreground group-hover:text-primary shrink-0 mt-0.5" />
                         </Link>
                       </li>
                     ) : null}
 
                     {q.data.fechamentosPendentes > 0 ? (
-                      <li className="py-2.5">
+                      <li className="py-3">
                         <Link
                           to="/fechamento"
                           className="flex items-start justify-between gap-2 group"
                         >
                           <div>
-                            <p className="font-semibold text-foreground group-hover:text-primary transition-colors">
+                            <p className="font-semibold text-foreground group-hover:text-primary transition-colors tabular-nums">
                               {q.data.fechamentosPendentes} fechamento(s) para conferência
                             </p>
-                            <p className="text-[11px] text-muted-foreground mt-0.5">
-                              Aprovação de horas trabalhadas e valores
+                            <p className="text-xs text-muted-foreground mt-0.5">
+                              Aprovação de jornadas e valores
                             </p>
                           </div>
-                          <ArrowUpRight className="size-3.5 text-muted-foreground group-hover:text-primary shrink-0 mt-0.5" />
+                          <ArrowUpRight className="size-4 text-muted-foreground group-hover:text-primary shrink-0 mt-0.5" />
                         </Link>
                       </li>
                     ) : null}
 
                     {q.data.selfiesExpirando > 0 ? (
-                      <li className="py-2.5">
+                      <li className="py-3">
                         <Link
                           to="/operacao"
                           className="flex items-start justify-between gap-2 group"
                         >
                           <div>
-                            <p className="font-semibold text-foreground group-hover:text-primary transition-colors">
+                            <p className="font-semibold text-foreground group-hover:text-primary transition-colors tabular-nums">
                               {q.data.selfiesExpirando} selfie(s) perto do vencimento
                             </p>
-                            <p className="text-[11px] text-muted-foreground mt-0.5">
+                            <p className="text-xs text-muted-foreground mt-0.5">
                               Retenção documental expira em até 3 dias
                             </p>
                           </div>
-                          <ArrowUpRight className="size-3.5 text-muted-foreground group-hover:text-primary shrink-0 mt-0.5" />
+                          <ArrowUpRight className="size-4 text-muted-foreground group-hover:text-primary shrink-0 mt-0.5" />
                         </Link>
                       </li>
                     ) : null}
 
                     {q.data.pagamentosFalhos > 0 ? (
-                      <li className="py-2.5">
+                      <li className="py-3 last:pb-0">
                         <Link
                           to="/financeiro"
-                          className="flex items-start justify-between gap-2 group text-rose-600 dark:text-rose-400"
+                          className="flex items-start justify-between gap-2 group text-destructive"
                         >
                           <div>
-                            <p className="font-semibold">
+                            <p className="font-semibold tabular-nums">
                               {q.data.pagamentosFalhos} pagamento(s) com erro Pix
                             </p>
-                            <p className="text-[11px] text-muted-foreground mt-0.5">
+                            <p className="text-xs text-muted-foreground mt-0.5">
                               Chave rejeitada ou saldo insuficiente
                             </p>
                           </div>
-                          <ArrowUpRight className="size-3.5 shrink-0 mt-0.5" />
+                          <ArrowUpRight className="size-4 shrink-0 mt-0.5" />
                         </Link>
                       </li>
                     ) : null}
@@ -1034,41 +827,41 @@ function Painel() {
                 )}
               </div>
 
-              {/* Posição Financeira e Repasses */}
-              <div className="rounded-lg border border-border bg-card p-4 shadow-2xs">
-                <div className="flex items-center justify-between border-b border-border pb-3">
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    Posição de pagamentos
+              {/* Posição financeira */}
+              <div className="rounded-xl border border-border bg-card p-5">
+                <div className="flex items-center justify-between border-b border-border/80 pb-3">
+                  <h2 className="font-display text-sm font-semibold text-foreground">
+                    Posição financeira
                   </h2>
                   <Link
                     to="/saldo"
-                    className="text-[11px] font-medium text-foreground hover:text-primary transition-colors"
+                    className="text-xs font-semibold text-primary hover:underline whitespace-nowrap"
                   >
-                    Extrato →
+                    Ver extrato
                   </Link>
                 </div>
 
-                <div className="mt-3 space-y-2.5 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="text-muted-foreground">Saldo disponível em conta</span>
-                    <span className="font-semibold text-foreground tabular-nums">
+                <div className="mt-3.5 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted-foreground">Saldo disponível</span>
+                    <span className="font-mono font-semibold text-foreground tabular-nums">
                       {moeda(q.data.saldoReal)}
                     </span>
                   </div>
 
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="text-muted-foreground">Repasses pendentes (Pix)</span>
-                    <span className="font-semibold text-foreground tabular-nums">
+                    <span className="font-mono font-semibold text-foreground tabular-nums">
                       {moeda(q.data.aPagar)}
                     </span>
                   </div>
 
-                  <div className="border-t border-border pt-2 flex items-center justify-between">
-                    <span className="font-medium text-muted-foreground">Balanço líquido</span>
+                  <div className="border-t border-border/80 pt-2.5 flex items-center justify-between gap-2">
+                    <span className="font-medium text-foreground">Balanço líquido</span>
                     <span
                       className={cn(
-                        "font-bold tabular-nums",
-                        saldoLiquido < 0 ? "text-rose-600 dark:text-rose-400" : "text-foreground",
+                        "font-mono font-bold tabular-nums",
+                        saldoLiquido < 0 ? "text-destructive" : "text-foreground",
                       )}
                     >
                       {moeda(saldoLiquido)}
@@ -1076,8 +869,8 @@ function Painel() {
                   </div>
 
                   {saldoDeficitario ? (
-                    <div className="pt-2">
-                      <p className="text-[11px] text-rose-700 dark:text-rose-400 font-medium">
+                    <div className="pt-2 space-y-2.5">
+                      <p className="text-xs text-destructive font-medium leading-relaxed tabular-nums">
                         Saldo insuficiente para quitar todos os repasses. Aporte necessário de{" "}
                         {moeda(Math.abs(saldoLiquido))}.
                       </p>
@@ -1086,51 +879,51 @@ function Painel() {
                           asChild
                           size="sm"
                           variant="destructive"
-                          className="mt-2 w-full h-8 text-xs font-medium"
+                          className="w-full h-9 text-xs font-semibold rounded-lg"
                         >
                           <Link to="/saldo">Recarregar saldo via Pix</Link>
                         </Button>
                       ) : null}
                     </div>
                   ) : (
-                    <p className="text-[11px] text-muted-foreground pt-1">
-                      Saldo suficiente para cobrir os pagamentos pendentes na fila.
+                    <p className="text-xs text-muted-foreground pt-1 leading-relaxed">
+                      Saldo disponível cobre os repasses pendentes na fila.
                     </p>
                   )}
                 </div>
               </div>
 
-              {/* Atalhos Rápidos Contextuais */}
-              <div className="rounded-lg border border-border bg-card p-4 shadow-2xs">
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground border-b border-border pb-3">
-                  Atalhos operacionais
+              {/* Atalhos operacionais */}
+              <div className="rounded-xl border border-border bg-card p-5">
+                <h2 className="font-display text-sm font-semibold text-foreground border-b border-border/80 pb-3">
+                  Atalhos rápidos
                 </h2>
-                <div className="mt-2 divide-y divide-border/60 text-xs">
+                <div className="mt-1 divide-y divide-border/70 text-xs">
                   {pode("cadastros.gerenciar") ? (
                     <Link
                       to="/freelancers"
-                      className="flex items-center justify-between py-2 text-muted-foreground hover:text-foreground transition-colors group"
+                      className="flex items-center justify-between py-2.5 text-muted-foreground hover:text-foreground transition-colors group"
                     >
                       <span>Cadastrar novo colaborador</span>
-                      <ChevronRight className="size-3.5 text-muted-foreground group-hover:text-foreground" />
+                      <ChevronRight className="size-4 text-muted-foreground group-hover:text-foreground" />
                     </Link>
                   ) : null}
                   {pode("operacao.supervisionar") ? (
                     <Link
                       to="/operacao"
-                      className="flex items-center justify-between py-2 text-muted-foreground hover:text-foreground transition-colors group"
+                      className="flex items-center justify-between py-2.5 text-muted-foreground hover:text-foreground transition-colors group"
                     >
                       <span>Supervisão geral de presença</span>
-                      <ChevronRight className="size-3.5 text-muted-foreground group-hover:text-foreground" />
+                      <ChevronRight className="size-4 text-muted-foreground group-hover:text-foreground" />
                     </Link>
                   ) : null}
                   {pode("relatorios.ver") ? (
                     <Link
                       to="/relatorios"
-                      className="flex items-center justify-between py-2 text-muted-foreground hover:text-foreground transition-colors group"
+                      className="flex items-center justify-between py-2.5 last:pb-0 text-muted-foreground hover:text-foreground transition-colors group"
                     >
                       <span>Relatórios e exportação CSV</span>
-                      <ChevronRight className="size-3.5 text-muted-foreground group-hover:text-foreground" />
+                      <ChevronRight className="size-4 text-muted-foreground group-hover:text-foreground" />
                     </Link>
                   ) : null}
                 </div>

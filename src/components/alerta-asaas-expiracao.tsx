@@ -10,7 +10,7 @@ export function AlertaAsaasExpiracao() {
   const q = useQuery({
     queryKey: ["admin", "asaas-status-expiracao"],
     queryFn: () => consultarStatus(),
-    refetchInterval: 1000 * 60 * 30, // Recarrega a cada 30 minutos
+    refetchInterval: 1000 * 60 * 30,
   });
 
   if (q.isPending || q.isError || !q.data) {
@@ -32,96 +32,102 @@ export function AlertaAsaasExpiracao() {
       ? "https://www.asaas.com/configuracoes/integracoes"
       : "https://sandbox.asaas.com/configuracoes/integracoes";
 
-  let containerClass =
-    "border-sky-200 bg-sky-50 text-sky-900 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-200";
-  let badgeClass = "bg-sky-100 text-sky-800 border-sky-300 dark:bg-sky-900/60 dark:text-sky-300";
+  let containerClass = "border-border bg-card text-foreground";
+  let statusTextClass = "text-emerald-700";
+  let iconWrapClass = "bg-muted text-foreground";
   let Icone = CheckCircle2;
 
   if (expirada) {
-    containerClass =
-      "border-red-300 bg-red-50 text-red-900 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200";
-    badgeClass = "bg-red-100 text-red-800 border-red-300 dark:bg-red-900/60 dark:text-red-300";
+    containerClass = "border-red-200 bg-red-50/70 text-red-950";
+    statusTextClass = "text-red-700";
+    iconWrapClass = "bg-red-100 text-red-700";
     Icone = AlertCircle;
   } else if (alertaUrgente) {
-    containerClass =
-      "border-rose-300 bg-rose-50 text-rose-900 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-200";
-    badgeClass = "bg-rose-100 text-rose-800 border-rose-300 dark:bg-rose-900/60 dark:text-rose-300";
+    containerClass = "border-rose-200 bg-rose-50/70 text-rose-950";
+    statusTextClass = "text-rose-700";
+    iconWrapClass = "bg-rose-100 text-rose-700";
     Icone = AlertTriangle;
   } else if (alertaAtencao) {
-    containerClass =
-      "border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200";
-    badgeClass =
-      "bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/60 dark:text-amber-300";
+    containerClass = "border-amber-200 bg-amber-50/70 text-amber-950";
+    statusTextClass = "text-amber-800";
+    iconWrapClass = "bg-amber-100 text-amber-800";
     Icone = AlertTriangle;
   }
 
+  const statusRotulo = expirada
+    ? "Chave expirada"
+    : alertaUrgente
+      ? `Expira em ${diasRestantes} dias (urgente)`
+      : alertaAtencao
+        ? `Expira em ${diasRestantes} dias`
+        : `Válida (${diasRestantes} dias restantes)`;
+
   return (
-    <div className={`mb-6 rounded-xl border p-4.5 shadow-sm transition-all ${containerClass}`}>
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-        <div className="flex items-start gap-3">
-          <div className="mt-0.5 rounded-lg p-2 bg-white/60 dark:bg-black/20 shadow-xs">
-            <KeyRound className="h-5 w-5 shrink-0" />
+    <section className={`mb-6 rounded-xl border p-4 sm:p-5 ${containerClass}`}>
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+        <div className="flex min-w-0 items-start gap-3">
+          <div
+            className={`mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg ${iconWrapClass}`}
+          >
+            <KeyRound className="size-4" />
           </div>
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h3 className="font-semibold text-base leading-tight">
-                Monitoramento da API Asaas (Pix & Cobranças)
-              </h3>
-              <span
-                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${badgeClass}`}
-              >
-                <Icone className="h-3 w-3" />
-                {expirada
-                  ? "Chave Expirada"
-                  : alertaUrgente
-                    ? `Expira em ${diasRestantes} dias (URGENTE)`
-                    : alertaAtencao
-                      ? `Expira em ${diasRestantes} dias`
-                      : `Válida (${diasRestantes} dias restantes)`}
+          <div className="min-w-0">
+            <h3 className="font-display text-sm font-semibold tracking-tight sm:text-base">
+              Monitoramento da API Asaas (Pix e cobranças)
+            </h3>
+
+            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+              <span className={`inline-flex items-center gap-1 font-medium ${statusTextClass}`}>
+                <Icone className="size-3.5 shrink-0" />
+                {statusRotulo}
               </span>
-              <span className="inline-flex items-center rounded-full bg-slate-200/80 px-2 py-0.5 text-[11px] font-medium text-slate-800 dark:bg-slate-800 dark:text-slate-300">
-                {ambiente === "producao" ? "Ambiente: Produção" : "Ambiente: Sandbox"}
+              <span aria-hidden="true" className="text-muted-foreground">
+                ·
               </span>
+              <span className="text-muted-foreground">
+                {ambiente === "producao" ? "Ambiente de produção" : "Ambiente sandbox"}
+              </span>
+              {configurada && chaveMascarada ? (
+                <>
+                  <span aria-hidden="true" className="text-muted-foreground">
+                    ·
+                  </span>
+                  <span className="font-mono text-muted-foreground">Chave: {chaveMascarada}</span>
+                </>
+              ) : null}
             </div>
 
-            <p className="mt-1.5 text-sm opacity-90 leading-relaxed">
+            <p className="mt-2 text-xs leading-relaxed text-muted-foreground sm:text-sm">
               {expirada ? (
-                <strong className="font-semibold text-red-700 dark:text-red-400">
-                  ATENÇÃO: A chave de API do Asaas expirou em 31/12 às 00:00! Os envios de Pix aos
-                  freelancers e emissão de cobranças foram paralisados até a inserção da nova chave.
+                <strong className="font-semibold text-red-700">
+                  Atenção: a chave de API do Asaas expirou em 31/12 às 00:00. Os envios de Pix aos
+                  colaboradores e a emissão de cobranças ficam paralisados até a inserção da nova
+                  chave.
                 </strong>
               ) : (
                 <>
-                  Esta chave de produção expira impreterivelmente em <strong>31/12 às 00:00</strong>
-                  . Lembre-se de gerar uma nova chave no painel do Asaas antes do prazo para não
-                  interromper a operação financeira.
+                  Esta chave de produção expira em{" "}
+                  <strong className="font-semibold text-foreground">31/12 às 00:00</strong>. Gere
+                  uma nova chave no painel do Asaas antes do prazo para manter a operação financeira
+                  ativa.
                 </>
               )}
             </p>
-
-            {configurada && chaveMascarada && (
-              <div className="mt-2 text-xs font-mono opacity-80 flex items-center gap-1.5">
-                <span>Chave ativa:</span>
-                <code className="rounded bg-black/10 px-1.5 py-0.5 dark:bg-white/10 font-medium">
-                  {chaveMascarada}
-                </code>
-              </div>
-            )}
           </div>
         </div>
 
-        <div className="shrink-0 pt-1">
+        <div className="shrink-0">
           <a
             href={urlAsaas}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-current/25 bg-white/80 px-3.5 py-2 text-xs font-medium shadow-xs transition-colors hover:bg-white dark:bg-black/30 dark:hover:bg-black/50"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-border bg-card px-3.5 text-xs font-medium text-foreground whitespace-nowrap transition-colors hover:bg-muted"
           >
-            <span>Gerar / Renovar Chave</span>
-            <ExternalLink className="h-3.5 w-3.5" />
+            <span>Gerar ou renovar chave</span>
+            <ExternalLink className="size-3.5 shrink-0" />
           </a>
         </div>
       </div>
-    </div>
+    </section>
   );
 }

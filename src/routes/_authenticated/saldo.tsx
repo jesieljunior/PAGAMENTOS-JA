@@ -4,15 +4,11 @@ import { useServerFn } from "@tanstack/react-start";
 import {
   ArrowDownLeft,
   ArrowUpRight,
-  Clock,
   Copy,
-  DollarSign,
-  PiggyBank,
+  ExternalLink,
   Plus,
   RefreshCw,
   Search,
-  Users,
-  Wallet,
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
@@ -26,7 +22,7 @@ import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useSessao } from "@/hooks/use-sessao";
 import { supabase } from "@/integrations/supabase/client";
-import { dataHora, lista, moeda, um } from "@/lib/dominio";
+import { dataHora, moeda, um } from "@/lib/dominio";
 import { sincronizarCobranca } from "@/lib/financeiro.functions";
 import { parseValorPositivo } from "@/lib/moeda";
 import { iniciarRecarga } from "@/lib/saldo.functions";
@@ -34,9 +30,10 @@ import {
   calcularMetricasTesouraria,
   calcularPosicaoPorCliente,
   estaNoPeriodo,
-  type PeriodoDias,
   ROTULO_PERIODO,
+  type PeriodoDias,
 } from "@/lib/tesouraria";
+import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/_authenticated/saldo")({
   head: () => ({
@@ -228,7 +225,6 @@ function Saldo() {
     toast.success("Pix copia e cola copiado.");
   };
 
-  // Mapa de evento -> cliente
   const eventoClienteMap = useMemo(() => {
     const map = new Map<string, string>();
     (eventosQuery.data ?? []).forEach((ev) => {
@@ -237,7 +233,6 @@ function Saldo() {
     return map;
   }, [eventosQuery.data]);
 
-  // Métricas de Tesouraria consolidadas
   const metricas = useMemo(() => {
     return calcularMetricasTesouraria({
       saldoReal: saldoQuery.data ?? 0,
@@ -247,7 +242,6 @@ function Saldo() {
     });
   }, [saldoQuery.data, cobrancasQuery.data, pagamentosQuery.data, periodo]);
 
-  // Balanço por Cliente
   const posicoesClientes = useMemo(() => {
     const lista = calcularPosicaoPorCliente({
       clientes: clientesQuery.data ?? [],
@@ -269,489 +263,552 @@ function Saldo() {
     buscaCliente,
   ]);
 
-  // Movimentações filtradas pelo período
   const movimentosFiltrados = useMemo(() => {
     return (movimentosQuery.data ?? []).filter((m) => estaNoPeriodo(m.criado_em, periodo));
   }, [movimentosQuery.data, periodo]);
 
-  // Recargas próprias da agência
   const recargasAgencia = useMemo(() => {
     return (cobrancasQuery.data ?? []).filter((c) => c.tipo === "aporte_agencia");
   }, [cobrancasQuery.data]);
 
   return (
     <AppShell
-      titulo="Tesouraria & Saldo"
-      descricao="Balanço da agência, aportes dos clientes, valores a receber e repasses Pix"
-    >
-      {/* Seletor de Período e Resumo Executivo */}
-      <div className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h2 className="text-base font-semibold tracking-tight">Posição Financeira da Empresa</h2>
-          <p className="text-xs text-muted-foreground">
-            Balanço dinâmico para tomadas de decisão e repasses imediatos
-          </p>
-        </div>
-
-        {/* Seletor Segmentado de Período (30d / 60d / 90d / todos) */}
-        <div className="inline-flex rounded-lg border border-border bg-muted/40 p-1">
+      titulo="Tesouraria e saldo"
+      descricao="Saldo em conta, aportes de clientes, custódia e recargas Pix"
+      acoes={
+        <div
+          role="tablist"
+          aria-label="Período de apuração"
+          className="inline-flex items-center gap-0.5 rounded-lg bg-muted/70 p-0.5 text-xs"
+        >
           {(["30", "60", "90", "todos"] as PeriodoDias[]).map((p) => (
             <button
               key={p}
               type="button"
+              role="tab"
+              aria-selected={periodo === p}
               onClick={() => setPeriodo(p)}
-              className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={cn(
+                "h-8 px-2.5 rounded-md transition-colors text-xs whitespace-nowrap cursor-pointer",
                 periodo === p
-                  ? "bg-background text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
+                  ? "bg-card text-foreground font-semibold shadow-2xs"
+                  : "text-muted-foreground font-medium hover:text-foreground",
+              )}
             >
-              {p === "todos" ? "Histórico Total" : `${p} dias`}
+              {p === "todos" ? "Total" : `${p}d`}
             </button>
           ))}
         </div>
-      </div>
-
-      {/* Grid com os 4 Pilares Financeiros do Dono da Empresa */}
-      <div className="mb-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        {/* 1. Saldo Real da Conta */}
-        <div className="rounded-lg border border-border bg-card p-4 transition-all">
-          <div className="flex items-center justify-between text-muted-foreground">
-            <span className="text-xs font-medium">Saldo Real em Conta</span>
-            <Wallet className="size-4 text-emerald-600 dark:text-emerald-400" />
-          </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="font-mono text-2xl font-bold tracking-tight tabular-nums text-foreground">
+      }
+    >
+      <div className="space-y-6">
+        {/* Faixa Unificada de Tesouraria */}
+        <section
+          aria-label="Resumo financeiro"
+          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 rounded-xl border border-border bg-card overflow-hidden divide-y sm:divide-y-0 sm:divide-x divide-border/80"
+        >
+          <div className="p-4 sm:p-5">
+            <p className="text-xs font-medium text-muted-foreground">Saldo real em conta</p>
+            <p className="mt-2 font-display text-xl sm:text-2xl font-bold tracking-tight text-foreground tabular-nums truncate">
               {moeda(metricas.saldoReal)}
-            </span>
-          </div>
-          <p className="mt-1 text-xs text-muted-foreground">
-            Disponível para pagamentos Pix imediatos
-          </p>
-        </div>
-
-        {/* 2. Saldo Colocado pelos Clientes */}
-        <div className="rounded-lg border border-border bg-card p-4 transition-all">
-          <div className="flex items-center justify-between text-muted-foreground">
-            <span className="text-xs font-medium">Aportado por Clientes</span>
-            <PiggyBank className="size-4 text-primary" />
-          </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="font-mono text-2xl font-bold tracking-tight tabular-nums text-foreground">
-              {moeda(metricas.saldoClientesColocadoTotal)}
-            </span>
-          </div>
-          <p className="mt-1 text-xs text-muted-foreground">
-            {moeda(metricas.saldoClientesColocadoPeriodo)} no período de{" "}
-            {ROTULO_PERIODO[periodo].toLowerCase()}
-          </p>
-        </div>
-
-        {/* 3. Saldo Pendente de Entrar */}
-        <div className="rounded-lg border border-border bg-card p-4 transition-all">
-          <div className="flex items-center justify-between text-muted-foreground">
-            <span className="text-xs font-medium">Pendente de Entrar</span>
-            <Clock className="size-4 text-amber-500" />
-          </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="font-mono text-2xl font-bold tracking-tight tabular-nums text-foreground">
-              {moeda(metricas.saldoPendenteEntrar)}
-            </span>
-          </div>
-          <p className="mt-1 text-xs text-muted-foreground">
-            {metricas.qtdCobrancasPendentes} cobrança(s) de clientes em aberto
-          </p>
-        </div>
-
-        {/* 4. Saldo Repassado via Pix */}
-        <div className="rounded-lg border border-border bg-card p-4 transition-all">
-          <div className="flex items-center justify-between text-muted-foreground">
-            <span className="text-xs font-medium">Repassado ({ROTULO_PERIODO[periodo]})</span>
-            <ArrowUpRight className="size-4 text-blue-500" />
-          </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="font-mono text-2xl font-bold tracking-tight tabular-nums text-foreground">
-              {moeda(metricas.saldoRepassadoPeriodo)}
-            </span>
-          </div>
-          <div className="mt-1 flex items-center justify-between text-[11px] text-muted-foreground">
-            <span>30d: {moeda(metricas.saldoRepassado30Dias)}</span>
-            <span>·</span>
-            <span>60d: {moeda(metricas.saldoRepassado60Dias)}</span>
-            <span>·</span>
-            <span>90d: {moeda(metricas.saldoRepassado90Dias)}</span>
-          </div>
-        </div>
-      </div>
-
-      {/* Abas de Operação Financeira */}
-      <Tabs defaultValue="clientes">
-        <TabsList className="grid w-full grid-cols-4 sm:w-auto">
-          <TabsTrigger value="clientes">Saldos por Cliente</TabsTrigger>
-          <TabsTrigger value="recarga">Adicionar Saldo</TabsTrigger>
-          <TabsTrigger value="extrato">Extrato em Conta</TabsTrigger>
-          <TabsTrigger value="historico-recargas">Minhas Recargas</TabsTrigger>
-        </TabsList>
-
-        {/* ABA 1: Saldos por Cliente (Custódia & Aportes) */}
-        <TabsContent value="clientes" className="mt-4 space-y-4">
-          <div className="flex flex-col gap-3 rounded-lg border border-border bg-card p-4 sm:flex-row sm:items-center sm:justify-between">
-            <div className="space-y-1">
-              <h3 className="text-sm font-semibold">Balanço Individual por Contratante</h3>
-              <p className="text-xs text-muted-foreground">
-                Acompanhe o valor aportado por cada cliente, valores pendentes e repasses vinculados
-                aos seus eventos.
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              <div className="relative w-full sm:w-64">
-                <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
-                <Input
-                  placeholder="Filtrar por cliente ou CNPJ..."
-                  value={buscaCliente}
-                  onChange={(e) => setBuscaCliente(e.target.value)}
-                  className="pl-8 text-xs"
-                />
-              </div>
-              <Link to="/financeiro">
-                <Button size="sm" variant="outline" className="whitespace-nowrap">
-                  <Plus className="mr-1.5 size-3.5" /> Nova Cobrança
-                </Button>
-              </Link>
-            </div>
-          </div>
-
-          {clientesQuery.isPending ? (
-            <LoadingBloco />
-          ) : clientesQuery.isError ? (
-            <ErrorState error={clientesQuery.error} onRetry={() => clientesQuery.refetch()} />
-          ) : posicoesClientes.length === 0 ? (
-            <EmptyState
-              titulo="Nenhum cliente cadastrado ou encontrado"
-              descricao="Cadastre clientes e emita cobranças de eventos para ver a posição de custódia."
-            />
-          ) : (
-            <div className="overflow-x-auto rounded-lg border border-border bg-card">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-border bg-muted/30 text-muted-foreground">
-                  <tr>
-                    <th className="px-4 py-3 font-medium">Cliente</th>
-                    <th className="px-4 py-3 font-medium text-right">Colocado (Pago)</th>
-                    <th className="px-4 py-3 font-medium text-right">Pendente a Entrar</th>
-                    <th className="px-4 py-3 font-medium text-right">Repassado à Equipe</th>
-                    <th className="px-4 py-3 font-medium text-right">Saldo em Custódia</th>
-                    <th className="px-4 py-3 font-medium text-center">Ações</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border">
-                  {posicoesClientes.map((c) => {
-                    const emDia = c.saldoCustodia >= 0;
-                    return (
-                      <tr key={c.clienteId} className="hover:bg-muted/20 transition-colors">
-                        <td className="px-4 py-3">
-                          <p className="font-semibold text-foreground">{c.nome}</p>
-                          <p className="text-[11px] text-muted-foreground">
-                            {c.cpfCnpj ?? "Sem documento"} · {c.totalEventos} evento(s)
-                          </p>
-                        </td>
-                        <td className="px-4 py-3 text-right font-mono font-medium tabular-nums text-foreground">
-                          {moeda(c.totalColocado)}
-                        </td>
-                        <td className="px-4 py-3 text-right font-mono font-medium tabular-nums text-amber-600 dark:text-amber-400">
-                          {moeda(c.totalPendente)}
-                        </td>
-                        <td className="px-4 py-3 text-right font-mono font-medium tabular-nums text-foreground">
-                          {moeda(c.totalRepassado)}
-                        </td>
-                        <td className="px-4 py-3 text-right">
-                          <span
-                            className={`inline-block font-mono font-semibold tabular-nums ${
-                              emDia ? "text-emerald-600 dark:text-emerald-400" : "text-destructive"
-                            }`}
-                          >
-                            {moeda(c.saldoCustodia)}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3 text-center">
-                          <Link to="/financeiro">
-                            <Button size="sm" variant="ghost" className="h-7 px-2 text-xs">
-                              Cobrar Pix
-                            </Button>
-                          </Link>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </TabsContent>
-
-        {/* ABA 2: Adicionar Saldo (Aporte Próprio da Agência) */}
-        <TabsContent value="recarga" className="mt-4">
-          <section className="rounded-lg border border-border bg-card p-5">
-            <h3 className="text-sm font-semibold">Adicionar Saldo à Conta da Agência</h3>
-            <p className="mb-4 text-xs text-muted-foreground">
-              Aporte imediato via Pix para liberar repasses a freelancers e cobrir diárias da
-              equipe.
             </p>
+            <p className="mt-1 text-xs text-muted-foreground">Disponível para Pix imediato</p>
+          </div>
 
-            <div className="mb-4 flex flex-wrap gap-2">
-              {ATALHOS.map((v) => (
-                <Button
-                  key={v}
-                  size="sm"
-                  variant="outline"
-                  type="button"
-                  onClick={() => setValorRecarga(String(v))}
-                  className="font-mono tabular-nums"
-                >
-                  {moeda(v)}
-                </Button>
-              ))}
-            </div>
+          <div className="p-4 sm:p-5">
+            <p className="text-xs font-medium text-muted-foreground">Aportado por clientes</p>
+            <p className="mt-2 font-display text-xl sm:text-2xl font-bold tracking-tight text-foreground tabular-nums truncate">
+              {moeda(metricas.saldoClientesColocadoTotal)}
+            </p>
+            <p className="mt-1 text-xs text-muted-foreground tabular-nums truncate">
+              {moeda(metricas.saldoClientesColocadoPeriodo)} em{" "}
+              {ROTULO_PERIODO[periodo].toLowerCase()}
+            </p>
+          </div>
 
-            <div className="grid gap-4 sm:grid-cols-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="valor">Valor do Aporte (R$)</Label>
-                <Input
-                  id="valor"
-                  inputMode="decimal"
-                  placeholder="0,00"
-                  value={valorRecarga}
-                  onChange={(e) => setValorRecarga(e.target.value)}
-                  className="font-mono tabular-nums"
-                />
-              </div>
+          <div className="p-4 sm:p-5">
+            <p className="text-xs font-medium text-muted-foreground">Pendente de entrar</p>
+            <p
+              className={cn(
+                "mt-2 font-display text-xl sm:text-2xl font-bold tracking-tight tabular-nums truncate",
+                metricas.saldoPendenteEntrar > 0
+                  ? "text-amber-700 dark:text-amber-400"
+                  : "text-foreground",
+              )}
+            >
+              {moeda(metricas.saldoPendenteEntrar)}
+            </p>
+            <p className="mt-1 text-xs text-muted-foreground tabular-nums">
+              {metricas.qtdCobrancasPendentes} cobrança(s) em aberto
+            </p>
+          </div>
 
-              <div className="space-y-1.5 sm:col-span-2">
-                <Label>Forma de Pagamento</Label>
-                <div className="flex flex-wrap gap-2">
-                  {(
-                    [
-                      ["pix", "Pix (Imediato)"],
-                      ["cartao", "Cartão de Crédito"],
-                      ["boleto", "Boleto Bancário"],
-                    ] as [Forma, string][]
-                  ).map(([v, rotulo]) => (
-                    <Button
-                      key={v}
-                      type="button"
-                      size="sm"
-                      variant={formaRecarga === v ? "default" : "outline"}
-                      onClick={() => setFormaRecarga(v)}
-                    >
-                      {rotulo}
-                    </Button>
-                  ))}
+          <div className="p-4 sm:p-5">
+            <p className="text-xs font-medium text-muted-foreground">
+              Repassado ({ROTULO_PERIODO[periodo]})
+            </p>
+            <p className="mt-2 font-display text-xl sm:text-2xl font-bold tracking-tight text-foreground tabular-nums truncate">
+              {moeda(metricas.saldoRepassadoPeriodo)}
+            </p>
+            <p className="mt-1 font-mono text-[11px] text-muted-foreground tabular-nums truncate">
+              30d {moeda(metricas.saldoRepassado30Dias)} · 60d{" "}
+              {moeda(metricas.saldoRepassado60Dias)}
+            </p>
+          </div>
+        </section>
+
+        {/* Abas de Operação */}
+        <Tabs defaultValue="clientes" className="space-y-4">
+          <div className="overflow-x-auto no-scrollbar">
+            <TabsList className="inline-flex w-auto">
+              <TabsTrigger value="clientes" className="whitespace-nowrap">
+                Saldos por cliente
+              </TabsTrigger>
+              <TabsTrigger value="recarga" className="whitespace-nowrap">
+                Adicionar saldo
+              </TabsTrigger>
+              <TabsTrigger value="extrato" className="whitespace-nowrap">
+                Extrato em conta
+              </TabsTrigger>
+              <TabsTrigger value="historico-recargas" className="whitespace-nowrap">
+                Minhas recargas
+              </TabsTrigger>
+            </TabsList>
+          </div>
+
+          {/* ABA 1: Saldos por Cliente */}
+          <TabsContent value="clientes" className="mt-0">
+            <section className="rounded-xl border border-border bg-card overflow-hidden">
+              <div className="flex flex-col gap-3 border-b border-border px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-5">
+                <div>
+                  <h2 className="font-display text-sm font-semibold text-foreground">
+                    Balanço por contratante
+                  </h2>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    Aportes confirmados, cobranças pendentes e repasses vinculados aos eventos.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative flex-1 sm:flex-initial">
+                    <Search
+                      className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 size-3.5 text-muted-foreground"
+                      aria-hidden="true"
+                    />
+                    <Input
+                      type="search"
+                      placeholder="Filtrar cliente ou CNPJ..."
+                      aria-label="Filtrar cliente ou CNPJ"
+                      value={buscaCliente}
+                      onChange={(e) => setBuscaCliente(e.target.value)}
+                      className="h-9 w-full sm:w-56 pl-8 text-xs rounded-lg bg-background"
+                    />
+                  </div>
+                  <Button
+                    asChild
+                    size="sm"
+                    variant="outline"
+                    className="h-9 px-3 text-xs whitespace-nowrap"
+                  >
+                    <Link to="/financeiro">
+                      <Plus className="size-3.5" aria-hidden="true" />
+                      <span>Nova cobrança</span>
+                    </Link>
+                  </Button>
                 </div>
               </div>
-            </div>
 
-            <Button
-              className="mt-5"
-              disabled={recarregar.isPending}
-              onClick={() => recarregar.mutate()}
-            >
-              <Plus className="mr-1.5 size-4" />
-              {recarregar.isPending ? "Gerando cobrança..." : "Gerar Pagamento de Recarga"}
-            </Button>
-
-            {/* Resultado com Pix QR Code e Copia-e-Cola */}
-            {resultadoRecarga ? (
-              <div className="mt-5 space-y-3 rounded-lg border border-border bg-background p-4">
-                <p className="text-xs font-semibold text-foreground">
-                  Recarga Gerada — Efetue o pagamento para disponibilização imediata:
-                </p>
-                {resultadoRecarga.pixImagem ? (
-                  <img
-                    src={`data:image/png;base64,${resultadoRecarga.pixImagem}`}
-                    alt="QR Code Pix para recarga"
-                    className="size-48 rounded-md border border-border"
+              {clientesQuery.isPending ? (
+                <div className="p-5">
+                  <LoadingBloco />
+                </div>
+              ) : clientesQuery.isError ? (
+                <div className="p-5">
+                  <ErrorState error={clientesQuery.error} onRetry={() => clientesQuery.refetch()} />
+                </div>
+              ) : posicoesClientes.length === 0 ? (
+                <div className="p-6 sm:p-8">
+                  <EmptyState
+                    titulo="Nenhum cliente encontrado"
+                    descricao="Cadastre clientes e emita cobranças de eventos para visualizar a posição de custódia."
                   />
-                ) : null}
-                {resultadoRecarga.pixCopiaCola ? (
-                  <div className="flex items-center gap-2">
-                    <Input
-                      readOnly
-                      value={resultadoRecarga.pixCopiaCola}
-                      className="font-mono text-xs"
-                    />
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => {
-                        if (resultadoRecarga.pixCopiaCola)
-                          void copiar(resultadoRecarga.pixCopiaCola);
-                      }}
-                    >
-                      <Copy className="size-4" /> Copiar Pix
-                    </Button>
-                  </div>
-                ) : null}
-                {resultadoRecarga.link ? (
-                  <a
-                    className="inline-block text-xs font-medium text-primary underline underline-offset-4"
-                    href={resultadoRecarga.link}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    Abrir fatura de pagamento no navegador
-                  </a>
-                ) : null}
-              </div>
-            ) : null}
-          </section>
-        </TabsContent>
-
-        {/* ABA 3: Extrato em Conta */}
-        <TabsContent value="extrato" className="mt-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h3 className="text-sm font-semibold">
-              Movimentações de Caixa ({ROTULO_PERIODO[periodo]})
-            </h3>
-            <span className="text-xs text-muted-foreground">
-              {movimentosFiltrados.length} registro(s) encontrados
-            </span>
-          </div>
-
-          {movimentosQuery.isPending ? (
-            <LoadingBloco />
-          ) : movimentosQuery.isError ? (
-            <ErrorState error={movimentosQuery.error} onRetry={() => movimentosQuery.refetch()} />
-          ) : movimentosFiltrados.length === 0 ? (
-            <EmptyState
-              titulo="Nenhuma movimentação no período"
-              descricao="Aportes confirmados e pagamentos executados aparecerão listados aqui."
-            />
-          ) : (
-            <div className="overflow-x-auto rounded-lg border border-border bg-card">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-border bg-muted/30 text-muted-foreground">
-                  <tr>
-                    <th className="px-4 py-3 font-medium">Data</th>
-                    <th className="px-4 py-3 font-medium">Tipo</th>
-                    <th className="px-4 py-3 font-medium">Descrição</th>
-                    <th className="px-4 py-3 font-medium text-right">Valor</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border">
-                  {movimentosFiltrados.map((m) => {
-                    const isCredito = m.tipo === "credito";
-                    return (
-                      <tr key={m.id} className="hover:bg-muted/20 transition-colors">
-                        <td className="px-4 py-3 font-mono tabular-nums text-muted-foreground">
-                          {dataHora(m.criado_em)}
-                        </td>
-                        <td className="px-4 py-3">
-                          <span
-                            className={`inline-flex items-center gap-1 font-medium ${
-                              isCredito
-                                ? "text-emerald-600 dark:text-emerald-400"
-                                : "text-foreground"
-                            }`}
-                          >
-                            {isCredito ? (
-                              <ArrowDownLeft className="size-3.5" />
-                            ) : (
-                              <ArrowUpRight className="size-3.5 text-muted-foreground" />
-                            )}
-                            {isCredito ? "Entrada" : "Saída"}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3 text-foreground font-medium">{m.descricao}</td>
-                        <td className="px-4 py-3 text-right font-mono font-semibold tabular-nums">
-                          <span
-                            className={
-                              isCredito
-                                ? "text-emerald-600 dark:text-emerald-400"
-                                : "text-foreground"
-                            }
-                          >
-                            {isCredito ? "+" : "-"} {moeda(m.valor)}
-                          </span>
-                        </td>
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-border bg-muted/30 text-muted-foreground">
+                      <tr>
+                        <th className="px-5 py-3 font-medium">Cliente</th>
+                        <th className="px-3 py-3 font-medium text-right">Aportado (pago)</th>
+                        <th className="px-3 py-3 font-medium text-right">Pendente</th>
+                        <th className="px-3 py-3 font-medium text-right">Repassado</th>
+                        <th className="px-3 py-3 font-medium text-right">Saldo em custódia</th>
+                        <th className="px-5 py-3 font-medium text-right">Ações</th>
                       </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </TabsContent>
+                    </thead>
+                    <tbody className="divide-y divide-border/70">
+                      {posicoesClientes.map((c) => {
+                        const emDia = c.saldoCustodia >= 0;
+                        return (
+                          <tr key={c.clienteId} className="hover:bg-muted/35 transition-colors">
+                            <td className="px-5 py-3.5">
+                              <p className="font-semibold text-foreground">{c.nome}</p>
+                              <p className="text-[11px] text-muted-foreground tabular-nums">
+                                {c.cpfCnpj ?? "Sem documento"} · {c.totalEventos} evento(s)
+                              </p>
+                            </td>
+                            <td className="px-3 py-3.5 text-right font-mono font-medium tabular-nums text-foreground whitespace-nowrap">
+                              {moeda(c.totalColocado)}
+                            </td>
+                            <td className="px-3 py-3.5 text-right font-mono font-medium tabular-nums text-amber-700 dark:text-amber-400 whitespace-nowrap">
+                              {moeda(c.totalPendente)}
+                            </td>
+                            <td className="px-3 py-3.5 text-right font-mono font-medium tabular-nums text-foreground whitespace-nowrap">
+                              {moeda(c.totalRepassado)}
+                            </td>
+                            <td className="px-3 py-3.5 text-right whitespace-nowrap">
+                              <span
+                                className={cn(
+                                  "font-mono font-semibold tabular-nums",
+                                  emDia
+                                    ? "text-emerald-700 dark:text-emerald-400"
+                                    : "text-destructive",
+                                )}
+                              >
+                                {moeda(c.saldoCustodia)}
+                              </span>
+                            </td>
+                            <td className="px-5 py-3.5 text-right whitespace-nowrap">
+                              <Button
+                                asChild
+                                size="sm"
+                                variant="ghost"
+                                className="h-8 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+                              >
+                                <Link to="/financeiro">Cobrar Pix</Link>
+                              </Button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          </TabsContent>
 
-        {/* ABA 4: Minhas Recargas */}
-        <TabsContent value="historico-recargas" className="mt-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h3 className="text-sm font-semibold">Histórico de Recargas da Agência</h3>
-            <span className="text-xs text-muted-foreground">
-              {recargasAgencia.length} cobrança(s) de recarga
-            </span>
-          </div>
+          {/* ABA 2: Adicionar Saldo */}
+          <TabsContent value="recarga" className="mt-0">
+            <section className="rounded-xl border border-border bg-card p-5 sm:p-6 space-y-5">
+              <div className="border-b border-border/80 pb-3.5">
+                <h2 className="font-display text-sm font-semibold text-foreground">
+                  Adicionar saldo à conta da organização
+                </h2>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  Aporte imediato via Pix para liberar repasses aos prestadores e cobrir diárias da
+                  equipe.
+                </p>
+              </div>
 
-          {cobrancasQuery.isPending ? (
-            <LoadingBloco />
-          ) : recargasAgencia.length === 0 ? (
-            <EmptyState
-              titulo="Nenhuma recarga efetuada ainda"
-              descricao="Utilize a aba 'Adicionar Saldo' para gerar seu primeiro aporte."
-            />
-          ) : (
-            <ul className="space-y-2">
-              {recargasAgencia.map((c) => (
-                <li
-                  key={c.id}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card px-4 py-3"
-                >
-                  <div className="min-w-0">
-                    <p className="font-mono text-sm font-semibold tabular-nums">{moeda(c.valor)}</p>
-                    <p className="text-xs text-muted-foreground">
-                      {c.forma === "pix" ? "Pix" : c.forma === "boleto" ? "Boleto" : "Cartão"} ·{" "}
-                      {dataHora(c.criado_em)}
-                    </p>
-                    {c.erro ? <p className="text-xs text-destructive">{c.erro}</p> : null}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <StatusBadge status={c.status} />
-                    {c.pix_copia_cola ? (
+              <div className="flex flex-wrap gap-2">
+                {ATALHOS.map((v) => (
+                  <Button
+                    key={v}
+                    size="sm"
+                    variant="outline"
+                    type="button"
+                    onClick={() => setValorRecarga(String(v))}
+                    className="h-9 px-3.5 font-mono text-xs tabular-nums"
+                  >
+                    {moeda(v)}
+                  </Button>
+                ))}
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-3">
+                <div className="space-y-1.5">
+                  <Label htmlFor="valor" className="text-xs font-medium text-foreground">
+                    Valor do aporte (R$)
+                  </Label>
+                  <Input
+                    id="valor"
+                    inputMode="decimal"
+                    placeholder="0,00"
+                    value={valorRecarga}
+                    onChange={(e) => setValorRecarga(e.target.value)}
+                    className="h-9 font-mono tabular-nums text-xs"
+                  />
+                </div>
+
+                <div className="space-y-1.5 sm:col-span-2">
+                  <Label className="text-xs font-medium text-foreground">Forma de pagamento</Label>
+                  <div className="flex flex-wrap gap-2">
+                    {(
+                      [
+                        ["pix", "Pix (imediato)"],
+                        ["cartao", "Cartão de crédito"],
+                        ["boleto", "Boleto bancário"],
+                      ] as [Forma, string][]
+                    ).map(([v, rotulo]) => (
                       <Button
+                        key={v}
+                        type="button"
                         size="sm"
-                        variant="ghost"
-                        onClick={() => {
-                          if (c.pix_copia_cola) void copiar(c.pix_copia_cola);
-                        }}
+                        className="h-9 px-3.5 text-xs whitespace-nowrap"
+                        variant={formaRecarga === v ? "default" : "outline"}
+                        onClick={() => setFormaRecarga(v)}
                       >
-                        <Copy className="size-4" /> Copiar Pix
+                        {rotulo}
                       </Button>
-                    ) : null}
-                    {c.link_pagamento ? (
-                      <a
-                        className="text-xs underline underline-offset-4"
-                        href={c.link_pagamento}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        Abrir Fatura
-                      </a>
-                    ) : null}
-                    {c.status !== "pago" && c.parceiro_cobranca_id ? (
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <Button
+                  className="h-9 px-4 text-xs font-semibold"
+                  disabled={recarregar.isPending}
+                  onClick={() => recarregar.mutate()}
+                >
+                  <Plus className="size-3.5" aria-hidden="true" />
+                  <span>
+                    {recarregar.isPending ? "Gerando cobrança..." : "Gerar pagamento de recarga"}
+                  </span>
+                </Button>
+              </div>
+
+              {resultadoRecarga ? (
+                <div className="space-y-3 rounded-xl border border-border bg-muted/30 p-4">
+                  <p className="text-xs font-semibold text-foreground">
+                    Recarga gerada — efetue o pagamento para liberação do saldo:
+                  </p>
+                  {resultadoRecarga.pixImagem ? (
+                    <div className="inline-block rounded-lg border border-border bg-white p-2.5">
+                      <img
+                        src={`data:image/png;base64,${resultadoRecarga.pixImagem}`}
+                        alt="QR Code Pix para recarga"
+                        className="size-44 object-contain"
+                      />
+                    </div>
+                  ) : null}
+                  {resultadoRecarga.pixCopiaCola ? (
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                      <Input
+                        readOnly
+                        value={resultadoRecarga.pixCopiaCola}
+                        className="h-9 font-mono text-xs bg-card"
+                      />
                       <Button
                         size="sm"
                         variant="outline"
-                        disabled={conferir.isPending}
-                        onClick={() => conferir.mutate(c.id)}
+                        className="h-9 px-3 text-xs whitespace-nowrap"
+                        onClick={() => {
+                          if (resultadoRecarga.pixCopiaCola)
+                            void copiar(resultadoRecarga.pixCopiaCola);
+                        }}
                       >
-                        <RefreshCw className="size-4" /> Verificar Status
+                        <Copy className="size-3.5" aria-hidden="true" />
+                        <span>Copiar Pix</span>
                       </Button>
-                    ) : null}
-                  </div>
-                </li>
-              ))}
-            </ul>
-          )}
-        </TabsContent>
-      </Tabs>
+                    </div>
+                  ) : null}
+                  {resultadoRecarga.link ? (
+                    <a
+                      className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                      href={resultadoRecarga.link}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      <span>Abrir fatura no navegador</span>
+                      <ExternalLink className="size-3" aria-hidden="true" />
+                    </a>
+                  ) : null}
+                </div>
+              ) : null}
+            </section>
+          </TabsContent>
+
+          {/* ABA 3: Extrato em Conta */}
+          <TabsContent value="extrato" className="mt-0">
+            <section className="rounded-xl border border-border bg-card overflow-hidden">
+              <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-4 sm:px-5">
+                <h2 className="font-display text-sm font-semibold text-foreground">
+                  Movimentações de caixa ({ROTULO_PERIODO[periodo]})
+                </h2>
+                <span className="text-xs text-muted-foreground tabular-nums">
+                  {movimentosFiltrados.length} registro(s)
+                </span>
+              </div>
+
+              {movimentosQuery.isPending ? (
+                <div className="p-5">
+                  <LoadingBloco />
+                </div>
+              ) : movimentosQuery.isError ? (
+                <div className="p-5">
+                  <ErrorState
+                    error={movimentosQuery.error}
+                    onRetry={() => movimentosQuery.refetch()}
+                  />
+                </div>
+              ) : movimentosFiltrados.length === 0 ? (
+                <div className="p-6 sm:p-8">
+                  <EmptyState
+                    titulo="Nenhuma movimentação no período"
+                    descricao="Aportes confirmados e repasses Pix aparecerão listados aqui."
+                  />
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-border bg-muted/30 text-muted-foreground">
+                      <tr>
+                        <th className="px-5 py-3 font-medium">Data</th>
+                        <th className="px-3 py-3 font-medium">Tipo</th>
+                        <th className="px-3 py-3 font-medium">Descrição</th>
+                        <th className="px-5 py-3 font-medium text-right">Valor</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/70">
+                      {movimentosFiltrados.map((m) => {
+                        const isCredito = m.tipo === "credito";
+                        return (
+                          <tr key={m.id} className="hover:bg-muted/35 transition-colors">
+                            <td className="px-5 py-3.5 font-mono text-[11px] tabular-nums text-muted-foreground whitespace-nowrap">
+                              {dataHora(m.criado_em)}
+                            </td>
+                            <td className="px-3 py-3.5 whitespace-nowrap">
+                              <span
+                                className={cn(
+                                  "inline-flex items-center gap-1 font-medium",
+                                  isCredito
+                                    ? "text-emerald-700 dark:text-emerald-400"
+                                    : "text-foreground",
+                                )}
+                              >
+                                {isCredito ? (
+                                  <ArrowDownLeft className="size-3.5" aria-hidden="true" />
+                                ) : (
+                                  <ArrowUpRight
+                                    className="size-3.5 text-muted-foreground"
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                <span>{isCredito ? "Entrada" : "Saída"}</span>
+                              </span>
+                            </td>
+                            <td className="px-3 py-3.5 text-foreground font-medium">
+                              {m.descricao}
+                            </td>
+                            <td className="px-5 py-3.5 text-right font-mono font-semibold tabular-nums whitespace-nowrap">
+                              <span
+                                className={
+                                  isCredito
+                                    ? "text-emerald-700 dark:text-emerald-400"
+                                    : "text-foreground"
+                                }
+                              >
+                                {isCredito ? "+" : "-"} {moeda(m.valor)}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          </TabsContent>
+
+          {/* ABA 4: Minhas Recargas */}
+          <TabsContent value="historico-recargas" className="mt-0">
+            <section className="rounded-xl border border-border bg-card overflow-hidden">
+              <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-4 sm:px-5">
+                <h2 className="font-display text-sm font-semibold text-foreground">
+                  Histórico de recargas da organização
+                </h2>
+                <span className="text-xs text-muted-foreground tabular-nums">
+                  {recargasAgencia.length} recarga(s)
+                </span>
+              </div>
+
+              {cobrancasQuery.isPending ? (
+                <div className="p-5">
+                  <LoadingBloco />
+                </div>
+              ) : recargasAgencia.length === 0 ? (
+                <div className="p-6 sm:p-8">
+                  <EmptyState
+                    titulo="Nenhuma recarga efetuada ainda"
+                    descricao="Utilize a aba Adicionar saldo para gerar seu primeiro aporte."
+                  />
+                </div>
+              ) : (
+                <ul className="divide-y divide-border/70">
+                  {recargasAgencia.map((c) => (
+                    <li
+                      key={c.id}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3.5 sm:px-5 transition-colors hover:bg-muted/30"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <p className="font-mono text-sm font-semibold tabular-nums text-foreground">
+                          {moeda(c.valor)}
+                        </p>
+                        <p className="text-xs text-muted-foreground tabular-nums">
+                          {c.forma === "pix" ? "Pix" : c.forma === "boleto" ? "Boleto" : "Cartão"} ·{" "}
+                          <span className="font-mono text-[11px]">{dataHora(c.criado_em)}</span>
+                        </p>
+                        {c.erro ? <p className="text-xs text-destructive">{c.erro}</p> : null}
+                      </div>
+                      <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
+                        <StatusBadge status={c.status} />
+                        {c.pix_copia_cola ? (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-8 px-2.5 text-xs whitespace-nowrap"
+                            onClick={() => {
+                              if (c.pix_copia_cola) void copiar(c.pix_copia_cola);
+                            }}
+                          >
+                            <Copy className="size-3.5" aria-hidden="true" />
+                            <span>Copiar Pix</span>
+                          </Button>
+                        ) : null}
+                        {c.link_pagamento ? (
+                          <a
+                            className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline whitespace-nowrap"
+                            href={c.link_pagamento}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            <span>Fatura</span>
+                            <ExternalLink className="size-3" aria-hidden="true" />
+                          </a>
+                        ) : null}
+                        {c.status !== "pago" && c.parceiro_cobranca_id ? (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-8 px-2.5 text-xs whitespace-nowrap"
+                            disabled={conferir.isPending}
+                            onClick={() => conferir.mutate(c.id)}
+                          >
+                            <RefreshCw className="size-3.5" aria-hidden="true" />
+                            <span>Verificar</span>
+                          </Button>
+                        ) : null}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          </TabsContent>
+        </Tabs>
+      </div>
     </AppShell>
   );
 }

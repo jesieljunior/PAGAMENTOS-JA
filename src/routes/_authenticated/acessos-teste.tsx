@@ -41,11 +41,13 @@ export const Route = createFileRoute("/_authenticated/acessos-teste")({
 });
 
 type Acesso = { nome: string; email: string; senha: string };
+
 function AcessosTeste() {
   const { ehAdminMaster, isPending } = useSessao();
   const criarFn = useServerFn(criarAcessosTeste);
   const [empresaId, setEmpresaId] = useState("");
   const [acessos, setAcessos] = useState<Acesso[]>([]);
+
   const empresas = useQuery({
     queryKey: ["empresas-acessos-teste"],
     enabled: ehAdminMaster,
@@ -59,6 +61,7 @@ function AcessosTeste() {
       return data;
     },
   });
+
   const criar = useMutation({
     mutationFn: () => criarFn({ data: { empresaId } }),
     onSuccess: (data) => {
@@ -68,13 +71,15 @@ function AcessosTeste() {
     onError: (e: Error) => toast.error(e.message),
   });
 
-  if (isPending)
+  if (isPending) {
     return (
       <AppShell titulo="Acessos de teste">
         <LoadingBloco />
       </AppShell>
     );
-  if (!ehAdminMaster)
+  }
+
+  if (!ehAdminMaster) {
     return (
       <AppShell titulo="Acessos de teste">
         <EmptyState
@@ -83,43 +88,64 @@ function AcessosTeste() {
         />
       </AppShell>
     );
+  }
+
   return (
     <AppShell titulo="Acessos de teste" descricao="Valide separadamente os três portais">
       <div className="max-w-3xl space-y-6">
-        <section className="space-y-4 rounded-md border border-border bg-card p-4">
+        <section className="rounded-xl border border-border bg-card p-5">
           <div>
-            <h2 className="font-semibold">Novo conjunto de teste</h2>
-            <p className="text-sm text-muted-foreground">
+            <h2 className="font-display text-base font-semibold tracking-tight text-foreground">
+              Novo conjunto de teste
+            </h2>
+            <p className="mt-1 text-sm text-muted-foreground">
               Cria uma agência administradora, um suporte e um administrador master. As senhas são
               exibidas apenas agora.
             </p>
           </div>
-          <div className="space-y-1.5">
-            <Label>Agência usada no teste</Label>
-            <Select value={empresaId} onValueChange={setEmpresaId}>
-              <SelectTrigger>
-                <SelectValue placeholder="Selecione" />
-              </SelectTrigger>
-              <SelectContent>
-                {(empresas.data ?? []).map((e) => (
-                  <SelectItem key={e.id} value={e.id}>
-                    {e.nome}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+
+          <div className="mt-5 flex flex-col gap-4 sm:flex-row sm:items-end">
+            <div className="flex-1 space-y-1.5">
+              <Label className="text-xs text-muted-foreground">Agência usada no teste</Label>
+              <Select value={empresaId} onValueChange={setEmpresaId}>
+                <SelectTrigger className="h-9 text-xs">
+                  <SelectValue placeholder="Selecione" />
+                </SelectTrigger>
+                <SelectContent>
+                  {(empresas.data ?? []).map((e) => (
+                    <SelectItem key={e.id} value={e.id}>
+                      {e.nome}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <Button
+              className="h-9 shrink-0 whitespace-nowrap"
+              disabled={!empresaId || criar.isPending}
+              onClick={() => criar.mutate()}
+            >
+              <FlaskConical className="size-4" />
+              Criar os 3 acessos
+            </Button>
           </div>
-          <Button disabled={!empresaId || criar.isPending} onClick={() => criar.mutate()}>
-            <FlaskConical className="size-4" /> Criar os 3 acessos
-          </Button>
         </section>
+
         {acessos.length ? (
-          <section className="space-y-3">
-            <div className="flex items-center justify-between">
-              <h2 className="font-semibold">Credenciais temporárias</h2>
+          <section className="overflow-hidden rounded-xl border border-border bg-card">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4">
+              <div>
+                <h2 className="font-display text-base font-semibold tracking-tight text-foreground">
+                  Credenciais temporárias
+                </h2>
+                <p className="text-xs text-muted-foreground">
+                  Copie e guarde agora — estas senhas não ficam salvas para visualização futura.
+                </p>
+              </div>
               <Button
                 variant="outline"
                 size="sm"
+                className="h-8 whitespace-nowrap text-xs"
                 onClick={() => {
                   navigator.clipboard.writeText(
                     acessos.map((a) => `${a.nome}\n${a.email}\n${a.senha}`).join("\n\n"),
@@ -127,21 +153,39 @@ function AcessosTeste() {
                   toast.success("Credenciais copiadas.");
                 }}
               >
-                <Copy className="size-4" /> Copiar todas
+                <Copy className="size-3.5" />
+                Copiar todas
               </Button>
             </div>
-            {acessos.map((a) => (
-              <div
-                key={a.email}
-                className="grid gap-1 rounded-md border border-border bg-card p-4 text-sm sm:grid-cols-[10rem_1fr]"
-              >
-                <strong>{a.nome}</strong>
-                <div>
-                  <p className="break-all">{a.email}</p>
-                  <p className="font-mono break-all">{a.senha}</p>
-                </div>
-              </div>
-            ))}
+
+            <ul className="divide-y divide-border">
+              {acessos.map((a) => (
+                <li
+                  key={a.email}
+                  className="flex flex-wrap items-center justify-between gap-3 px-5 py-4"
+                >
+                  <div className="grid min-w-0 flex-1 gap-1 sm:grid-cols-[11rem_1fr] sm:items-center">
+                    <span className="text-sm font-semibold text-foreground">{a.nome}</span>
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="break-all font-mono text-xs text-foreground">{a.email}</p>
+                      <p className="break-all font-mono text-xs text-muted-foreground">{a.senha}</p>
+                    </div>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-8 shrink-0 whitespace-nowrap text-xs"
+                    onClick={() => {
+                      navigator.clipboard.writeText(`${a.nome}\n${a.email}\n${a.senha}`);
+                      toast.success(`Credencial de ${a.nome} copiada.`);
+                    }}
+                  >
+                    <Copy className="size-3.5" />
+                    Copiar
+                  </Button>
+                </li>
+              ))}
+            </ul>
           </section>
         ) : null}
       </div>

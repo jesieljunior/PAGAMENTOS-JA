@@ -1,8 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { useState } from "react";
-import { carregarVisaoMaster } from "@/lib/plataforma.functions";
-import { moeda, dataHora } from "@/lib/dominio";
+
 import { ErrorState, LoadingBloco } from "@/components/states";
 import {
   Select,
@@ -11,6 +10,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { dataHora, moeda } from "@/lib/dominio";
+import { carregarVisaoMaster } from "@/lib/plataforma.functions";
 
 export function MasterOverview() {
   const carregar = useServerFn(carregarVisaoMaster);
@@ -136,105 +137,244 @@ export function MasterOverview() {
     (s, m) => s + (m.tipo === "credito" ? 1 : -1) * Number(m.valor || 0),
     0,
   );
+  const aPagar = Number(
+    pagamentos
+      .filter((p: unknown) =>
+        ["pendente", "agendado"].includes(String((p as { status?: string })?.status || "")),
+      )
+      .reduce(
+        (s: number, p: unknown) => s + Number((p as { valor?: number | string })?.valor || 0),
+        0,
+      ),
+  );
+  const atendimentosFiltrados = atendimentosLista.filter((a) => pertence(a.empresa_id));
+
+  const kpisLinha1 = [
+    { label: "Empresas", valor: String(empresas.length), mono: false },
+    {
+      label: "Ativas / inativas",
+      valor: `${empresas.filter((e) => e.ativa).length} / ${empresas.filter((e) => !e.ativa).length}`,
+      mono: false,
+    },
+    { label: "Eventos", valor: String(eventos.length), mono: false },
+    {
+      label: "Em operação",
+      valor: String(eventos.filter((e) => e.status === "em_execucao").length),
+      mono: false,
+    },
+  ];
+
+  const kpisLinha2 = [
+    {
+      label: "Colaboradores",
+      valor: String(colaboradoresLista.filter((p) => pertence(p.empresa_id)).length),
+      mono: false,
+    },
+    {
+      label: "Pontos pendentes",
+      valor: String(
+        pontos.filter((p: unknown) => (p as { status?: string })?.status === "pendente").length,
+      ),
+      mono: false,
+    },
+    { label: "Saldo de terceiros", valor: moeda(saldo), mono: true },
+    { label: "A pagar", valor: moeda(aPagar), mono: true },
+  ];
 
   return (
     <div className="space-y-6">
-      <Select value={empresaId} onValueChange={setEmpresaId}>
-        <SelectTrigger className="max-w-md">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value="todas">Todas as empresas</SelectItem>
-          {empresasLista.map((e) => (
-            <SelectItem key={e.id} value={e.id}>
-              {e.nome}
-            </SelectItem>
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h2 className="font-display text-base font-semibold tracking-tight text-foreground">
+            Panorama consolidado
+          </h2>
+          <p className="text-xs text-muted-foreground">
+            Filtre por agência ou acompanhe o volume consolidado da plataforma.
+          </p>
+        </div>
+        <Select value={empresaId} onValueChange={setEmpresaId}>
+          <SelectTrigger className="h-9 bg-card text-xs sm:w-80">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="todas">Todas as empresas</SelectItem>
+            {empresasLista.map((e) => (
+              <SelectItem key={e.id} value={e.id}>
+                {e.nome}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+
+      <section className="overflow-hidden rounded-xl border border-border bg-card">
+        <dl className="grid divide-y divide-border sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x">
+          {kpisLinha1.map((item) => (
+            <div key={item.label} className="p-4 sm:p-5">
+              <dt className="text-xs font-medium text-muted-foreground">{item.label}</dt>
+              <dd className="mt-1.5 font-display text-2xl font-semibold tracking-tight text-foreground tabular-nums">
+                {item.valor}
+              </dd>
+            </div>
           ))}
-        </SelectContent>
-      </Select>
-      <dl className="grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
-        {[
-          ["Empresas", empresas.length],
-          [
-            "Ativas / inativas",
-            `${empresas.filter((e) => e.ativa).length} / ${empresas.filter((e) => !e.ativa).length}`,
-          ],
-          ["Eventos", eventos.length],
-          ["Em operação", eventos.filter((e) => e.status === "em_execucao").length],
-          ["Colaboradores", colaboradoresLista.filter((p) => pertence(p.empresa_id)).length],
-          [
-            "Pontos pendentes",
-            pontos.filter((p: unknown) => (p as { status?: string })?.status === "pendente").length,
-          ],
-          ["Saldo de terceiros", moeda(saldo)],
-          [
-            "A pagar",
-            moeda(
-              Number(
-                pagamentos
-                  .filter((p: unknown) =>
-                    ["pendente", "agendado"].includes(
-                      String((p as { status?: string })?.status || ""),
-                    ),
-                  )
-                  .reduce(
-                    (s: number, p: unknown) =>
-                      s + Number((p as { valor?: number | string })?.valor || 0),
-                    0,
-                  ),
-              ),
-            ),
-          ],
-        ].map(([label, v]) => (
-          <div key={String(label)}>
-            <dt className="text-xs text-muted-foreground">{label}</dt>
-            <dd className="mt-2 text-xl font-semibold">{v}</dd>
+        </dl>
+        <dl className="grid divide-y divide-border border-t border-border sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x">
+          {kpisLinha2.map((item) => (
+            <div key={item.label} className="p-4 sm:p-5">
+              <dt className="text-xs font-medium text-muted-foreground">{item.label}</dt>
+              <dd
+                className={`mt-1.5 text-xl font-semibold tracking-tight text-foreground tabular-nums ${
+                  item.mono ? "font-mono" : "font-display text-2xl"
+                }`}
+              >
+                {item.valor}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      </section>
+
+      <div className="grid gap-6 lg:grid-cols-12">
+        <section className="overflow-hidden rounded-xl border border-border bg-card lg:col-span-7">
+          <div className="flex items-center justify-between border-b border-border px-5 py-4">
+            <div>
+              <h2 className="font-display text-base font-semibold tracking-tight text-foreground">
+                Recargas e saldos por empresa
+              </h2>
+              <p className="text-xs text-muted-foreground">
+                Custódia de terceiros e aportes confirmados.
+              </p>
+            </div>
+            <span className="font-mono text-xs text-muted-foreground tabular-nums">
+              {empresas.length} {empresas.length === 1 ? "agência" : "agências"}
+            </span>
           </div>
-        ))}
-      </dl>
-      <section>
-        <h2 className="font-semibold">Recargas e saldos por empresa</h2>
-        <ul className="divide-y divide-border">
-          {empresas.map((e) => (
-            <li key={e.id} className="flex flex-wrap justify-between gap-3 py-3">
-              <span>{e.nome}</span>
-              <span>
-                Saldo:{" "}
-                {moeda(
-                  movimentosLista
+
+          {empresas.length === 0 ? (
+            <p className="px-5 py-8 text-center text-sm text-muted-foreground">
+              Nenhuma agência encontrada para o filtro selecionado.
+            </p>
+          ) : (
+            <>
+              <div className="hidden overflow-x-auto sm:block">
+                <table className="w-full text-left text-sm">
+                  <thead>
+                    <tr className="border-b border-border bg-muted/30 text-xs font-medium text-muted-foreground">
+                      <th className="px-5 py-2.5 font-medium">Agência</th>
+                      <th className="px-5 py-2.5 text-right font-medium">Saldo</th>
+                      <th className="px-5 py-2.5 text-right font-medium">Recargas confirmadas</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {empresas.map((e) => {
+                      const saldoEmpresa = movimentosLista
+                        .filter((m) => m.empresa_id === e.id)
+                        .reduce(
+                          (s, m) => s + (m.tipo === "credito" ? 1 : -1) * Number(m.valor || 0),
+                          0,
+                        );
+                      const recargas = cobrancasLista
+                        .filter(
+                          (c) =>
+                            c.empresa_id === e.id &&
+                            c.tipo === "aporte_agencia" &&
+                            c.status === "pago",
+                        )
+                        .reduce((s, c) => s + Number(c.valor || 0), 0);
+                      return (
+                        <tr key={e.id} className="transition-colors hover:bg-muted/20">
+                          <td className="px-5 py-3 font-medium text-foreground">
+                            <span>{e.nome}</span>
+                            {!e.ativa ? (
+                              <span className="ml-2 text-xs font-normal text-muted-foreground">
+                                · Inativa
+                              </span>
+                            ) : null}
+                          </td>
+                          <td className="px-5 py-3 text-right font-mono text-xs font-medium text-foreground tabular-nums">
+                            {moeda(saldoEmpresa)}
+                          </td>
+                          <td className="px-5 py-3 text-right font-mono text-xs text-muted-foreground tabular-nums">
+                            {moeda(recargas)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              <ul className="divide-y divide-border sm:hidden">
+                {empresas.map((e) => {
+                  const saldoEmpresa = movimentosLista
                     .filter((m) => m.empresa_id === e.id)
                     .reduce(
                       (s, m) => s + (m.tipo === "credito" ? 1 : -1) * Number(m.valor || 0),
                       0,
-                    ),
-                )}{" "}
-                · Recargas confirmadas:{" "}
-                {moeda(
-                  cobrancasLista
+                    );
+                  const recargas = cobrancasLista
                     .filter(
                       (c) =>
                         c.empresa_id === e.id && c.tipo === "aporte_agencia" && c.status === "pago",
                     )
-                    .reduce((s, c) => s + Number(c.valor || 0), 0),
-                )}
-              </span>
-            </li>
-          ))}
-        </ul>
-      </section>
-      <section>
-        <h2 className="font-semibold">Atividade de suporte</h2>
-        <ul className="divide-y divide-border">
-          {atendimentosLista
-            .filter((a) => pertence(a.empresa_id))
-            .map((a) => (
-              <li key={a.id} className="py-3 text-sm">
-                {empresasLista.find((e) => e.id === a.empresa_id)?.nome || "Empresa"} · {a.motivo} ·{" "}
-                {dataHora(a.iniciado_em)} · {a.encerrado_em ? "Encerrado" : "Em atendimento"}
-              </li>
-            ))}
-        </ul>
-      </section>
+                    .reduce((s, c) => s + Number(c.valor || 0), 0);
+                  return (
+                    <li key={e.id} className="space-y-1 px-4 py-3.5">
+                      <p className="text-sm font-medium text-foreground">{e.nome}</p>
+                      <p className="font-mono text-xs text-muted-foreground tabular-nums">
+                        Saldo: {moeda(saldoEmpresa)} · Recargas: {moeda(recargas)}
+                      </p>
+                    </li>
+                  );
+                })}
+              </ul>
+            </>
+          )}
+        </section>
+
+        <section className="overflow-hidden rounded-xl border border-border bg-card lg:col-span-5">
+          <div className="flex items-center justify-between border-b border-border px-5 py-4">
+            <div>
+              <h2 className="font-display text-base font-semibold tracking-tight text-foreground">
+                Atividade de suporte
+              </h2>
+              <p className="text-xs text-muted-foreground">Atendimentos auditados por agência.</p>
+            </div>
+            <span className="font-mono text-xs text-muted-foreground tabular-nums">
+              {atendimentosFiltrados.length}
+            </span>
+          </div>
+
+          {atendimentosFiltrados.length === 0 ? (
+            <p className="px-5 py-8 text-center text-sm text-muted-foreground">
+              Nenhum atendimento registrado para o filtro atual.
+            </p>
+          ) : (
+            <ul className="divide-y divide-border">
+              {atendimentosFiltrados.map((a) => (
+                <li key={a.id} className="px-5 py-3.5">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <p className="truncate text-sm font-medium text-foreground">
+                      {empresasLista.find((e) => e.id === a.empresa_id)?.nome || "Empresa"}
+                    </p>
+                    <span
+                      className={`shrink-0 text-xs font-medium ${
+                        a.encerrado_em ? "text-muted-foreground" : "text-primary"
+                      }`}
+                    >
+                      {a.encerrado_em ? "Encerrado" : "Em atendimento"}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-xs text-muted-foreground">{a.motivo}</p>
+                  <p className="mt-1 font-mono text-[11px] text-muted-foreground tabular-nums">
+                    {dataHora(a.iniciado_em)}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </div>
     </div>
   );
 }

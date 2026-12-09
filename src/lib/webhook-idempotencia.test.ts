@@ -14,6 +14,28 @@ describe("Webhook Asaas: Idempotência e Segurança", () => {
     expect(gerarChaveWebhookAsaas(payloadA)).toBe(gerarChaveWebhookAsaas(payloadB));
   });
 
+  it("prioriza o identificador único do evento (payload.id) quando enviado pelo Asaas (ACH-09)", () => {
+    const payloadA: EventoAsaasWebhook = {
+      id: "evt_05b708f961d739ea7eba7e4db318f621",
+      event: "PAYMENT_RECEIVED",
+      payment: { id: "pay_123", externalReference: "cob_456", value: 1500 },
+    };
+    const payloadB: EventoAsaasWebhook = {
+      id: "evt_05b708f961d739ea7eba7e4db318f621",
+      event: "PAYMENT_RECEIVED",
+      payment: { id: "pay_123", externalReference: "cob_456", value: 1500 },
+    };
+    const payloadOutroEvento: EventoAsaasWebhook = {
+      id: "evt_99999999999999999999999999999999",
+      event: "PAYMENT_RECEIVED",
+      payment: { id: "pay_123", externalReference: "cob_456", value: 1500 },
+    };
+
+    expect(gerarChaveWebhookAsaas(payloadA)).toBe("asaas-evt:evt_05b708f961d739ea7eba7e4db318f621");
+    expect(gerarChaveWebhookAsaas(payloadA)).toBe(gerarChaveWebhookAsaas(payloadB));
+    expect(gerarChaveWebhookAsaas(payloadA)).not.toBe(gerarChaveWebhookAsaas(payloadOutroEvento));
+  });
+
   it("ignora pequenos detalhes de payload quando o evento é o mesmo", () => {
     const payloadA: EventoAsaasWebhook = {
       event: "TRANSFER_FAILED",

@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { Plus } from "lucide-react";
-import { useState } from "react";
+import { CalendarDays, ChevronRight, MapPin, Plus, Radio, Search } from "lucide-react";
+import { useMemo, useState } from "react";
 import { toast } from "sonner";
 
 import { AppShell } from "@/components/app-shell";
@@ -110,14 +110,24 @@ function NovoEvento({ onFechar }: { onFechar: () => void }) {
         e.preventDefault();
         criar.mutate();
       }}
-      className="space-y-3"
+      className="space-y-4 pt-1"
     >
       <div className="space-y-1.5">
-        <Label htmlFor="e-nome">Nome do evento</Label>
-        <Input id="e-nome" required value={nome} onChange={(e) => setNome(e.target.value)} />
+        <Label htmlFor="e-nome" className="text-xs font-medium text-foreground">
+          Nome do evento
+        </Label>
+        <Input
+          id="e-nome"
+          required
+          placeholder="Ex.: Convenção Anual, Festival de Inverno..."
+          value={nome}
+          onChange={(e) => setNome(e.target.value)}
+        />
       </div>
       <div className="space-y-1.5">
-        <Label htmlFor="e-cliente">Cliente</Label>
+        <Label htmlFor="e-cliente" className="text-xs font-medium text-foreground">
+          Cliente
+        </Label>
         <Select value={clienteId} onValueChange={setClienteId}>
           <SelectTrigger id="e-cliente">
             <SelectValue placeholder="Sem cliente vinculado" />
@@ -132,12 +142,21 @@ function NovoEvento({ onFechar }: { onFechar: () => void }) {
         </Select>
       </div>
       <div className="space-y-1.5">
-        <Label htmlFor="e-local">Local</Label>
-        <Input id="e-local" value={local} onChange={(e) => setLocal(e.target.value)} />
+        <Label htmlFor="e-local" className="text-xs font-medium text-foreground">
+          Local
+        </Label>
+        <Input
+          id="e-local"
+          placeholder="Endereço, pavilhão ou espaço do evento"
+          value={local}
+          onChange={(e) => setLocal(e.target.value)}
+        />
       </div>
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="space-y-1.5">
-          <Label htmlFor="e-inicio">Início</Label>
+          <Label htmlFor="e-inicio" className="text-xs font-medium text-foreground">
+            Início
+          </Label>
           <Input
             id="e-inicio"
             type="datetime-local"
@@ -147,7 +166,9 @@ function NovoEvento({ onFechar }: { onFechar: () => void }) {
           />
         </div>
         <div className="space-y-1.5">
-          <Label htmlFor="e-fim">Fim</Label>
+          <Label htmlFor="e-fim" className="text-xs font-medium text-foreground">
+            Fim (opcional)
+          </Label>
           <Input
             id="e-fim"
             type="datetime-local"
@@ -156,9 +177,12 @@ function NovoEvento({ onFechar }: { onFechar: () => void }) {
           />
         </div>
       </div>
-      <DialogFooter>
+      <DialogFooter className="pt-2">
+        <Button type="button" variant="outline" onClick={onFechar}>
+          Cancelar
+        </Button>
         <Button type="submit" disabled={criar.isPending}>
-          Criar evento
+          {criar.isPending ? "Criando..." : "Criar evento"}
         </Button>
       </DialogFooter>
     </form>
@@ -166,6 +190,7 @@ function NovoEvento({ onFechar }: { onFechar: () => void }) {
 }
 
 function Eventos() {
+  const { pode } = useSessao();
   const [novo, setNovo] = useState(false);
   const [filtro, setFiltro] = useState("todos");
   const [busca, setBusca] = useState("");
@@ -182,86 +207,321 @@ function Eventos() {
     },
   });
 
+  const todos = useMemo(() => q.data ?? [], [q.data]);
+
+  const metricas = useMemo(() => {
+    const emCampo = todos.filter((e) =>
+      ["pronto", "em_execucao", "encerrando"].includes(e.status),
+    ).length;
+    const emPreparacao = todos.filter((e) =>
+      ["planejamento", "escala", "confirmacoes"].includes(e.status),
+    ).length;
+    const emFinalizacao = todos.filter((e) =>
+      ["fechamento", "pagamento", "concluido"].includes(e.status),
+    ).length;
+    return { total: todos.length, emCampo, emPreparacao, emFinalizacao };
+  }, [todos]);
+
   const termo = busca.trim().toLowerCase();
-  const lista = (q.data ?? []).filter(
-    (e) =>
-      (filtro === "todos" || e.status === filtro) &&
-      (e.nome.toLowerCase().includes(termo) || (e.local ?? "").toLowerCase().includes(termo)),
+  const lista = useMemo(
+    () =>
+      todos.filter(
+        (e) =>
+          (filtro === "todos" || e.status === filtro) &&
+          (!termo ||
+            e.nome.toLowerCase().includes(termo) ||
+            (e.local ?? "").toLowerCase().includes(termo) ||
+            (e.clientes?.nome ?? "").toLowerCase().includes(termo)),
+      ),
+    [todos, filtro, termo],
   );
+
+  const temFiltroAtivo = filtro !== "todos" || termo.length > 0;
 
   return (
     <AppShell
       titulo="Eventos"
-      descricao="Ciclo completo, do planejamento ao pagamento"
+      descricao="Ciclo completo da agenda, do planejamento à liquidação financeira"
       acoes={
         <Dialog open={novo} onOpenChange={setNovo}>
           <DialogTrigger asChild>
-            <Button size="sm">
-              <Plus className="size-4" /> Novo evento
+            <Button
+              size="sm"
+              className="h-9 px-3.5 text-xs font-semibold gap-1.5 rounded-lg whitespace-nowrap shrink-0"
+            >
+              <Plus className="size-3.5" aria-hidden="true" />
+              <span>Novo evento</span>
             </Button>
           </DialogTrigger>
           <DialogContent>
             <DialogHeader>
-              <DialogTitle>Novo evento</DialogTitle>
+              <DialogTitle className="font-display">Novo evento</DialogTitle>
             </DialogHeader>
             <NovoEvento onFechar={() => setNovo(false)} />
           </DialogContent>
         </Dialog>
       }
     >
-      <div className="mb-4 flex flex-wrap gap-3">
-        <Input
-          placeholder="Buscar por nome ou local"
-          value={busca}
-          onChange={(e) => setBusca(e.target.value)}
-          className="max-w-sm"
-        />
-        <Select value={filtro} onValueChange={setFiltro}>
-          <SelectTrigger className="w-48">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="todos">Todos os status</SelectItem>
-            {[...ORDEM_STATUS_EVENTO, "cancelado" as const].map((s) => (
-              <SelectItem key={s} value={s}>
-                {ROTULO_STATUS_EVENTO[s]}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
-
       {q.isPending ? (
-        <LoadingBloco />
+        <LoadingBloco linhas={5} />
       ) : q.isError ? (
         <ErrorState error={q.error} onRetry={() => q.refetch()} />
-      ) : lista.length === 0 ? (
-        <EmptyState
-          titulo="Nenhum evento"
-          descricao="Crie o primeiro evento para montar a equipe."
-        />
       ) : (
-        <ul className="divide-y divide-border rounded-md border border-border bg-card">
-          {lista.map((e) => (
-            <li key={e.id}>
-              <Link
-                to="/eventos/$eventoId"
-                params={{ eventoId: e.id }}
-                className="flex items-center justify-between gap-3 px-4 py-3 hover:bg-accent/50"
+        <div className="space-y-6">
+          {/* Faixa Unificada de Resumo */}
+          <section
+            aria-label="Resumo de eventos"
+            className="grid grid-cols-2 lg:grid-cols-4 rounded-xl border border-border bg-card overflow-hidden divide-y lg:divide-y-0 divide-x divide-border/80"
+          >
+            <div className="p-4 sm:p-5">
+              <p className="text-xs font-medium text-muted-foreground">Total na agenda</p>
+              <p className="mt-2 font-display text-2xl font-bold tracking-tight text-foreground tabular-nums">
+                {metricas.total}
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">Eventos cadastrados</p>
+            </div>
+
+            <div className="p-4 sm:p-5">
+              <p className="text-xs font-medium text-muted-foreground">Em preparação</p>
+              <p className="mt-2 font-display text-2xl font-bold tracking-tight text-foreground tabular-nums">
+                {metricas.emPreparacao}
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">Planejamento e escala</p>
+            </div>
+
+            <div className="p-4 sm:p-5">
+              <p className="text-xs font-medium text-muted-foreground">Em campo</p>
+              <p
+                className={`mt-2 font-display text-2xl font-bold tracking-tight tabular-nums ${
+                  metricas.emCampo > 0 ? "text-primary" : "text-foreground"
+                }`}
               >
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-medium">{e.nome}</p>
-                  <p className="truncate text-xs text-muted-foreground">
-                    {dataHora(e.data_inicio)}
-                    {e.local ? ` · ${e.local}` : ""}
-                    {e.clientes?.nome ? ` · ${e.clientes.nome}` : ""}
-                  </p>
+                {metricas.emCampo}
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">Prontos ou em execução</p>
+            </div>
+
+            <div className="p-4 sm:p-5">
+              <p className="text-xs font-medium text-muted-foreground">Finalização e concluídos</p>
+              <p className="mt-2 font-display text-2xl font-bold tracking-tight text-foreground tabular-nums">
+                {metricas.emFinalizacao}
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">Fechamento e pagamento</p>
+            </div>
+          </section>
+
+          {/* Tabela / Lista Principal de Eventos */}
+          <section className="rounded-xl border border-border bg-card overflow-hidden">
+            <div className="flex flex-col gap-3 border-b border-border px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-5">
+              <div className="flex items-baseline gap-2">
+                <h2 className="font-display text-sm font-semibold text-foreground">
+                  Agenda de eventos
+                </h2>
+                <span className="text-xs text-muted-foreground tabular-nums">
+                  {lista.length}
+                  {lista.length !== todos.length ? ` de ${todos.length}` : ""}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 sm:flex-initial">
+                  <Search
+                    className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 size-3.5 text-muted-foreground"
+                    aria-hidden="true"
+                  />
+                  <Input
+                    type="search"
+                    placeholder="Buscar evento, local ou cliente"
+                    aria-label="Buscar evento, local ou cliente"
+                    value={busca}
+                    onChange={(e) => setBusca(e.target.value)}
+                    className="h-9 w-full sm:w-60 pl-8 text-xs rounded-lg bg-background"
+                  />
                 </div>
-                <StatusBadge status={e.status} />
-              </Link>
-            </li>
-          ))}
-        </ul>
+
+                <Select value={filtro} onValueChange={setFiltro}>
+                  <SelectTrigger className="h-9 w-full sm:w-48 text-xs rounded-lg bg-background">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="todos">Todos os status</SelectItem>
+                    {[...ORDEM_STATUS_EVENTO, "cancelado" as const].map((s) => (
+                      <SelectItem key={s} value={s}>
+                        {ROTULO_STATUS_EVENTO[s]}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            {lista.length === 0 ? (
+              <div className="p-6 sm:p-8">
+                <EmptyState
+                  titulo={temFiltroAtivo ? "Nenhum evento encontrado" : "Nenhum evento cadastrado"}
+                  descricao={
+                    temFiltroAtivo
+                      ? "Ajuste a busca ou o filtro de status para visualizar os eventos da agenda."
+                      : "Crie o primeiro evento para montar as equipes, escalar colaboradores e liberar o ponto."
+                  }
+                  acao={
+                    temFiltroAtivo ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          setBusca("");
+                          setFiltro("todos");
+                        }}
+                      >
+                        Limpar filtros
+                      </Button>
+                    ) : (
+                      <Button size="sm" onClick={() => setNovo(true)}>
+                        <Plus className="size-3.5" aria-hidden="true" />
+                        <span>Novo evento</span>
+                      </Button>
+                    )
+                  }
+                />
+              </div>
+            ) : (
+              <>
+                {/* Mobile: Cards táteis */}
+                <div className="sm:hidden divide-y divide-border/70">
+                  {lista.map((e) => {
+                    const emCampo = ["pronto", "em_execucao", "encerrando"].includes(e.status);
+                    return (
+                      <div key={e.id} className="p-4 space-y-2.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <Link
+                            to="/eventos/$eventoId"
+                            params={{ eventoId: e.id }}
+                            className="font-display font-semibold text-sm text-foreground hover:text-primary transition-colors line-clamp-1"
+                          >
+                            {e.nome}
+                          </Link>
+                          <StatusBadge status={e.status} />
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                          <span className="inline-flex items-center gap-1.5 font-mono text-[11px] tabular-nums">
+                            <CalendarDays className="size-3.5 text-muted-foreground/70" />
+                            {dataHora(e.data_inicio)}
+                          </span>
+                          {e.local ? (
+                            <span className="inline-flex items-center gap-1.5 truncate max-w-[200px]">
+                              <MapPin className="size-3.5 text-muted-foreground/70 shrink-0" />
+                              {e.local}
+                            </span>
+                          ) : null}
+                          {e.clientes?.nome ? (
+                            <span className="truncate max-w-[180px]">{e.clientes.nome}</span>
+                          ) : null}
+                        </div>
+
+                        <div className="flex items-center justify-end gap-2 pt-1">
+                          {emCampo && pode("operacao.supervisionar") ? (
+                            <Button
+                              asChild
+                              size="sm"
+                              variant="outline"
+                              className="h-9 px-3 text-xs gap-1.5"
+                            >
+                              <Link to="/operacao/$eventoId" params={{ eventoId: e.id }}>
+                                <Radio className="size-3.5 text-primary" aria-hidden="true" />
+                                <span>Ponto</span>
+                              </Link>
+                            </Button>
+                          ) : null}
+                          <Button asChild size="sm" variant="outline" className="h-9 px-3 text-xs">
+                            <Link to="/eventos/$eventoId" params={{ eventoId: e.id }}>
+                              <span>Abrir</span>
+                              <ChevronRight className="size-3.5 ml-0.5" aria-hidden="true" />
+                            </Link>
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Desktop / Tablet: Tabela estruturada */}
+                <div className="hidden sm:block overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-border bg-muted/30 text-xs font-medium text-muted-foreground">
+                      <tr>
+                        <th className="px-5 py-3 font-medium">Evento</th>
+                        <th className="px-3 py-3 font-medium">Cliente</th>
+                        <th className="px-3 py-3 font-medium">Início</th>
+                        <th className="px-3 py-3 font-medium">Local</th>
+                        <th className="px-3 py-3 font-medium">Status</th>
+                        <th className="px-5 py-3 text-right font-medium">Ações</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/70">
+                      {lista.map((e) => {
+                        const emCampo = ["pronto", "em_execucao", "encerrando"].includes(e.status);
+                        return (
+                          <tr key={e.id} className="transition-colors hover:bg-muted/35">
+                            <td className="px-5 py-3.5">
+                              <Link
+                                to="/eventos/$eventoId"
+                                params={{ eventoId: e.id }}
+                                className="font-semibold text-foreground hover:text-primary transition-colors block truncate max-w-[260px]"
+                              >
+                                {e.nome}
+                              </Link>
+                            </td>
+                            <td className="px-3 py-3.5 text-muted-foreground truncate max-w-[160px]">
+                              {e.clientes?.nome || "—"}
+                            </td>
+                            <td className="px-3 py-3.5 text-muted-foreground whitespace-nowrap font-mono text-[11px] tabular-nums">
+                              {dataHora(e.data_inicio)}
+                            </td>
+                            <td className="px-3 py-3.5 text-muted-foreground truncate max-w-[180px]">
+                              {e.local || "—"}
+                            </td>
+                            <td className="px-3 py-3.5 whitespace-nowrap">
+                              <StatusBadge status={e.status} />
+                            </td>
+                            <td className="px-5 py-3.5 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                {emCampo && pode("operacao.supervisionar") ? (
+                                  <Button
+                                    asChild
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-8 px-2.5 text-xs gap-1.5 font-medium"
+                                  >
+                                    <Link to="/operacao/$eventoId" params={{ eventoId: e.id }}>
+                                      <Radio className="size-3.5 text-primary" aria-hidden="true" />
+                                      <span>Ponto</span>
+                                    </Link>
+                                  </Button>
+                                ) : null}
+                                <Button
+                                  asChild
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-8 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+                                >
+                                  <Link to="/eventos/$eventoId" params={{ eventoId: e.id }}>
+                                    Detalhes
+                                  </Link>
+                                </Button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </section>
+        </div>
       )}
     </AppShell>
   );

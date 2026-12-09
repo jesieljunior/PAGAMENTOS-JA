@@ -159,45 +159,26 @@ export const sincronizarCobranca = createServerFn({ method: "POST" })
     const pago = ["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"].includes(remota.status);
     if (!pago) return { status: remota.status };
 
-    const { data: taxaPendente } = await supabase
-      .from("taxas_plataforma")
-      .select("id, valor")
-      .eq("cobranca_id", cobranca.id)
-      .eq("status", "pendente")
-      .maybeSingle();
+    if (typeof remota.value !== "number" || !Number.isFinite(remota.value) || remota.value <= 0) {
+      throw new Error("Não foi possível confirmar o valor pago na API do Asaas.");
+    }
 
-    const valorCredito = taxaPendente
-      ? Math.max(0, Number(cobranca.valor) - Number(taxaPendente.valor))
-      : Number(cobranca.valor);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const { data: resLiquidacao, error: errLiquidacao } = await (supabase.rpc as any)(
+      "liquidar_cobranca_funding_asaas",
+      {
+        _parceiro_cobranca_id: cobranca.parceiro_cobranca_id,
+        _valor_confirmado: remota.value,
+        _referencia_externa: remota.externalReference ?? null,
+      },
+    );
 
-    await supabase
-      .from("cobrancas")
-      .update({ status: "pago", pago_em: new Date().toISOString() })
-      .eq("id", cobranca.id);
-
-    await supabase.from("movimentos_saldo").insert({
-      empresa_id: cobranca.empresa_id,
-      tipo: "credito",
-      valor: valorCredito,
-      descricao: `Cobrança paga — ${cobranca.descricao}`,
-      cobranca_id: cobranca.id,
-    });
-
-    await supabase
-      .from("fundings")
-      .update({
-        status: "available",
-        valor_disponivel: valorCredito,
-        referencia_parceiro: cobranca.parceiro_cobranca_id,
-      })
-      .eq("cobranca_id", cobranca.id)
-      .eq("status", "pending");
-
-    if (taxaPendente) {
-      await supabase
-        .from("taxas_plataforma")
-        .update({ status: "cobrada" })
-        .eq("id", taxaPendente.id);
+    if (errLiquidacao) {
+      throw new Error(errLiquidacao.message);
+    }
+    const resultado = resLiquidacao as { ok?: boolean; erro?: string } | null;
+    if (!resultado?.ok) {
+      throw new Error(resultado?.erro ?? "Falha ao liquidar cobrança confirmada.");
     }
 
     return { status: "pago" as const };
@@ -331,4 +312,21 @@ export const reabrirPagamentoFalho = createServerFn({ method: "POST" })
       .eq("status", "falhou");
     if (error) throw error;
     return { ok: true };
+  });
+
+/** Consulta o Asaas por referência externa para reconciliar um pagamento de resultado desconhecido (ACH-11). */
+export const reconciliarPagamentoPixFn = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .validator((input: unknown) => z.object({ pagamentoId: z.string().uuid() }).parse(input))
+  .handler(async ({ data, context }) => {
+    const organizacao = requireOrganizationContext(context);
+    const { exigirCapacidade } = await import("./autorizacao.server");
+    await exigirCapacidade(context.supabase, context.userId, "financeiro.gerenciar");
+    const { resolverEmpresaDoPagamento, reconciliarPagamentoPix } =
+      await import("./pagamentos.server");
+    const empresaId = await resolverEmpresaDoPagamento(context.supabase, data.pagamentoId);
+    if (empresaId !== organizacao.empresaId) {
+      throw new Error("Pagamento não pertence à sua agência.");
+    }
+    return reconciliarPagamentoPix(context.supabase, data.pagamentoId, empresaId);
   });

@@ -9,6 +9,8 @@ import path from "node:path";
 
 export type AmbienteAsaas = "sandbox" | "producao";
 
+const ASAAS_TIMEOUT_MS = 25_000;
+
 function carregarEnvLocal(): void {
   if (process.env["ASAAS_API_KEY"]) return;
   try {
@@ -38,16 +40,46 @@ function carregarEnvLocal(): void {
   }
 }
 
+export function validarAmbienteCredencialAsaas(
+  chave: string,
+  ambienteConfigurado?: string | null,
+  nodeEnv = process.env["NODE_ENV"],
+): void {
+  const amb = (ambienteConfigurado ?? "").trim().toLowerCase();
+  const chaveLower = chave.trim().toLowerCase();
+  const ehAmbienteProducao = amb === "producao" || amb === "production" || amb === "prod";
+  const chaveSandbox =
+    chaveLower.startsWith("$aact_hmlg_") ||
+    chaveLower.includes("hmlg") ||
+    chaveLower.includes("sandbox");
+  if (ehAmbienteProducao && chaveSandbox) {
+    throw new AsaasError(
+      "Credencial Sandbox do Asaas detectada em ambiente configurado como produção. Operação bloqueada.",
+      500,
+    );
+  }
+  if (nodeEnv === "production" && amb === "sandbox" && chaveLower.startsWith("$aact_prod_")) {
+    throw new AsaasError(
+      "Credencial de produção do Asaas detectada com ambiente configurado como sandbox. Operação bloqueada.",
+      500,
+    );
+  }
+}
+
 function baseUrl(): string {
   carregarEnvLocal();
   const chave = process.env["ASAAS_API_KEY"] ?? "";
+  const ambRaw = (process.env["ASAAS_ENVIRONMENT"] ?? process.env["ASAAS_AMBIENTE"] ?? "sandbox")
+    .trim()
+    .toLowerCase();
+
+  validarAmbienteCredencialAsaas(chave, ambRaw);
+
   if (chave.startsWith("$aact_prod_")) {
     return "https://api.asaas.com/v3";
   }
-  const amb = (process.env["ASAAS_ENVIRONMENT"] ??
-    process.env["ASAAS_AMBIENTE"] ??
-    "sandbox") as AmbienteAsaas;
-  return amb === "producao" ? "https://api.asaas.com/v3" : "https://api-sandbox.asaas.com/v3";
+  const ehProducao = ambRaw === "producao" || ambRaw === "production" || ambRaw === "prod";
+  return ehProducao ? "https://api.asaas.com/v3" : "https://api-sandbox.asaas.com/v3";
 }
 
 export class AsaasError extends Error {
@@ -57,6 +89,14 @@ export class AsaasError extends Error {
   ) {
     super(message);
     this.name = "AsaasError";
+  }
+
+  /**
+   * Indica se o Asaas confirmou rejeição de negócio antes de executar a operação
+   * (4xx exceto 408 timeout e 429 rate-limit).
+   */
+  get isConfirmedRejection(): boolean {
+    return this.status >= 400 && this.status < 500 && this.status !== 408 && this.status !== 429;
   }
 }
 
@@ -68,15 +108,27 @@ async function chamar<T>(
   const chave = process.env["ASAAS_API_KEY"];
   if (!chave) throw new AsaasError("Chave do Asaas não configurada.", 500);
 
-  const resposta = await fetch(`${baseUrl()}${caminho}`, {
-    method: init.method,
-    headers: {
-      access_token: chave,
-      "Content-Type": "application/json",
-      "User-Agent": "Ja-Gestao-Equipes-Pagamentos",
-    },
-    ...(init.body ? { body: JSON.stringify(init.body) } : {}),
-  });
+  let resposta: Response;
+  try {
+    resposta = await fetch(`${baseUrl()}${caminho}`, {
+      method: init.method,
+      headers: {
+        access_token: chave,
+        "Content-Type": "application/json",
+        "User-Agent": "Ja-Gestao-Equipes-Pagamentos",
+      },
+      signal: AbortSignal.timeout(ASAAS_TIMEOUT_MS),
+      ...(init.body ? { body: JSON.stringify(init.body) } : {}),
+    });
+  } catch (err) {
+    const isTimeout = err instanceof Error && err.name === "TimeoutError";
+    throw new AsaasError(
+      isTimeout
+        ? "Tempo limite excedido ao comunicar com o Asaas."
+        : `Falha de rede ao comunicar com o Asaas: ${err instanceof Error ? err.message : "erro desconhecido"}`,
+      isTimeout ? 504 : 503,
+    );
+  }
 
   const texto = await resposta.text();
   let corpo: unknown = {};
@@ -212,7 +264,7 @@ export async function obterCobrancaAsaas(cobrancaId: string) {
     value?: number;
     externalReference?: string;
     invoiceUrl?: string;
-  }>(`/payments/${cobrancaId}`);
+  }>(`/payments/${encodeURIComponent(cobrancaId)}`);
 }
 
 export async function buscarCobrancaPorReferencia(referenciaExterna: string) {
@@ -269,7 +321,28 @@ export function normalizarChavePix(chave: string): {
   return { chave: chaveFormatada, tipo };
 }
 
-export type TransferenciaAsaas = { id: string; status: string; failReason?: string };
+export type TransferenciaAsaas = {
+  id: string;
+  status: string;
+  value?: number;
+  externalReference?: string;
+  failReason?: string;
+};
+
+export async function obterTransferenciaAsaas(
+  transferenciaId: string,
+): Promise<TransferenciaAsaas> {
+  return chamar<TransferenciaAsaas>(`/transfers/${encodeURIComponent(transferenciaId)}`);
+}
+
+export async function buscarTransferenciasPorReferencia(
+  referenciaExterna: string,
+): Promise<TransferenciaAsaas[]> {
+  const res = await chamar<{ data?: TransferenciaAsaas[] }>(
+    `/transfers?externalReference=${encodeURIComponent(referenciaExterna)}&limit=10`,
+  );
+  return Array.isArray(res.data) ? res.data : [];
+}
 
 export async function transferirPix(dados: {
   valor: number;

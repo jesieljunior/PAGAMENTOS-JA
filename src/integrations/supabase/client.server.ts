@@ -4,6 +4,12 @@
 // For user-authenticated queries (with RLS), use the auth middleware instead.
 import { createClient } from "@supabase/supabase-js";
 import type { Database } from "./types";
+import {
+  cleanEnvValue,
+  isJwtForRetiredProject,
+  isRetiredSupabaseUrl,
+  resolveSupabasePublicConfig,
+} from "./config";
 
 function isNewSupabaseApiKey(value: string): boolean {
   return value.startsWith("sb_publishable_") || value.startsWith("sb_secret_");
@@ -33,7 +39,8 @@ function createSupabaseFetch(supabaseKey: string): typeof fetch {
 }
 
 function isServiceRoleKey(value: string): boolean {
-  const clean = value.trim().replace(/^["']|["']$/g, "");
+  const clean = cleanEnvValue(value);
+  if (isJwtForRetiredProject(clean)) return false;
   if (clean.startsWith("sb_secret_")) return true;
 
   const parts = clean.split(".");
@@ -57,32 +64,30 @@ function isServiceRoleKey(value: string): boolean {
   return false;
 }
 
-function createSupabaseAdminClient() {
-  const rawUrl = (
-    process.env["SUPABASE_URL"] ||
-    process.env["VITE_SUPABASE_URL"] ||
-    "https://vqkpirqipvigyqxdanau.supabase.co"
-  )
-    .trim()
-    .replace(/^["']|["']$/g, "");
-
-  const rawKey = (
+function getRawAdminEnv() {
+  const envUrl = process.env["SUPABASE_URL"] || process.env["VITE_SUPABASE_URL"];
+  const { url } = resolveSupabasePublicConfig(envUrl);
+  const rawKey = cleanEnvValue(
     process.env["SUPABASE_SERVICE_ROLE_KEY"] ||
-    process.env["SUPABASE_SERVICE_KEY"] ||
-    process.env["SUPABASE_KEY"] ||
-    process.env["SERVICE_ROLE_KEY"] ||
-    ""
-  )
-    .trim()
-    .replace(/^["']|["']$/g, "");
+      process.env["SUPABASE_SERVICE_KEY"] ||
+      process.env["SUPABASE_KEY"] ||
+      process.env["SERVICE_ROLE_KEY"] ||
+      "",
+  );
+  const envPointsToRetiredProject = isRetiredSupabaseUrl(envUrl);
+  return { url, rawKey, envPointsToRetiredProject };
+}
 
-  if (!rawKey || !isServiceRoleKey(rawKey)) {
+function createSupabaseAdminClient() {
+  const { url, rawKey, envPointsToRetiredProject } = getRawAdminEnv();
+
+  if (envPointsToRetiredProject || !rawKey || !isServiceRoleKey(rawKey)) {
     throw new Error(
-      "Chave administrativa do Supabase ausente ou inválida. Configure SUPABASE_SERVICE_ROLE_KEY com a chave service_role ou sb_secret_ na Vercel e faça um novo deploy.",
+      "Chave administrativa do Supabase ausente ou vinculada a um projeto antigo. Atualize SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY para o projeto ativo e reinicie o servidor.",
     );
   }
 
-  return createClient<Database>(rawUrl, rawKey, {
+  return createClient<Database>(url, rawKey, {
     global: {
       fetch: createSupabaseFetch(rawKey),
     },
@@ -95,15 +100,8 @@ function createSupabaseAdminClient() {
 }
 
 export function hasAdminKey(): boolean {
-  const rawKey = (
-    process.env["SUPABASE_SERVICE_ROLE_KEY"] ||
-    process.env["SUPABASE_SERVICE_KEY"] ||
-    process.env["SUPABASE_KEY"] ||
-    process.env["SERVICE_ROLE_KEY"] ||
-    ""
-  )
-    .trim()
-    .replace(/^["']|["']$/g, "");
+  const { rawKey, envPointsToRetiredProject } = getRawAdminEnv();
+  if (envPointsToRetiredProject) return false;
   return Boolean(rawKey && isServiceRoleKey(rawKey));
 }
 

@@ -2537,7 +2537,8 @@ export type Database = {
         | "aguardando_aprovacao"
         | "executado"
         | "falhou"
-        | "estornado";
+        | "estornado"
+        | "reconciliacao_pendente";
       status_ponto: "pendente" | "aprovado" | "recusado";
       status_taxa: "pendente" | "cobrada" | "isenta";
       tipo_cobranca: "aporte_agencia" | "cobranca_cliente";
@@ -2727,6 +2728,7 @@ export const Constants = {
         "executado",
         "falhou",
         "estornado",
+        "reconciliacao_pendente",
       ],
       status_ponto: ["pendente", "aprovado", "recusado"],
       status_taxa: ["pendente", "cobrada", "isenta"],

@@ -459,10 +459,11 @@ export const ROTULO_STATUS_PAGAMENTO: Record<StatusPagamento, string> = {
   pendente: "Pendente",
   agendado: "Agendado",
   processando: "Processando",
-  aguardando_aprovacao: "Aguardando Aprovação",
+  aguardando_aprovacao: "Aguardando aprovação",
   executado: "Pago",
   falhou: "Falhou",
   estornado: "Estornado",
+  reconciliacao_pendente: "Reconciliação pendente",
 };
 
 export const ROTULO_TIPO_VALOR: Record<TipoValor, string> = {
@@ -493,8 +494,12 @@ export const TOM_POR_STATUS: Record<string, Tom> = {
   pendente_aprovacao: "pendente",
   contestado: "erro",
   agendado: "ativo",
+  processando: "ativo",
+  aguardando_aprovacao: "pendente",
+  reconciliacao_pendente: "pendente",
   executado: "pago",
   falhou: "erro",
+  estornado: "neutro",
   rascunho: "neutro",
   aguardando_pagamento: "pendente",
   pago: "pago",

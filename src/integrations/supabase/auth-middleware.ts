@@ -5,6 +5,7 @@ import { createClient } from "@supabase/supabase-js";
 import type { Database } from "./types";
 
 import { resolveContextoAutorizacao } from "@/lib/autorizacao.server";
+import { resolveSupabasePublicConfig } from "./config";
 
 function isNewSupabaseApiKey(value: string): boolean {
   return value.startsWith("sb_publishable_") || value.startsWith("sb_secret_");
@@ -33,23 +34,13 @@ function createSupabaseFetch(supabaseKey: string): typeof fetch {
   };
 }
 
-function isPlaceholder(value?: string | null): boolean {
-  if (!value) return true;
-  return value.includes("your-project") || value.includes("...") || value === "your-anon-key";
-}
-
 export const requireSupabaseAuth = createMiddleware({ type: "function" }).server(
   async ({ next }) => {
     const rawUrl = process.env["SUPABASE_URL"] || process.env["VITE_SUPABASE_URL"];
-    const SUPABASE_URL = !isPlaceholder(rawUrl)
-      ? rawUrl!
-      : "https://vqkpirqipvigyqxdanau.supabase.co";
-
     const rawKey =
       process.env["SUPABASE_PUBLISHABLE_KEY"] || process.env["VITE_SUPABASE_PUBLISHABLE_KEY"];
-    const SUPABASE_PUBLISHABLE_KEY = !isPlaceholder(rawKey)
-      ? rawKey!
-      : "sb_publishable_kSrIm2-vOW0quRfq-3KMRQ_s7sBRze9";
+    const { url: SUPABASE_URL, publishableKey: SUPABASE_PUBLISHABLE_KEY } =
+      resolveSupabasePublicConfig(rawUrl, rawKey);
 
     if (!SUPABASE_URL || !SUPABASE_PUBLISHABLE_KEY) {
       const missing = [

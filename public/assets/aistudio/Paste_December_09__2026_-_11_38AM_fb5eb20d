@@ -1,0 +1,703 @@
+Plano de QA e AppSec — PAGAMENTOS-JA
+Repositório analisado
+Auditoria direcionada
+Pontos críticos identificados
+Repositório: jesieljunior/PAGAMENTOS-JA
+
+A análise considera a estrutura e o código-fonte disponível na branch main, incluindo:
+- src/routes/api/public/webhooks/asaas.ts
+- src/lib/webhook-idempotencia.ts
+- src/lib/pagamentos.server.ts
+- src/lib/asaas.server.ts
+- src/lib/mercadopago.server.ts
+- src/lib/tesouraria.ts
+- src/lib/moeda.ts
+- docs/TESTES.md
+- docs/AUDITORIA_TECNICA.md
+- ARCHITECTURE.md
+1. Diagnóstico inicial do projeto
+Primeiro, uma distinção importante: o PAGAMENTOS-JA não é simplesmente um gateway de pagamentos tradicional. É uma plataforma de gestão financeira e operacional que possui integração com gateways.
+
+Sua arquitetura atual contempla:
+Componente	Tecnologia / responsabilidade
+Backend	TypeScript + TanStack Start
+Banco	Supabase / PostgreSQL
+Segurança de dados	RLS + RPC
+ORM	Drizzle
+Gateway financeiro	Asaas
+Assinaturas SaaS	Mercado Pago
+Processamento assíncrono	Webhooks
+Testes	Vitest
+Deploy	Vercel
+O Asaas participa de três operações importantes:
+1. Recebimento de cobranças de clientes.
+2. Disponibilização de saldo para pagamentos operacionais.
+3. Transferências Pix para freelancers.
+O Mercado Pago é utilizado principalmente para assinaturas da plataforma.
+
+Situação atual documentada: 25 suítes e 129 testes automatizados, com aprovação registrada em 4 de novembro de 2026.
+
+Isso é um bom ponto de partida, mas não significa que o sistema esteja aprovado para movimentar dinheiro em produção. Testes unitários aprovados não demonstram, por si só, segurança contra concorrência real, falhas distribuídas ou inconsistências financeiras.
+2. Achados preliminares que merecem prioridade
+Encontrei pontos no código que justificam testes específicos antes de ampliar a cobertura.
+ACH-01 — Webhook com fallback não transacional
+Crítico
+No arquivo asaas.ts, existe uma tentativa de liquidação por RPC, mas, quando ela falha, há um fallback que atualiza diretamente a fatura e a assinatura em operações separadas.
+
+Isso merece atenção porque pode produzir estados parcialmente atualizados. A operação financeira não deve ser considerada concluída se a transação atômica falhar.
+ACH-02 — Crédito de cobrança sujeito a concorrência
+Crítico
+Na confirmação de cobranças de funding, o código verifica se cobranca.status !== "pago", atualiza a cobrança e insere um crédito em movimentos_saldo.
+
+A sequência não está protegida, nesse trecho, por uma única transação atômica. Duas instâncias podem observar a cobrança como pendente antes de ambas tentarem creditar o saldo.
+ACH-03 — Divergência de valor
+Crítico
+Na confirmação de cobrança de funding, o crédito é calculado usando cobranca.valor, descontando a taxa pendente. Não identifiquei, no trecho analisado, uma validação obrigatória de igualdade entre o valor efetivamente confirmado pelo Asaas e o valor esperado no banco.
+ACH-04 — Falha de consulta ao gateway
+Alto
+Na confirmação de faturas, a consulta à API oficial do Asaas pode falhar e ser capturada. O fluxo mantém cobrancaConfirmada = true inicialmente.
+
+Se a consulta ao parceiro falhar, o sistema precisa permanecer em estado pendente de confirmação, não presumir que o pagamento foi confirmado.
+ACH-05 — Eventos fora de ordem
+Alto
+O evento PAYMENT_OVERDUE atualiza a cobrança para vencido. É necessário garantir que um evento antigo não rebaixe uma cobrança que já foi liquidada.
+ACH-06 — Autenticação de webhook
+Alto
+A implementação usa asaas-access-token, comparado diretamente com ASAAS_WEBHOOK_TOKEN. Não encontrei validação de timestamp ou HMAC/SHA-256 nesse endpoint.
+
+Isso não significa automaticamente que a integração esteja incorreta: o mecanismo deve seguir o protocolo efetivamente utilizado pelo Asaas. Mas é necessário testar segredo, exposição, replay, rotação e tratamento de tentativas inválidas.
+Esses são achados preliminares de leitura estática, não vulnerabilidades confirmadas por exploração. Os testes abaixo devem determinar se as proteções adicionais existentes no banco, nas RPCs e nas migrações eliminam os riscos.
+3. Plano de testes funcionais, concorrência e segurança
+A estratégia deve utilizar três ambientes:
+- Unitário: Vitest com mocks de Supabase e Asaas.
+- Integração: PostgreSQL de homologação, com migrations reais e duas ou mais conexões simultâneas.
+- Sandbox: Asaas Sandbox e contas de teste do Mercado Pago.
+Nunca execute testes de duplicidade de transferências, estornos ou manipulação financeira contra credenciais de produção.
+Categoria A — Idempotência e concorrência
+Prioridade máxima
+ID	Caso de teste	Pré-condições e vetor de falha	Passo a passo	Resultado esperado
+QA-001	Pix duplicado simultâneo	Pagamento pendente e saldo suficiente. Duas requisições simultâneas.	Disparar 20 chamadas para o mesmo pagamento_id.	Uma única transferência no Asaas e um único débito contábil.
+QA-002	Requisição repetida após timeout	Asaas recebeu a solicitação, mas a aplicação não recebeu a resposta.	Repetir o envio com a mesma chave de idempotência.	Recuperar a transferência original, sem criar outra.
+QA-003	Duplo crédito de cobrança	Cobrança pendente e webhook duplicado.	Enviar simultaneamente o mesmo evento PAYMENT_RECEIVED.	Um único crédito em movimentos_saldo.
+QA-004	Duas cobranças para o mesmo funding	Mesmo pedido, duas requisições de criação.	Solicitar duas cobranças Pix simultaneamente.	Uma cobrança ativa por pedido, salvo política explícita de substituição.
+QA-005	Estorno duplicado de transferência	Transferência já estornada.	Reenviar TRANSFER_REVERSED várias vezes.	Um único crédito compensatório.
+QA-006	Estorno acima do disponível	Saldo disponível inferior ao valor solicitado.	Solicitar estorno de valor superior ao disponível.	Rejeição sem saldo negativo ou duplicidade contábil.
+QA-007	Chaves de idempotência diferentes	Mesmo pagamento, chaves distintas.	Enviar solicitações com identificadores diferentes para o mesmo pagamento.	A proteção por estado do pagamento impede segunda transferência.
+Exemplo de teste de concorrência com Python:
+
+O teste abaixo pressupõe que você tenha um endpoint de processamento Pix em homologação. Substitua a URL pelo endpoint real identificado na aplicação.
+import asyncioimport httpximport uuidBASE_URL = "http://localhost:3000"TOKEN = "TOKEN_DE_HOMOLOGACAO"PAGAMENTO_ID = "UUID_PAGAMENTO_TESTE"async def enviar_pix(client, numero):    response = await client.post(        f"{BASE_URL}/api/SEU_ENDPOINT_PIX",        headers={            "Authorization": f"Bearer {TOKEN}",            "X-Test-Request": str(numero),        },        json={            "pagamento_id": PAGAMENTO_ID,        },    )    return response.status_code, response.textasync def main():    async with httpx.AsyncClient(timeout=30) as client:        resultados = await asyncio.gather(            *[                enviar_pix(client, i)                for i in range(20)            ]        )    for resultado in resultados:        print(resultado)asyncio.run(main())
+Critério de aprovação:
+- Uma transferência efetivamente criada.
+- Um único registro de débito.
+- Nenhum saldo negativo.
+- Requisições concorrentes recebem resposta coerente.
+- Nenhuma segunda transferência é criada em uma nova tentativa.
+Importante: não basta verificar se o banco contém um único pagamento. Também é necessário verificar a quantidade de transferências efetivamente criadas no Asaas Sandbox.
+Categoria B — Segurança e validação de webhooks
+Prioridade máxima
+O endpoint real identificado no repositório é:
+
+POST /api/public/webhooks/asaas
+
+O mecanismo atual utiliza o cabeçalho asaas-access-token.
+ID	Caso de teste	Vetor de ataque/falha	Passo a passo	Resultado esperado
+QA-008	Webhook sem autenticação	Ausência do cabeçalho.	Enviar POST sem asaas-access-token.	HTTP 401.
+QA-009	Webhook com token incorreto	Tentativa de falsificação.	Informar segredo aleatório.	HTTP 401 e nenhum efeito financeiro.
+QA-010	Replay de webhook	Reutilização de evento antigo.	Reenviar evento já processado.	Nenhum segundo crédito ou débito.
+QA-011	Webhook fora de ordem	PAYMENT_OVERDUE chega depois de PAYMENT_RECEIVED.	Enviar os dois eventos nessa sequência.	Cobrança permanece paga.
+QA-012	Webhook de transferência antecipado	TRANSFER_DONE chega antes de outro evento de processamento.	Enviar evento de sucesso antes da confirmação intermediária.	Estado terminal preservado, sem regressão.
+QA-013	Payload adulterado	Alteração do valor e da referência externa.	Alterar os dados do pagamento.	Divergência detectada; nenhum crédito.
+QA-014	Falha de processamento interno	Banco indisponível durante ingestão.	Interromper conexão com PostgreSQL.	Evento não marcado como processado; recuperação segura.
+QA-015	Recuperação de evento preso	Registro permanece processando.	Simular worker interrompido e repetir evento.	Retomada exclusiva, sem execução duplicada.
+QA-016	Inundação de webhooks	Repetição massiva de eventos.	Enviar centenas de eventos duplicados.	Proteção contra abuso e consumo excessivo de recursos.
+Payload de exemplo — Asaas:
+
+{
+  "id": "evt_test_001",
+  "event": "PAYMENT_RECEIVED",
+  "payment": {
+    "id": "pay_test_001",
+    "externalReference": "fatura_test_001",
+    "value": 150.00,
+    "status": "RECEIVED",
+    "billingType": "PIX"
+  }
+}
+
+Teste de autenticação via cURL:
+
+# Teste 1: sem token
+curl -i -X POST \
+  http://localhost:3000/api/public/webhooks/asaas \
+  -H "Content-Type: application/json" \
+  -d '{"event":"PAYMENT_RECEIVED"}'
+
+# Teste 2: token inválido
+curl -i -X POST \
+  http://localhost:3000/api/public/webhooks/asaas \
+  -H "Content-Type: application/json" \
+  -H "asaas-access-token: TOKEN_INVALIDO" \
+  -d '{"event":"PAYMENT_RECEIVED"}'
+
+Os dois testes devem retornar HTTP 401.
+
+Atenção ao protocolo: não implemente HMAC e timestamp por suposição. Confirme a documentação vigente do Asaas e implemente os mecanismos que o provedor realmente suporta. O importante é não aceitar notificações não autenticadas e garantir idempotência no processamento.
+Categoria C — Integridade financeira e regras de negócio
+Prioridade máxima
+ID	Caso	Payload / vetor	Resultado esperado
+QA-017	Valor negativo	-100.00	Rejeição.
+QA-018	Valor zero	0.00	Rejeição.
+QA-019	Casas decimais excessivas	10.999	Rejeição ou política explícita de arredondamento antes da persistência.
+QA-020	Overflow	999999999999999999999999	Rejeição sem perda de precisão.
+QA-021	Valor divergente	Pedido R$ 150,00; gateway R$ 100,00.	Não liquidar a cobrança.
+QA-022	Taxa superior à cobrança	Cobrança R$ 100, taxa R$ 120.	Rejeição e registro para auditoria.
+QA-023	Arredondamento	Divisão de R$ 10,00 em três partes.	Soma dos componentes exatamente igual a R$ 10,00.
+QA-024	Split divergente	Percentuais totalizando mais de 100%.	Rejeição antes do envio ao provedor.
+QA-025	Pix após vencimento	QR Code expirado.	Não considerar cobrança paga sem confirmação oficial.
+QA-026	Pagamento após cancelamento	Evento de pagamento de cobrança cancelada.	Aplicar política explícita de conciliação, sem reativação indevida.
+QA-027	Pagamento duplicado para fatura	Dois IDs diferentes de cobrança para uma fatura.	Um único reconhecimento financeiro; segundo pagamento sinalizado para conciliação.
+Payloads para validação:
+
+[
+  {
+    "valor": -100.00
+  },
+  {
+    "valor": 0.00
+  },
+  {
+    "valor": 10.999
+  },
+  {
+    "valor": 999999999999999999999999
+  },
+  {
+    "valor": 150.00,
+    "valor_pago": 100.00
+  }
+]
+
+Uma observação específica sobre seu código: src/lib/moeda.ts utiliza Number e Math.round para trabalhar com valores monetários.
+
+Isso merece uma bateria de testes de precisão. Para operações financeiras, minha recomendação é trabalhar internamente com centavos inteiros (BIGINT ou inteiros seguros) ou uma biblioteca decimal apropriada.
+
+Por exemplo:
+\[
+10,00 / 3
+\]
+Não pode produzir uma divergência entre o valor original e a soma dos três repasses.
+
+O critério é:
+\[
+\sum \text{repasses em centavos}
+=
+\text{valor original em centavos}
+\]
+Categoria D — Autenticação, autorização e Rate Limiting
+Prioridade máxima
+ID	Caso	Vetor de ataque	Resultado esperado
+QA-028	IDOR entre empresas	Empresa A consulta pagamento da B.	HTTP 403 ou 404, sem vazamento.
+QA-029	Alteração de pagamento alheio	Empresa A tenta modificar pagamento da B.	Operação negada.
+QA-030	Estorno cruzado	Empresa A tenta estornar transferência da B.	Operação negada.
+QA-031	Elevação de privilégios	Usuário financeiro tenta executar operação exclusiva de administrador.	HTTP 403.
+QA-032	Chave Sandbox em produção	Credencial de homologação em ambiente produtivo.	Inicialização ou operação bloqueada.
+QA-033	Token expirado	JWT fora da validade.	HTTP 401.
+QA-034	Token sem escopo	Token válido, mas sem autorização financeira.	HTTP 403.
+QA-035	Força bruta	Repetição de autenticação.	Limite aplicado e tentativas registradas.
+QA-036	Abuso de operações financeiras	Requisições massivas de Pix.	Limite por usuário, tenant e operação.
+Exemplo de tentativa de acesso cruzado:
+
+curl -i \
+  http://localhost:3000/api/SEU_ENDPOINT_PAGAMENTO/UUID_EMPRESA_B \
+  -H "Authorization: Bearer TOKEN_EMPRESA_A"
+
+Critério de aceite: o usuário da empresa A nunca pode obter informações financeiras da empresa B, mesmo conhecendo o UUID do registro.
+
+Ponto importante para o PAGAMENTOS-JA: os testes precisam utilizar dois usuários reais de homologação, cada um associado a um tenant diferente. Mockar apenas o retorno de uma consulta não comprova o funcionamento das políticas RLS.
+Categoria E — Resiliência e Chaos Testing
+Prioridade alta
+ID	Caso	Pré-condição / falha	Resultado esperado
+QA-037	Asaas indisponível	HTTP 503.	Pagamento não marcado como executado.
+QA-038	Asaas lento	Timeout de 30 segundos.	Estado recuperável, sem segundo Pix.
+QA-039	Asaas responde, aplicação cai	Transferência criada, banco não atualizado.	Reconciliação pela referência externa.
+QA-040	Banco cai antes da RPC	PostgreSQL indisponível.	Nenhuma confirmação contábil falsa.
+QA-041	Banco cai durante transação	Falha de conexão no commit.	Atomicidade e recuperação por consulta ao estado real.
+QA-042	Retentativa após falha	Evento falhou anteriormente.	Recuperação limitada e auditável.
+QA-043	Webhook chega antes da resposta	Gateway notifica enquanto requisição original ainda processa.	Estado consistente, sem duplicidade.
+QA-044	Falha de cron	Processamento de pagamentos agendados interrompido.	Próxima execução retoma apenas pagamentos elegíveis.
+Um detalhe: o pagamentos.server.ts já possui uma estratégia interessante de bloqueio atômico usando iniciar_processamento_pagamento_pix e uma RPC de efetivação contábil.
+
+Entretanto, há um problema distribuído que precisa ser testado: o Asaas pode ter criado a transferência mesmo que a aplicação tenha perdido a conexão antes de receber a resposta.
+
+Nessa situação, não se deve simplesmente marcar o pagamento como falhou e permitir outro envio.
+
+O sistema precisa consultar o parceiro utilizando a referência externa e a chave de idempotência antes de decidir se deve repetir a operação.
+4. Testes específicos das máquinas de estado
+Este é um dos pontos mais importantes do projeto.
+
+Você possui operações financeiras com estados diferentes. Não basta verificar se cada endpoint funciona isoladamente.
+
+É necessário verificar todas as transições possíveis.
+Máquina de estados — transferência Pix
+PENDENTE
+PROCESSANDO
+EXECUTADO
+
+Estado terminal
+AGUARDANDO APROVAÇÃO
+FALHOU / ESTORNADO
+
+Estados de encerramento ou compensação, conforme o evento
+Casos adicionais:
+ID	Transição inválida	Resultado esperado
+QA-045	Executado → Processando	Bloqueada.
+QA-046	Executado → Pendente	Bloqueada.
+QA-047	Estornado → Executado	Bloqueada, salvo processo explícito de reconciliação.
+QA-048	Falhou → Executado sem confirmação	Bloqueada.
+QA-049	Processando → Processando repetidamente	Sem efeitos financeiros adicionais.
+QA-050	Webhook antigo após estado terminal	Estado terminal preservado.
+A transição de estado deve ser protegida no banco, não somente na interface.
+5. Como transformar o plano em testes automatizados no projeto
+Minha recomendação é não introduzir pytest ou k6 imediatamente como estrutura principal.
+
+Seu projeto já utiliza Vitest e TypeScript. Aproveite essa infraestrutura e acrescente testes de integração com PostgreSQL real.
+Estrutura recomendada
+src/
+├── lib/
+│   ├── webhook-idempotencia.test.ts
+│   ├── pagamentos.server.test.ts
+│   ├── moeda.test.ts
+│   └── tesouraria.test.ts
+│
+├── routes/
+│   └── api/
+│       └── public/
+│           └── webhooks/
+│               └── asaas.test.ts
+│
+tests/
+├── integration/
+│   ├── financial-concurrency.test.ts
+│   ├── webhook-recovery.test.ts
+│   ├── tenant-isolation.test.ts
+│   └── financial-atomicity.test.ts
+│
+└── load/
+    └── payments.js
+Exemplo 1 — Teste de idempotência de webhook
+Este teste aproveita a função real existente em webhook-idempotencia.ts.
+
+import { describe, it, expect } from "vitest";
+import {
+  gerarChaveWebhookAsaas
+} from "./webhook-idempotencia";
+
+describe("Idempotência Asaas", () => {
+  it("deve gerar a mesma chave para eventos idênticos", () => {
+    const evento = {
+      event: "PAYMENT_RECEIVED",
+      payment: {
+        id: "pay_123",
+        value: 150
+      }
+    };
+
+    const chave1 = gerarChaveWebhookAsaas(evento);
+    const chave2 = gerarChaveWebhookAsaas(evento);
+
+    expect(chave1).toBe(chave2);
+  });
+
+  it("deve diferenciar eventos distintos", () => {
+    const recebido = {
+      event: "PAYMENT_RECEIVED",
+      payment: { id: "pay_123", value: 150 }
+    };
+
+    const vencido = {
+      event: "PAYMENT_OVERDUE",
+      payment: { id: "pay_123", value: 150 }
+    };
+
+    expect(
+      gerarChaveWebhookAsaas(recebido)
+    ).not.toBe(
+      gerarChaveWebhookAsaas(vencido)
+    );
+  });
+});
+
+Observação: esse teste valida a geração da chave, não a exclusão de créditos duplicados no PostgreSQL. Essa segunda garantia exige teste de integração.
+Exemplo 2 — Teste de integridade monetária
+
+import { describe, it, expect } from "vitest";
+import {
+  parseValorPositivo,
+  reaisParaCentavos
+} from "./moeda";
+
+describe("Integridade financeira", () => {
+  it("deve rejeitar valores negativos", () => {
+    expect(() => parseValorPositivo(-100))
+      .toThrow();
+  });
+
+  it("deve rejeitar valor zero", () => {
+    expect(() => parseValorPositivo(0))
+      .toThrow();
+  });
+
+  it("deve converter reais para centavos", () => {
+    expect(reaisParaCentavos(10.50))
+      .toBe(1050);
+  });
+
+  it("deve rejeitar valores inválidos", () => {
+    expect(() => parseValorPositivo(NaN))
+      .toThrow();
+  });
+});
+
+Esse teste também evidencia uma lacuna: atualmente parseMoedaBrasileira arredonda casas decimais excessivas. Portanto, QA-019 deve verificar se a regra de arredondamento é deliberada e aplicada antes da persistência, não presumir que a função já rejeita esses valores.
+Exemplo 3 — Teste de carga com k6
+Para concorrência e comportamento sob carga, k6 é uma ferramenta complementar.
+
+import http from "k6/http";
+import { check } from "k6";
+
+export const options = {
+  vus: 20,
+  iterations: 100,
+};
+
+export default function () {
+  const response = http.post(
+    `${__ENV.BASE_URL}/api/SEU_ENDPOINT_PIX`,
+    JSON.stringify({
+      pagamento_id: __ENV.PAGAMENTO_ID,
+    }),
+    {
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${__ENV.TEST_TOKEN}`,
+      },
+    }
+  );
+
+  check(response, {
+    "resposta HTTP controlada": (r) =>
+      [200, 400, 409, 422].includes(r.status),
+  });
+}
+
+Execução:
+k6 run \
+  -e BASE_URL=http://localhost:3000 \
+  -e PAGAMENTO_ID=UUID_DE_TESTE \
+  -e TEST_TOKEN=TOKEN_DE_TESTE \
+  tests/load/payments.js
+O k6 não comprova idempotência sozinho. Depois da execução, consulte o PostgreSQL e o histórico do Asaas Sandbox para comprovar que houve exatamente uma transferência.
+6. Checklist de mitigação de segurança
+Este checklist deve ser utilizado como critério de liberação para produção.
+Checklist de liberação
+0/15 concluídos
+[ ] Idempotência
+
+Chaves únicas persistidas no banco e proteção contra requisições simultâneas.
+[ ] Atomicidade
+
+Crédito, débito e atualização de estados executados na mesma transação PostgreSQL.
+[ ] Webhooks
+
+Autenticação conforme o protocolo do provedor, deduplicação e proteção contra replay.
+[ ] Reconciliação
+
+Consulta ao Asaas antes de repetir operações com resultado desconhecido.
+[ ] Valores
+
+Dinheiro armazenado em centavos inteiros ou tipo decimal apropriado.
+[ ] Conferência financeira
+
+Valor confirmado pelo gateway igual ao valor esperado no banco.
+[ ] Estornos
+
+Limite de estorno baseado no valor efetivamente disponível para reversão.
+[ ] Multi-tenancy
+
+RLS testado com usuários e tenants distintos.
+[ ] Credenciais
+
+Separação rígida entre Sandbox e Produção.
+[ ] Autorização
+
+RBAC validado no servidor, sem confiar em permissões da interface.
+[ ] Rate limiting
+
+Limites por IP, usuário, tenant e operação financeira.
+[ ] Auditoria
+
+Logs imutáveis de operações, mudanças de estado e tentativas suspeitas.
+[ ] Resiliência
+
+Retentativas controladas, backoff e fila de reconciliação.
+[ ] Observabilidade
+
+Alertas para duplicidade, saldo negativo, falha de RPC e divergência de conciliação.
+[ ] CI/CD
+
+Testes automatizados obrigatórios antes de qualquer deploy.
+Reiniciar checklist
+7. Minha avaliação estratégica: o que corrigir primeiro
+Não começaria executando os 50 testes aleatoriamente. Existe uma ordem que reduz o risco de prejuízo financeiro.
+Ordem de execução recomendada
+1. Fase 1 — Integridade financeira
+   
+   QA-001 a QA-007 e QA-017 a QA-027.
+   
+   Garantir que nenhum evento duplique créditos, débitos ou transferências.
+2. Fase 2 — Webhooks
+   
+   QA-008 a QA-016.
+   
+   Garantir autenticidade, recuperação e processamento consistente.
+3. Fase 3 — Isolamento e autorização
+   
+   QA-028 a QA-036.
+   
+   Garantir que uma empresa não consiga acessar ou movimentar dinheiro de outra.
+4. Fase 4 — Resiliência
+   
+   QA-037 a QA-044.
+   
+   Simular falhas reais de rede, banco e adquirente.
+5. Fase 5 — Máquina de estados
+   
+   QA-045 a QA-050.
+   
+   Impedir regressões e transições financeiras inválidas.
+8. Três questões específicas que eu investigaria antes de liberar o sistema
+Há três pontos que merecem uma auditoria mais profunda do que simplesmente adicionar testes.
+
+1. Fallback financeiro da RPC
+
+Eu removeria qualquer fallback que permita atualizar fatura e assinatura separadamente depois de uma falha na liquidação transacional.
+
+A operação deve falhar de maneira segura e entrar em reconciliação.
+
+2. Idempotência da cobrança e do crédito
+
+A chave atual do webhook é construída com evento, identificador da cobrança ou transferência e valor. Isso é útil para deduplicar notificações, mas não substitui uma restrição de unicidade sobre o efeito financeiro.
+
+É necessário garantir que uma cobrança só possa gerar um crédito, independentemente de quantos eventos diferentes ela produzir.
+
+3. Separação entre estorno de transferência e reembolso de cobrança
+
+O código analisado possui tratamento para TRANSFER_REVERSED, referente ao Pix enviado ao freelancer.
+
+Isso não equivale a implementar o reembolso de uma cobrança recebida. São operações diferentes, com regras de disponibilidade, limites e conciliação próprios. Não consideraria a cobertura de refunds completa sem testar explicitamente o reembolso de cobranças recebidas.
+9. Próxima etapa recomendada
+Minha recomendação é fazer uma segunda etapa mais profunda: transformar os achados preliminares em uma auditoria de código com evidências e testes reproduzíveis.
+
+O resultado ideal seria:
+1. Identificar exatamente as funções e RPCs responsáveis por cada operação financeira.
+2. Verificar as migrations e índices únicos do PostgreSQL.
+3. Criar testes para os riscos encontrados, sem duplicar os 129 testes existentes.
+4. Corrigir vulnerabilidades confirmadas.
+5. Executar a suíte completa e registrar evidências.
+6. Produzir um relatório final com severidade, arquivos afetados e situação de cada achado.
+Um cuidado: os documentos do repositório descrevem uma arquitetura bastante completa, mas a documentação não substitui a comprovação do comportamento do sistema em execução. O que importa agora é verificar se as garantias descritas estão efetivamente implementadas.
+
+O melhor próximo passo é auditar profundamente asaas.ts, pagamentos.server.ts e as migrations financeiras, começando pelos três riscos críticos identificados.
+
+pode fazer a segunda etapa entao
+Pensou por 31s
+Segunda etapa — auditoria aprofundada do PAGAMENTOS-JA
+Código revisado
+ Proteções incompletas
+
+
+Revisei novamente o fluxo do webhook Asaas, a idempotência, o processamento de Pix, as conversões monetárias e a configuração de testes.
+
+Limitação importante: não consegui obter o conteúdo das migrations SQL pelo conector nesta etapa. Portanto, não vou afirmar que inexistem índices únicos, funções transacionais ou políticas RLS. As conclusões abaixo distinguem o que está comprovado no código TypeScript do que ainda depende da validação no PostgreSQL.
+1. Resultado da revisão dos achados anteriores
+Achado	Resultado da segunda etapa
+ACH-01 — Fallback não transacional	Confirmado no código
+ACH-02 — Crédito concorrente	Risco confirmado; proteção SQL pendente
+ACH-03 — Divergência de valor	Confirmado no fluxo de funding
+ACH-04 — Consulta Asaas falha e pagamento é aceito	Confirmado no código
+ACH-05 — Eventos fora de ordem	Confirmado no código
+ACH-06 — Autenticação do webhook	Requer validação adicional
+2. Novos problemas identificados
+ACH-07 — Retomada concorrente de webhook parado
+Alto — concorrência
+Arquivo: asaas.ts
+
+O código tenta impedir que duas instâncias retomem o mesmo evento usando Compare-And-Swap (CAS).
+
+Entretanto, existe uma falha na retomada de eventos cujo status continua processando há mais de cinco minutos.
+
+O código atual faz:
+.update({
+  status: "processando",
+  tentativas: tentativas + 1,
+  atualizado_em: new Date().toISOString(),
+})
+.eq("id", eventoExistente.id)
+.eq("status", eventoExistente.status)
+O problema é que, quando o status anterior já é processando, a atualização mantém o mesmo status.
+
+Duas instâncias podem executar a retomada sequencialmente, ambas encontrando a condição satisfeita. A segunda não é necessariamente impedida pela primeira.
+
+Impacto: dois processadores podem executar efeitos financeiros sobre o mesmo evento.
+
+Correção recomendada: implementar um mecanismo de lease com identificador exclusivo do trabalhador, expiração e controle de versão. A aquisição deve ser atômica no banco, e a conclusão deve exigir o mesmo identificador de lease.
+ACH-08 — Webhook de funding não valida o valor recebido
+Crítico — integridade financeira
+Arquivo: asaas.ts
+
+No processamento de funding, o código localiza a cobrança pelo identificador do Asaas e calcula o crédito a partir do valor armazenado no banco:
+const valorCredito = taxaPendente
+  ? Math.max(0, Number(cobranca.valor) - Number(taxaPendente.valor))
+  : Number(cobranca.valor);
+O problema é que esse fluxo não compara explicitamente o valor recebido pelo Asaas com o valor esperado da cobrança.
+
+Também não consulta a cobrança diretamente na API oficial do Asaas nesse trecho.
+
+Cenário de teste:
+- Cobrança cadastrada: R$ 1.000,00.
+- Webhook recebido: pagamento de R$ 10,00.
+- O fluxo encontra a cobrança pelo identificador.
+- O crédito calculado continua baseado nos R$ 1.000,00 cadastrados.
+Isso não prova que seja possível explorar o cenário em produção, pois ainda precisamos verificar a origem e a proteção do identificador, mas a validação financeira está ausente nesse fluxo.
+
+Correção recomendada: validar status, identificador, referência externa, valor e moeda contra os dados oficiais do Asaas antes de qualquer crédito.
+ACH-09 — Chave de idempotência não utiliza identificador único do evento
+Médio/alto — deduplicação
+Arquivo: webhook-idempotencia.ts
+
+A chave é construída com:
+- Nome do evento.
+- ID da cobrança ou referência externa.
+- ID da transferência ou referência externa.
+- Valor do pagamento.
+Isso ajuda a deduplicar eventos repetidos, mas não utiliza um identificador próprio do evento fornecido pelo provedor.
+
+A consequência é que eventos diferentes, com o mesmo tipo e os mesmos identificadores, podem ser tratados como se fossem o mesmo evento.
+
+Isso pode ser inadequado quando o provedor emite eventos distintos da mesma cobrança com conteúdo semelhante.
+
+Correção recomendada: utilizar o identificador do evento do provedor quando disponível. Manter também uma chave de idempotência do efeito financeiro no banco, independente da chave do webhook.
+ACH-10 — Erros de persistência não são verificados em todas as atualizações
+Alto — confiabilidade
+Arquivo: asaas.ts
+
+Depois do processamento, o código atualiza o registro de idempotência:
+await supabaseAdmin
+  .from("webhook_eventos")
+  .update({
+    status: "processado",
+    erro: null,
+    atualizado_em: new Date().toISOString(),
+  })
+  .eq("chave_idempotencia", chaveIdempotencia);
+O resultado da operação não é verificado.
+
+Se essa atualização falhar, o efeito financeiro pode ter sido concluído, mas o registro continuará com status anterior. Isso pode provocar novas tentativas de processamento.
+
+O mesmo padrão aparece em algumas atualizações de status de pagamento.
+
+Correção recomendada: verificar todos os erros de persistência e usar uma transação ou RPC para garantir que efeito financeiro e estado do evento sejam consistentes.
+ACH-11 — Falha de Pix pode transformar operação de resultado desconhecido em falhou
+Alto — risco de duplicidade financeira
+Arquivo: pagamentos.server.ts
+
+O fluxo envia a transferência ao Asaas e depois registra o resultado no banco.
+
+Se a transferência for criada no Asaas, mas a comunicação falhar ou a liquidação contábil não for concluída, o catch geral executa:
+.update({
+  status: "falhou",
+  erro: mensagem,
+})
+.eq("id", pagamento.id);
+O problema é conceitual: falha na comunicação não significa falha na transferência.
+
+O sistema pode ter um Pix efetivado no parceiro e um pagamento marcado como falho localmente.
+
+O código já utiliza uma chave de idempotência na chamada de transferência, o que é uma proteção importante. Porém, não elimina a necessidade de reconciliação.
+
+Correção recomendada:
+1. Separar falha confirmada de resultado desconhecido.
+2. Criar um estado como reconciliacao_pendente.
+3. Consultar a transferência no Asaas antes de permitir novo envio.
+4. Manter a mesma chave de idempotência em todas as tentativas da mesma operação.
+5. Não liberar um pagamento para novo processamento enquanto o resultado anterior for desconhecido.
+3. Análise monetária
+Arquivo: moeda.ts
+
+A implementação utiliza Number e Math.round.
+
+Exemplo:
+export function reaisParaCentavos(reais: number): number {
+  return Math.round(reais * 100);
+}
+Isso pode funcionar para valores comuns, mas ainda exige validação de limites, entradas negativas, números não finitos e precisão.
+
+Também há uma questão na interpretação de separadores: entradas como 1.234 podem ser ambíguas entre mil duzentos e trinta e quatro e um real e duzentos e trinta e quatro milésimos.
+
+Recomendação: armazenar e calcular valores financeiros em centavos inteiros, validar os limites antes da conversão e não aceitar formatos ambíguos.
+4. O que os testes atuais realmente demonstram
+O projeto documenta 25 suítes e 129 testes aprovados em 4 de novembro de 2026.
+
+Arquivo: TESTES.md
+
+Isso é uma boa base, mas há uma diferença entre testar uma função isolada e comprovar integridade financeira sob concorrência real.
+
+Os testes documentados não comprovam, por si só:
+- Atomicidade das RPCs no PostgreSQL.
+- Ausência de crédito duplicado sob concorrência real.
+- Recuperação após queda entre a chamada ao Asaas e o commit.
+- Validação de valores recebidos no fluxo de funding.
+- Proteção contra retomada concorrente de webhooks expirados.
+- Comportamento real de RLS com usuários de empresas diferentes.
+O package.json também mostra que existem comandos para testes, lint, typecheck e varredura de segredos. Não há, no conteúdo examinado, um comando dedicado de teste de carga ou de integração financeira com ambiente isolado.
+5. Plano de correção priorizado
+Minha recomendação é não começar por ajustes cosméticos ou por ampliar a quantidade de testes unitários. Primeiro, precisamos impedir inconsistências financeiras.
+Prioridade 1 — Integridade financeira
+Imediata
+- Remover fallback financeiro não transacional.
+- Validar valor e referência das cobranças.
+- Corrigir o tratamento de resultado desconhecido do Pix.
+- Garantir unicidade dos lançamentos contábeis.
+Prioridade 2 — Concorrência
+Alta
+- Corrigir a retomada de webhooks expirados.
+- Implementar lease com token exclusivo.
+- Testar duas instâncias processando o mesmo evento.
+Prioridade 3 — Máquina de estados
+Alta
+- Impedir transições regressivas.
+- Impedir PAYMENT_OVERDUE de sobrescrever pagamento confirmado.
+- Separar falha, cancelamento, estorno e resultado desconhecido.
+Prioridade 4 — Segurança e observabilidade
+Após as correções
+- Revisar autenticação do webhook.
+- Revisar permissões das RPCs e RLS.
+- Criar alertas para reconciliação pendente.
+- Adicionar testes de integração e carga.
+6. O que ainda falta para fechar a auditoria
+O ponto que impede uma conclusão definitiva é o banco de dados. Preciso verificar as definições reais das funções e constraints.
+
+Os arquivos ou diretórios mais importantes são:
+Artefato	O que preciso verificar
+Migrations SQL	Histórico de criação e alteração das tabelas
+efetivar_pagamento_pix_db	Débito e atualização atômicos
+liquidar_fatura_plataforma_asaas	Liquidação e ativação da assinatura
+reverter_transferencia_pagamento_pix	Idempotência do estorno
+iniciar_processamento_pagamento_pix	Bloqueio concorrente
+movimentos_saldo	Índices únicos e integridade contábil
+webhook_eventos	Unicidade, status e controle de retomada
+Políticas RLS	Isolamento entre empresas
+Minha avaliação: o código tem mecanismos de proteção relevantes, especialmente a chave de idempotência do Asaas, o registro de eventos e as RPCs transacionais. Mas os fallbacks e as lacunas de validação enfraquecem essas proteções. Eu não consideraria o fluxo financeiro pronto para produção sem resolver os pontos de prioridade 1.
+
+O próximo passo é obter as migrations e as definições das RPCs do Supabase. Se elas estiverem no repositório, envie a pasta supabase/migrations compactada ou os arquivos SQL; assim consigo fechar a análise do banco e separar definitivamente os problemas reais dos riscos já mitigados por constraints e transações.

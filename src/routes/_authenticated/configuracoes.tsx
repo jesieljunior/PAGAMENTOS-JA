@@ -1,17 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import {
-  CheckCircle2,
-  Copy,
-  CreditCard,
-  ExternalLink,
-  Eye,
-  EyeOff,
-  Lock,
-  RefreshCw,
-  ShieldCheck,
-} from "lucide-react";
+import { CheckCircle2, Copy, CreditCard, Eye, EyeOff, Lock, ShieldCheck } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 
@@ -71,28 +61,29 @@ const CAMPOS: {
 }[] = [
   {
     chave: "checkin_exige_selfie",
-    titulo: "Selfie no check-in",
-    descricao: "O freelancer precisa enviar uma foto ao registrar o ponto.",
+    titulo: "Selfie de conferência no check-in",
+    descricao:
+      "O colaborador envia uma foto com consentimento explícito como evidência humana de presença.",
   },
   {
     chave: "checkin_exige_gps",
     titulo: "Localização no check-in",
-    descricao: "O ponto só é aceito com a localização do dispositivo.",
+    descricao: "O registro de ponto exige a captura de coordenadas do dispositivo.",
   },
   {
     chave: "escala_exige_confirmacao_presenca",
     titulo: "Exigir confirmação de presença",
-    descricao: "O evento só fica pronto quando a equipe confirmar a escala.",
+    descricao: "O evento só avança para Pronto quando a equipe escalada confirmar participação.",
   },
   {
     chave: "substituicao_habilitada",
     titulo: "Permitir substituição",
-    descricao: "Coordenação pode trocar um freelancer que recusou ou faltou.",
+    descricao: "A coordenação pode substituir um colaborador que recusou ou faltou.",
   },
   {
     chave: "ocorrencias_habilitadas",
     titulo: "Registro de ocorrências",
-    descricao: "Supervisores podem registrar ocorrências durante o evento.",
+    descricao: "Supervisores podem registrar ocorrências operacionais durante o evento.",
   },
 ];
 
@@ -161,60 +152,83 @@ function Configuracoes() {
   });
 
   return (
-    <AppShell titulo="Configurações" descricao="Regras que valem para toda a operação da agência">
-      {q.isPending ? (
-        <LoadingBloco />
-      ) : q.isError ? (
-        <ErrorState error={q.error} onRetry={() => q.refetch()} />
-      ) : q.data ? (
-        <ul className="max-w-2xl divide-y divide-border rounded-md border border-border bg-card">
-          {CAMPOS.map((campo) => (
-            <li key={campo.chave} className="flex items-center justify-between gap-4 px-4 py-3">
-              <div className="min-w-0">
-                <p className="text-sm font-medium">{campo.titulo}</p>
-                <p className="text-xs text-muted-foreground">{campo.descricao}</p>
+    <AppShell
+      titulo="Configurações"
+      descricao="Regras operacionais, retenção de evidências, gateway e dados fiscais"
+    >
+      <div className="max-w-3xl space-y-6">
+        {q.isPending ? (
+          <LoadingBloco linhas={5} />
+        ) : q.isError ? (
+          <ErrorState error={q.error} onRetry={() => q.refetch()} />
+        ) : q.data ? (
+          <section className="rounded-xl border border-border bg-card overflow-hidden">
+            <div className="border-b border-border px-5 py-4">
+              <h2 className="font-display text-sm font-semibold text-foreground">
+                Regras operacionais
+              </h2>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                Definições aplicadas por padrão em todos os eventos e escalas da organização.
+              </p>
+            </div>
+
+            <ul className="divide-y divide-border/70">
+              {CAMPOS.map((campo) => (
+                <li
+                  key={campo.chave}
+                  className="flex items-center justify-between gap-4 px-5 py-3.5"
+                >
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-foreground">{campo.titulo}</p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">{campo.descricao}</p>
+                  </div>
+                  <Switch
+                    checked={q.data?.[campo.chave] ?? false}
+                    disabled={salvar.isPending}
+                    onCheckedChange={(v) => salvar.mutate({ [campo.chave]: v })}
+                  />
+                </li>
+              ))}
+            </ul>
+
+            <div className="border-t border-border bg-muted/20 px-5 py-4">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <Label htmlFor="selfie-retencao" className="text-sm font-medium text-foreground">
+                    Retenção das selfies de conferência (dias)
+                  </Label>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    Prazo entre 30 e 365 dias. As evidências são removidas automaticamente após o
+                    vencimento.
+                  </p>
+                </div>
+                <Input
+                  id="selfie-retencao"
+                  type="number"
+                  min={30}
+                  max={365}
+                  className="h-9 w-28 font-mono text-xs bg-card shrink-0"
+                  defaultValue={q.data.selfie_retencao_dias}
+                  onBlur={(event) => {
+                    const dias = Number(event.currentTarget.value);
+                    if (!Number.isInteger(dias) || dias < 30 || dias > 365) {
+                      toast.error("Informe um prazo entre 30 e 365 dias.");
+                      event.currentTarget.value = String(q.data?.selfie_retencao_dias ?? 90);
+                      return;
+                    }
+                    if (dias !== q.data?.selfie_retencao_dias)
+                      salvar.mutate({ selfie_retencao_dias: dias });
+                  }}
+                />
               </div>
-              <Switch
-                checked={q.data?.[campo.chave] ?? false}
-                disabled={salvar.isPending}
-                onCheckedChange={(v) => salvar.mutate({ [campo.chave]: v })}
-              />
-            </li>
-          ))}
-        </ul>
-      ) : null}
+            </div>
+          </section>
+        ) : null}
 
-      {q.data ? (
-        <section className="mt-4 max-w-2xl rounded-md border border-border bg-card p-4">
-          <Label htmlFor="selfie-retencao">Retenção das selfies (dias)</Label>
-          <p className="mb-2 text-xs text-muted-foreground">
-            As evidências são excluídas automaticamente após este prazo. O painel avisa nos três
-            dias anteriores.
-          </p>
-          <Input
-            id="selfie-retencao"
-            type="number"
-            min={30}
-            max={365}
-            className="w-28"
-            defaultValue={q.data.selfie_retencao_dias}
-            onBlur={(event) => {
-              const dias = Number(event.currentTarget.value);
-              if (!Number.isInteger(dias) || dias < 30 || dias > 365) {
-                toast.error("Informe um prazo entre 30 e 365 dias.");
-                event.currentTarget.value = String(q.data?.selfie_retencao_dias ?? 90);
-                return;
-              }
-              if (dias !== q.data?.selfie_retencao_dias)
-                salvar.mutate({ selfie_retencao_dias: dias });
-            }}
-          />
-        </section>
-      ) : null}
-
-      {plano.data ? <PlanoCobranca plano={plano.data} /> : null}
-      <IntegracaoMercadoPago />
-      {empresa.data ? <CadastroFiscal empresa={empresa.data} /> : null}
+        {plano.data ? <PlanoCobranca plano={plano.data} /> : null}
+        <IntegracaoMercadoPago />
+        {empresa.data ? <CadastroFiscal empresa={empresa.data} /> : null}
+      </div>
     </AppShell>
   );
 }
@@ -267,51 +281,83 @@ function CadastroFiscal({
   });
 
   return (
-    <section className="mt-6 max-w-2xl border-t border-border pt-5">
-      <div className="mb-4 flex items-start justify-between gap-3">
+    <section className="rounded-xl border border-border bg-card p-5 space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border/80 pb-3.5">
         <div>
-          <h2 className="text-sm font-semibold">Cadastro fiscal da agência</h2>
-          <p className="text-xs text-muted-foreground">
-            Necessário para liberar pagamentos aos colaboradores.
+          <h2 className="font-display text-sm font-semibold text-foreground">
+            Cadastro fiscal da organização
+          </h2>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            Dados cadastrais necessários para validação da conta e liberação de repasses.
           </p>
         </div>
-        <span className="text-xs font-medium uppercase text-muted-foreground">
+        <span className="inline-flex items-center rounded-md border border-border bg-muted/50 px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-foreground">
           {empresa.fiscal_status}
         </span>
       </div>
-      <div className="grid gap-3 sm:grid-cols-2">
+
+      <div className="grid gap-3.5 sm:grid-cols-2">
         <div className="space-y-1.5">
-          <Label>CNPJ</Label>
-          <Input value={empresa.cnpj} disabled />
+          <Label className="text-xs font-medium">CNPJ</Label>
+          <Input value={empresa.cnpj} disabled className="h-9 text-xs font-mono" />
         </div>
         <div className="space-y-1.5">
-          <Label>Razão social</Label>
-          <Input value={razaoSocial} onChange={(e) => setRazaoSocial(e.target.value)} />
+          <Label className="text-xs font-medium">Razão social</Label>
+          <Input
+            value={razaoSocial}
+            onChange={(e) => setRazaoSocial(e.target.value)}
+            className="h-9 text-xs"
+          />
         </div>
         <div className="space-y-1.5">
-          <Label>Regime fiscal</Label>
-          <Input value={regimeFiscal} onChange={(e) => setRegimeFiscal(e.target.value)} />
+          <Label className="text-xs font-medium">Regime fiscal</Label>
+          <Input
+            value={regimeFiscal}
+            onChange={(e) => setRegimeFiscal(e.target.value)}
+            className="h-9 text-xs"
+          />
         </div>
         <div className="space-y-1.5">
-          <Label>Município</Label>
-          <Input value={municipio} onChange={(e) => setMunicipio(e.target.value)} />
+          <Label className="text-xs font-medium">Município</Label>
+          <Input
+            value={municipio}
+            onChange={(e) => setMunicipio(e.target.value)}
+            className="h-9 text-xs"
+          />
         </div>
         <div className="space-y-1.5">
-          <Label>UF</Label>
-          <Input maxLength={2} value={uf} onChange={(e) => setUf(e.target.value.toUpperCase())} />
+          <Label className="text-xs font-medium">UF</Label>
+          <Input
+            maxLength={2}
+            value={uf}
+            onChange={(e) => setUf(e.target.value.toUpperCase())}
+            className="h-9 text-xs uppercase"
+          />
         </div>
         <div className="space-y-1.5">
-          <Label>Código de serviço</Label>
-          <Input value={codigoServico} onChange={(e) => setCodigoServico(e.target.value)} />
+          <Label className="text-xs font-medium">Código de serviço</Label>
+          <Input
+            value={codigoServico}
+            onChange={(e) => setCodigoServico(e.target.value)}
+            className="h-9 text-xs font-mono"
+          />
         </div>
       </div>
-      <Button
-        className="mt-4"
-        disabled={enviar.isPending || empresa.fiscal_status === "validado"}
-        onClick={() => enviar.mutate()}
-      >
-        {empresa.fiscal_status === "validado" ? "Cadastro validado" : "Enviar para análise"}
-      </Button>
+
+      <div className="pt-1">
+        <Button
+          size="sm"
+          className="h-9 px-4 text-xs font-semibold"
+          disabled={enviar.isPending || empresa.fiscal_status === "validado"}
+          onClick={() => enviar.mutate()}
+        >
+          {empresa.fiscal_status === "validado"
+            ? "Cadastro validado"
+            : enviar.isPending
+              ? "Enviando..."
+              : "Enviar para análise"}
+        </Button>
+      </div>
     </section>
   );
 }
@@ -327,20 +373,36 @@ function PlanoCobranca({
   };
 }) {
   return (
-    <section className="mt-6 max-w-2xl border-t border-border pt-5">
-      <h2 className="font-semibold">Plano {plano.plano_nome ?? "Já"}</h2>
-      <dl className="mt-4 grid gap-4 sm:grid-cols-3">
-        <div>
+    <section className="rounded-xl border border-border bg-card overflow-hidden">
+      <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-4">
+        <h2 className="font-display text-sm font-semibold text-foreground">
+          Plano {plano.plano_nome ?? "Já"}
+        </h2>
+        <Link
+          to="/plano"
+          className="text-xs font-semibold text-primary hover:underline whitespace-nowrap"
+        >
+          Gerenciar plano e faturas
+        </Link>
+      </div>
+      <dl className="grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-border/80">
+        <div className="p-4 sm:p-5">
           <dt className="text-xs text-muted-foreground">Mensalidade</dt>
-          <dd>{moeda(plano.mensalidade)}</dd>
+          <dd className="mt-1.5 font-display text-lg font-bold text-foreground tabular-nums">
+            {moeda(plano.mensalidade)}
+          </dd>
         </div>
-        <div>
+        <div className="p-4 sm:p-5">
           <dt className="text-xs text-muted-foreground">Participações incluídas</dt>
-          <dd>{plano.participacoes_incluidas}</dd>
+          <dd className="mt-1.5 font-display text-lg font-bold text-foreground tabular-nums">
+            {plano.participacoes_incluidas}
+          </dd>
         </div>
-        <div>
+        <div className="p-4 sm:p-5">
           <dt className="text-xs text-muted-foreground">Excedente por participação</dt>
-          <dd>{moeda(plano.valor_excedente)}</dd>
+          <dd className="mt-1.5 font-display text-lg font-bold text-foreground tabular-nums">
+            {moeda(plano.valor_excedente)}
+          </dd>
         </div>
       </dl>
     </section>
@@ -353,14 +415,12 @@ function IntegracaoMercadoPago() {
   const salvarFn = useServerFn(salvarCredenciaisMercadoPago);
 
   const [applicationId, setApplicationId] = useState("");
-  const [publicKey, setPublicKey] = useState("");
   const [accessToken, setAccessToken] = useState("");
-  const [clientSecret, setClientSecret] = useState("");
   const [ambiente, setAmbiente] = useState<"sandbox" | "producao">("sandbox");
   const [mostrarToken, setMostrarToken] = useState(false);
   const [mostrarLegado, setMostrarLegado] = useState(false);
 
-  const statusQuery = useQuery({
+  useQuery({
     queryKey: ["mercado-pago-config"],
     queryFn: () => obterFn(),
   });
@@ -370,16 +430,13 @@ function IntegracaoMercadoPago() {
       salvarFn({
         data: {
           applicationId: applicationId.trim(),
-          publicKey: publicKey.trim() || undefined,
           accessToken: accessToken.trim(),
-          clientSecret: clientSecret.trim() || undefined,
           ambiente,
         },
       }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["mercado-pago-config"] });
       setAccessToken("");
-      setClientSecret("");
       toast.success("Credenciais arquivadas com sucesso.");
     },
     onError: (e: Error) => toast.error(e.message),
@@ -391,48 +448,46 @@ function IntegracaoMercadoPago() {
       : "https://ja.swali.com.br/api/public/webhooks/asaas";
 
   return (
-    <section className="mt-6 max-w-2xl border-t border-border pt-5 space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-2">
+    <section className="rounded-xl border border-border bg-card p-5 space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border/80 pb-3.5">
         <div>
           <div className="flex items-center gap-2">
-            <CreditCard className="size-4 text-primary" />
-            <h2 className="text-sm font-semibold text-foreground">
-              Gateway Financeiro Unificado — Asaas v3
+            <CreditCard className="size-4 text-primary" aria-hidden="true" />
+            <h2 className="font-display text-sm font-semibold text-foreground">
+              Gateway financeiro unificado — Asaas v3
             </h2>
           </div>
           <p className="text-xs text-muted-foreground mt-0.5">
-            Toda a tesouraria, split de taxas, repasses Pix e faturas de planos operam
-            exclusivamente pelo ecossistema oficial Asaas.
+            Tesouraria, cobranças de clientes, repasses Pix e faturas de planos operam pelo
+            ecossistema Asaas.
           </p>
         </div>
 
-        <div className="flex items-center gap-1.5">
-          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
-            <CheckCircle2 className="size-3.5" />
-            Asaas Ativo & Integrado
-          </span>
-        </div>
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+          <CheckCircle2 className="size-3.5" aria-hidden="true" />
+          <span>Asaas ativo</span>
+        </span>
       </div>
 
-      <div className="rounded-lg bg-muted/40 p-3.5 text-xs text-muted-foreground space-y-2 border border-border">
-        <p className="font-semibold text-foreground flex items-center gap-1.5">
-          <ShieldCheck className="size-4 text-primary" />
-          Segregação Financeira e Liquidação Atômica
+      <div className="space-y-3 text-xs text-muted-foreground">
+        <p className="font-medium text-foreground inline-flex items-center gap-1.5">
+          <ShieldCheck className="size-4 text-primary" aria-hidden="true" />
+          <span>Segregação financeira e conciliação idempotente</span>
         </p>
-        <p>
-          O sistema Já utiliza o Asaas de forma unificada: os repasses Pix aos colaboradores e as
-          faturas de assinatura do SaaS operam com total conformidade contábil, conciliação
-          automática por webhooks idempotentes e isolamento estrito de tenant.
+        <p className="leading-relaxed">
+          Os repasses Pix aos colaboradores e as faturas de assinatura do SaaS operam de forma
+          segregada, com conciliação automática por webhooks idempotentes e isolamento por
+          organização.
         </p>
-        <div className="pt-2">
+        <div className="space-y-1.5 pt-1">
           <Label className="text-xs text-foreground font-medium">
-            URL Oficial do Webhook Asaas
+            URL oficial do webhook Asaas
           </Label>
-          <div className="flex items-center gap-2 mt-1">
+          <div className="flex items-center gap-2">
             <Input
               readOnly
               value={asaasWebhookUrl}
-              className="font-mono text-xs bg-muted/50 cursor-pointer"
+              className="h-9 font-mono text-xs bg-muted/40 cursor-pointer"
               onClick={() => {
                 navigator.clipboard.writeText(asaasWebhookUrl);
                 toast.success("URL de webhook do Asaas copiada.");
@@ -442,36 +497,34 @@ function IntegracaoMercadoPago() {
               type="button"
               variant="outline"
               size="sm"
-              className="shrink-0 text-xs"
+              className="h-9 px-3 shrink-0 text-xs"
               onClick={() => {
                 navigator.clipboard.writeText(asaasWebhookUrl);
                 toast.success("URL de webhook do Asaas copiada.");
               }}
             >
-              <Copy className="size-3 mr-1" />
-              Copiar
+              <Copy className="size-3.5" aria-hidden="true" />
+              <span>Copiar</span>
             </Button>
           </div>
         </div>
       </div>
 
-      <div className="rounded-md border border-amber-500/20 bg-amber-500/5 p-3.5 text-xs text-muted-foreground space-y-2">
-        <div className="flex items-center justify-between">
-          <span className="font-medium text-amber-900 dark:text-amber-200">
-            Mercado Pago: Integração Cancelada / Descontinuada
+      <div className="rounded-lg border border-border bg-muted/25 p-3.5 text-xs text-muted-foreground space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-medium text-foreground">
+            Mercado Pago: integração descontinuada
           </span>
           <button
             type="button"
-            className="text-[11px] text-primary hover:underline"
+            className="text-xs font-medium text-primary hover:underline cursor-pointer"
             onClick={() => setMostrarLegado(!mostrarLegado)}
           >
             {mostrarLegado ? "Ocultar detalhes legados" : "Ver detalhes legados"}
           </button>
         </div>
-        <p className="text-[11px]">
-          Conforme diretriz técnica e regulatória, todo o sistema gira em torno do Asaas. A cobrança
-          de mensalidades e repasses pelo Mercado Pago foi desativada em favor da liquidação
-          unificada do Asaas.
+        <p className="leading-relaxed">
+          A cobrança de mensalidades e os repasses agora utilizam exclusivamente o Asaas.
         </p>
 
         {mostrarLegado ? (
@@ -480,21 +533,22 @@ function IntegracaoMercadoPago() {
               e.preventDefault();
               salvar.mutate();
             }}
-            className="space-y-3 pt-2 border-t border-amber-500/20"
+            className="space-y-3 pt-3 border-t border-border"
           >
             <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <Label htmlFor="mp-app-id" className="text-xs">
-                  Application ID Legado
+                  Application ID legado
                 </Label>
                 <Input
                   id="mp-app-id"
-                  placeholder="Ex: 123456789012345"
+                  placeholder="Ex.: 123456789012345"
                   value={applicationId}
                   onChange={(e) => setApplicationId(e.target.value)}
+                  className="h-9 text-xs font-mono bg-card"
                 />
               </div>
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <Label htmlFor="mp-ambiente" className="text-xs">
                   Ambiente
                 </Label>
@@ -502,7 +556,7 @@ function IntegracaoMercadoPago() {
                   value={ambiente}
                   onValueChange={(v) => setAmbiente(v as "sandbox" | "producao")}
                 >
-                  <SelectTrigger id="mp-ambiente">
+                  <SelectTrigger id="mp-ambiente" className="h-9 text-xs bg-card">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -513,18 +567,18 @@ function IntegracaoMercadoPago() {
               </div>
             </div>
 
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               <div className="flex items-center justify-between">
                 <Label htmlFor="mp-access-token" className="text-xs">
-                  Token de Acesso Legado
+                  Token de acesso legado
                 </Label>
                 <button
                   type="button"
-                  className="text-[11px] text-primary flex items-center gap-1 hover:underline"
+                  className="text-xs text-primary inline-flex items-center gap-1 hover:underline cursor-pointer"
                   onClick={() => setMostrarToken(!mostrarToken)}
                 >
                   {mostrarToken ? <EyeOff className="size-3" /> : <Eye className="size-3" />}
-                  {mostrarToken ? "Ocultar" : "Mostrar"}
+                  <span>{mostrarToken ? "Ocultar" : "Mostrar"}</span>
                 </button>
               </div>
               <div className="relative">
@@ -534,9 +588,9 @@ function IntegracaoMercadoPago() {
                   placeholder="APP_USR-... ou TEST-..."
                   value={accessToken}
                   onChange={(e) => setAccessToken(e.target.value)}
-                  className="pr-9"
+                  className="h-9 pr-9 text-xs font-mono bg-card"
                 />
-                <Lock className="size-3.5 absolute right-3 top-3 text-muted-foreground pointer-events-none" />
+                <Lock className="size-3.5 absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none" />
               </div>
             </div>
 
@@ -545,9 +599,9 @@ function IntegracaoMercadoPago() {
               variant="outline"
               size="sm"
               disabled={salvar.isPending}
-              className="mt-1"
+              className="h-8 text-xs"
             >
-              {salvar.isPending ? "Salvando..." : "Salvar Arquivo Legado"}
+              {salvar.isPending ? "Salvando..." : "Salvar arquivo legado"}
             </Button>
           </form>
         ) : null}
