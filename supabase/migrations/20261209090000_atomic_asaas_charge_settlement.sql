@@ -385,11 +385,8 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'erro', 'Pagamento sem empresa vinculada.');
   END IF;
 
-  -- Um evento FAILED/CANCELLED atrasado nunca desfaz uma confirmação DONE.
-  -- Um evento REVERSED, por outro lado, pode estornar uma transferência executada.
-  IF v_pagamento.status = 'executado' AND _status_final = 'falhou' THEN
-    RETURN jsonb_build_object('ok', true, 'ignorado', true, 'motivo', 'transferencia_ja_executada');
-  END IF;
+  -- A chamada só é feita pelo webhook após consultar o estado atual no Asaas.
+  -- Portanto, um estado FAILED/CANCELLED atual pode corrigir um DONE local atrasado.
 
   IF v_pagamento.status = 'estornado' AND _status_final = 'falhou' THEN
     RETURN jsonb_build_object('ok', true, 'ignorado', true, 'motivo', 'transferencia_ja_estornada');
