@@ -154,6 +154,12 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
           );
         }
 
+        if (["CANCELLED", "DELETED", "REFUNDED"].includes(cobrancaRecuperada.status.toUpperCase())) {
+          throw new Error(
+            `A cobrança recuperada no Asaas está em estado terminal (${cobrancaRecuperada.status}); requer reconciliação antes de nova recarga.`,
+          );
+        }
+
         cobrancaId = cobrancaRecuperada.id;
         link = cobrancaRecuperada.invoiceUrl ?? null;
       }
