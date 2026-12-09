@@ -43,7 +43,6 @@ export function tokenWebhookAsaasConfiguracaoValida(esperado: string | undefined
 
   for (let i = 0; i <= esperado.length - 5; i += 1) {
     const trecho = esperado.slice(i, i + 5);
-    if (!/^\d{5}$/.test(trecho)) continue;
     const caracteres = [...trecho];
     const codigos = caracteres.map((caractere) => caractere.charCodeAt(0));
     const sequenciaNumerica = /^\d{5}$/.test(trecho);
