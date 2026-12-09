@@ -279,9 +279,7 @@ export type TransferenciaAsaas = {
 
 /** Consulta pontual do estado atual da transferência para conciliar eventos fora de ordem. */
 export async function obterTransferenciaAsaas(transferenciaId: string) {
-  return chamar<TransferenciaAsaas>(
-    `/transfers/${encodeURIComponent(transferenciaId)}`,
-  );
+  return chamar<TransferenciaAsaas>(`/transfers/${encodeURIComponent(transferenciaId)}`);
 }
 
 export async function transferirPix(dados: {
