@@ -508,6 +508,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                     _motivo: motivo,
                     _descricao_credito: "Estorno de Pix (estornado)",
                     _transfer_id: transferenciaAtual.id,
+                    _referencia_tentativa: referenciaExterna,
                   },
                 );
                 if (error || !resultado || !resultado.ok) {
@@ -528,6 +529,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                   _erro: null,
                   _chave_pix: null,
                   _descricao_debito: "Pix confirmado via webhook Asaas",
+                  _referencia_tentativa: referenciaExterna,
                 });
                 if (error || !resultado || !resultado.ok) {
                   throw new Error(
