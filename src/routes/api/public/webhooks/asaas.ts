@@ -428,6 +428,9 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
             }
 
             const referenciaExterna = corpo.transfer.externalReference;
+            if (transferenciaAtual.externalReference !== referenciaExterna) {
+              throw new Error("Referência externa da transferência diverge do evento.");
+            }
             const partesReferencia =
               /^([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})(?::([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}))?$/i.exec(
                 referenciaExterna,
@@ -465,10 +468,6 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 { pagamentoId, referenciaExterna },
               );
             } else {
-              if (transferenciaAtual.externalReference !== referenciaExterna) {
-                throw new Error("Referência externa da transferência diverge do evento.");
-              }
-
               if (
                 (pagamentoLocal.parceiro_transferencia_id &&
                   pagamentoLocal.parceiro_transferencia_id !== transferenciaAtual.id) ||
