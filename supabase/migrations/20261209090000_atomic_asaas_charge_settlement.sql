@@ -21,7 +21,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_movimentos_credito_cobranca
   ON public.movimentos_saldo (cobranca_id)
   WHERE cobranca_id IS NOT NULL AND tipo = 'credito';
 
-DO $
+DO $$
 BEGIN
   IF EXISTS (
     SELECT 1
@@ -34,7 +34,7 @@ BEGIN
       'Existem múltiplos fundings para a mesma cobrança. Reconcilie-os antes de aplicar esta migration.';
   END IF;
 END;
-$;
+$$;
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_fundings_cobranca
   ON public.fundings (cobranca_id)
@@ -295,7 +295,7 @@ BEGIN
     RAISE EXCEPTION 'Valor confirmado pelo provedor é obrigatório.';
   END IF;
 
-  SELECT id, empresa_id, assinatura_id, plano_id, status, total
+  SELECT id, empresa_id, assinatura_id, plano_id, status, total, referencia_provedor
   INTO v_fatura
   FROM public.faturas_plataforma
   WHERE id = _fatura_id
@@ -310,6 +310,9 @@ BEGIN
   END IF;
 
   IF v_fatura.status IN ('pago', 'paga') THEN
+    IF v_fatura.referencia_provedor IS DISTINCT FROM _parceiro_id THEN
+      RAISE EXCEPTION 'Fatura já liquidada com outra cobrança do Asaas; requer reconciliação.';
+    END IF;
     RETURN jsonb_build_object('ok', true, 'ja_paga', true, 'fatura_id', _fatura_id);
   END IF;
 
@@ -509,6 +512,11 @@ DECLARE
   v_status_enum public.status_pagamento;
   v_empresa_real uuid;
 BEGIN
+  IF auth.role() IS DISTINCT FROM 'authenticated'
+     AND auth.role() IS DISTINCT FROM 'service_role' THEN
+    RAISE EXCEPTION 'Operação permitida somente para usuário autenticado ou serviço.';
+  END IF;
+
   -- 1. Consulta e validação da empresa real do pagamento
   v_empresa_real := public.empresa_do_pagamento(_pagamento_id);
   IF v_empresa_real IS NULL THEN
@@ -617,6 +625,11 @@ DECLARE
   v_pagamento RECORD;
   v_empresa_real uuid;
 BEGIN
+  IF auth.role() IS DISTINCT FROM 'authenticated'
+     AND auth.role() IS DISTINCT FROM 'service_role' THEN
+    RAISE EXCEPTION 'Operação permitida somente para usuário autenticado ou serviço.';
+  END IF;
+
   -- 1. Consulta e validação da empresa real do pagamento
   v_empresa_real := public.empresa_do_pagamento(_pagamento_id);
   IF v_empresa_real IS NULL THEN
