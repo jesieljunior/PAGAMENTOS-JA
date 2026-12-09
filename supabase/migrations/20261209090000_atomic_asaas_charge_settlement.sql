@@ -542,16 +542,25 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'erro', 'Pagamento não encontrado.');
   END IF;
 
-  -- Um webhook de sucesso atrasado não pode desfazer um estorno já confirmado.
+  -- Estados terminais não podem ser regredidos por uma resposta antiga do POST.
   IF v_pagamento.status = 'estornado' THEN
     RETURN jsonb_build_object('ok', true, 'ignorado', true, 'status', 'estornado');
   END IF;
 
-  -- Converte text para status_pagamento com fallback seguro
+  IF v_pagamento.status = 'executado' AND _status_final <> 'executado' THEN
+    RETURN jsonb_build_object('ok', true, 'ignorado', true, 'status', 'executado');
+  END IF;
+
+  IF v_pagamento.status = 'falhou'
+     AND _status_final NOT IN ('falhou', 'executado') THEN
+    RETURN jsonb_build_object('ok', true, 'ignorado', true, 'status', 'falhou');
+  END IF;
+
+  -- Status inválido é erro explícito; nunca rebaixa silenciosamente para pendente.
   BEGIN
     v_status_enum := _status_final::public.status_pagamento;
-  EXCEPTION WHEN OTHERS THEN
-    v_status_enum := 'pendente'::public.status_pagamento;
+  EXCEPTION WHEN invalid_text_representation THEN
+    RAISE EXCEPTION 'Status final inválido para pagamento: %', _status_final;
   END;
 
   UPDATE public.pagamentos
