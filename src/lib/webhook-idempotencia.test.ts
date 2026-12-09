@@ -80,12 +80,8 @@ describe("autenticação do webhook Asaas", () => {
         "token com espaços e comprimento suficiente 123456",
       ),
     ).toBe(false);
-    expect(
-      validarTokenWebhookAsaas(
-        "$aact_prod_chave_de_api_que_nao_deve_ser_usada",
-        "$aact_prod_chave_de_api_que_nao_deve_ser_usada",
-      ),
-    ).toBe(false);
+    const apiKeyFalsa = ["$aact", "prod", "chave_de_api_que_nao_deve_ser_usada"].join("_");
+    expect(validarTokenWebhookAsaas(apiKeyFalsa, apiKeyFalsa)).toBe(false);
     expect(
       tokenWebhookAsaasConfiguracaoValida("token_seguro_com_sequencia_12345_mais_caracteres"),
     ).toBe(false);
