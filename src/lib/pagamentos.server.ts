@@ -237,7 +237,7 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
     let efetivadoViaRpc = false;
     let statusEfetivo: string = statusFinal;
     try {
-      const { data: resEfetivacao, error: errEfetivacao } = await supabase.rpc(
+      const { data: resEfetivacao, error: errEfetivacao } = await supabaseAdmin.rpc(
         "efetivar_pagamento_pix_db",
         {
           _pagamento_id: pagamento.id,
@@ -254,15 +254,20 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
       if (errEfetivacao) {
         throw new Error(errEfetivacao.message);
       }
-      if (resEfetivacao && typeof resEfetivacao === "object") {
-        if (!resEfetivacao.ok) {
-          throw new Error(resEfetivacao.erro || "Falha na liquidação contábil transacional.");
-        }
-        if (typeof resEfetivacao.status === "string") {
-          statusEfetivo = resEfetivacao.status;
-        }
-        efetivadoViaRpc = true;
+      const resultadoTipado = resEfetivacao as unknown as {
+        ok?: boolean;
+        erro?: string;
+        status?: string;
+      } | null;
+      if (!resultadoTipado?.ok) {
+        throw new Error(
+          resultadoTipado?.erro || "Falha na liquidação contábil transacional.",
+        );
       }
+      if (typeof resultadoTipado.status === "string") {
+        statusEfetivo = resultadoTipado.status;
+      }
+      efetivadoViaRpc = true;
     } catch (e) {
       if (
         e instanceof Error &&
