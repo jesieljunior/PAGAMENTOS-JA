@@ -453,7 +453,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                   .from("cobrancas")
                   .update({ status: "vencido" })
                   .eq("id", cobrancaLocal.id)
-                  .eq("status", "aguardando_pagamento");
+                  .in("status", ["rascunho", "aguardando_pagamento"]);
                 if (error) {
                   throw new Error(`Falha ao marcar cobrança vencida: ${error.message}`);
                 }
