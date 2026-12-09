@@ -128,7 +128,8 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
         } catch (erroBusca) {
           const detalhe = erroBusca instanceof Error ? erroBusca.message : "falha na consulta";
           throw new Error(
-            `Resultado da criação da recarga é desconhecido (${detalhe}). Não crie outra recarga; solicite reconciliação.`,
+            `Resultado da criação da recarga é desconhecido (${detalhe}). ` +
+              "Não crie outra recarga; solicite reconciliação.",
           );
         }
 
@@ -137,7 +138,8 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
           const detalhe =
             erroCriacao instanceof Error ? erroCriacao.message : "erro não identificado";
           throw new Error(
-            `Asaas não confirmou se a cobrança foi criada (${detalhe}). Não crie outra recarga até reconciliar a referência ${registro.id}.`,
+            `Asaas não confirmou se a cobrança foi criada (${detalhe}). ` +
+              `Não crie outra recarga até reconciliar a referência ${registro.id}.`,
           );
         }
 
@@ -150,13 +152,15 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
           Math.round(cobrancaRecuperada.value * 100) !== Math.round(data.valor * 100)
         ) {
           throw new Error(
-            `Cobrança encontrada no Asaas não corresponde à recarga local ${registro.id}; requer reconciliação.`,
+            `Cobrança encontrada no Asaas não corresponde à recarga local ${registro.id}; ` +
+              "requer reconciliação.",
           );
         }
 
         if (["CANCELLED", "DELETED", "REFUNDED"].includes(cobrancaRecuperada.status.toUpperCase())) {
           throw new Error(
-            `A cobrança recuperada no Asaas está em estado terminal (${cobrancaRecuperada.status}); requer reconciliação antes de nova recarga.`,
+            `A cobrança recuperada no Asaas está em estado terminal (${cobrancaRecuperada.status}); ` +
+              "requer reconciliação antes de nova recarga.",
           );
         }
 
@@ -221,7 +225,8 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
 
       if (erroAtualizarCobranca) {
         throw new Error(
-          `Cobrança criada no Asaas (${cobrancaId}), mas o vínculo local falhou: ${erroAtualizarCobranca.message}`,
+          `Cobrança criada no Asaas (${cobrancaId}), mas o vínculo local falhou: ` +
+            erroAtualizarCobranca.message,
         );
       }
 
@@ -238,7 +243,8 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
           estadoConcorrente.parceiro_cobranca_id !== cobrancaId
         ) {
           throw new Error(
-            "Cobrança criada no Asaas, mas outra atualização alterou o vínculo local. Não crie outra recarga; solicite reconciliação.",
+            "Cobrança criada no Asaas, mas outra atualização alterou o vínculo local. " +
+              "Não crie outra recarga; solicite reconciliação.",
           );
         }
       }
@@ -251,7 +257,8 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
           const mensagemQr =
             erroQr instanceof Error ? erroQr.message : "Falha ao consultar QR Code Pix.";
           throw new Error(
-            `Recarga criada e vinculada no Asaas, mas o QR Code não foi obtido: ${mensagemQr}. Não crie outra recarga; tente atualizar a cobrança existente.`,
+            `Recarga criada e vinculada no Asaas, mas o QR Code não foi obtido: ${mensagemQr}. ` +
+              "Não crie outra recarga; tente atualizar a cobrança existente.",
           );
         }
 
