@@ -1,4 +1,4 @@
-const STATUS_PAGAMENTO_CONFIRMADO_ASAAS = new Set(["RECEIVED", "RECEIVED_IN_CASH"]);
+const STATUS_PAGAMENTO_CONFIRMADO_ASAAS = new Set(["RECEIVED"]);
 
 export function valoresMonetariosIguaisEmCentavos(valorA: unknown, valorB: unknown): boolean {
   if (
