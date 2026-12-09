@@ -148,7 +148,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_fundings_cobranca
   ON public.fundings (cobranca_id)
   WHERE cobranca_id IS NOT NULL;
 
-DO $
+DO $$
 BEGIN
   IF EXISTS (
     SELECT provedor_pagamento, parceiro_cobranca_id
@@ -174,7 +174,7 @@ BEGIN
       'Referências de fatura do mesmo provedor estão duplicadas; reconcilie antes da migration.';
   END IF;
 END;
-$;
+$$;
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_cobrancas_provedor_parceiro
   ON public.cobrancas (provedor_pagamento, parceiro_cobranca_id)
@@ -193,7 +193,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_pagamentos_referencia_transferencia_ativa
   ON public.pagamentos (referencia_transferencia_ativa)
   WHERE referencia_transferencia_ativa IS NOT NULL;
 
-DO $
+DO $$
 BEGIN
   IF EXISTS (
     SELECT parceiro_transferencia_id
@@ -206,7 +206,7 @@ BEGIN
       'Existem IDs de transferência Asaas associados a mais de um pagamento. Reconcilie-os antes de aplicar esta migration.';
   END IF;
 END;
-$;
+$$;
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_pagamentos_parceiro_transferencia_id
   ON public.pagamentos (parceiro_transferencia_id)
