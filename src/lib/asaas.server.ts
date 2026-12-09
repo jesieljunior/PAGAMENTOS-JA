@@ -289,7 +289,6 @@ export async function transferirPix(dados: {
   chavePix: string;
   descricao: string;
   referenciaExterna: string;
-  chaveIdempotencia: string;
 }): Promise<TransferenciaAsaas> {
   const { chave: pixAddressKey, tipo: pixAddressKeyType } = normalizarChavePix(dados.chavePix);
   const transferencia = await chamar<TransferenciaAsaas>("/transfers", {
@@ -301,7 +300,6 @@ export async function transferirPix(dados: {
       pixAddressKeyType,
       description: dados.descricao,
       externalReference: dados.referenciaExterna,
-      idempotencyKey: dados.chaveIdempotencia,
     },
   });
 
