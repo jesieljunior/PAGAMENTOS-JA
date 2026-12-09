@@ -182,12 +182,14 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               return new Response("Erro ao adquirir evento", { status: 500 });
             }
             if (!casUpdate || (Array.isArray(casUpdate) && casUpdate.length === 0)) {
-              // Outra instância concorrente assumiu a retomada
-              return new Response("ok", { status: 200 });
+              // Não confirmar a entrega enquanto a outra instância ainda processa:
+              // se ela cair antes de concluir, o Asaas precisa tentar novamente.
+              return new Response("Evento já está sendo retomado", { status: 503 });
             }
           } else {
-            // Em processamento ativo por outra instância há menos de 5 min -> ignora duplicação simultânea
-            return new Response("ok", { status: 200 });
+            // A outra instância ainda pode falhar antes de concluir. Retorna
+            // erro transitório para o Asaas reenviar após o processamento/timeout.
+            return new Response("Evento ainda em processamento", { status: 503 });
           }
         }
 
