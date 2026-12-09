@@ -71,3 +71,16 @@ export function validarTokenWebhookAsaas(
     timingSafeEqual(esperadoBytes, recebidoBytes)
   );
 }
+
+/** Extrai o pagamento de uma referência de tentativa; aceita o formato legado UUID. */
+export function extrairPagamentoDaReferenciaTransferencia(
+  referencia: string,
+): { pagamentoId: string; tentativaId: string | null } | null {
+  const partes =
+    /^([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})(?::([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}))?$/i.exec(
+      referencia,
+    );
+
+  if (!partes) return null;
+  return { pagamentoId: partes[1], tentativaId: partes[2] ?? null };
+}
