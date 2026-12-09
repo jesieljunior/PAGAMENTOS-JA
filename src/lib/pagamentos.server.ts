@@ -207,7 +207,9 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
       falhaAsaasConhecida =
         erroParceiro instanceof AsaasError &&
         erroParceiro.status >= 400 &&
-        erroParceiro.status < 500;
+        erroParceiro.status < 500 &&
+        erroParceiro.status !== 408 &&
+        erroParceiro.status !== 409;
       throw erroParceiro;
     }
 
