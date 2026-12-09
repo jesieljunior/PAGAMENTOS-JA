@@ -560,7 +560,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                   statusAtual === "AWAITING_CRITICAL_ACTION_AUTHORIZATION"
                     ? "aguardando_aprovacao"
                     : "processando";
-                const { error } = await supabaseAdmin
+                const atualizacao = supabaseAdmin
                   .from("pagamentos")
                   .update({
                     status: statusIntermediario,
@@ -568,7 +568,11 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                     parceiro_transferencia_id: transferenciaAtual.id,
                     erro: null,
                   })
-                  .eq("id", pagamentoId)
+                  .eq("id", pagamentoId);
+                const { error } = await (referenciaLegada
+                  ? atualizacao.is("referencia_transferencia_ativa", null)
+                  : atualizacao.eq("referencia_transferencia_ativa", referenciaExterna)
+                )
                   .neq("status", "executado")
                   .neq("status", "estornado");
 
