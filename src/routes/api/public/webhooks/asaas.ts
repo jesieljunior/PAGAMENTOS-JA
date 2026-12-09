@@ -421,7 +421,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                   .from("cobrancas")
                   .update({ status: "vencido" })
                   .eq("id", cobrancaLocal.id)
-                  .neq("status", "pago");
+                  .eq("status", "aguardando_pagamento");
                 if (error) {
                   throw new Error(`Falha ao marcar cobrança vencida: ${error.message}`);
                 }
@@ -432,8 +432,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                   .from("faturas_plataforma")
                   .update({ status: "vencida", atualizado_em: new Date().toISOString() })
                   .eq("id", faturaLocal.id)
-                  .neq("status", "pago")
-                  .neq("status", "paga");
+                  .in("status", ["pendente", "atrasada", "aguardando_pagamento"]);
                 if (error) {
                   throw new Error(`Falha ao marcar fatura SaaS vencida: ${error.message}`);
                 }
