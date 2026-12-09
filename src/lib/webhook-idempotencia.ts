@@ -28,10 +28,9 @@ export function gerarChaveWebhookAsaas(payload: EventoAsaasWebhook): string {
   return `asaas:${id}`;
 }
 
-/** Compara o authToken do webhook sem comparação textual de tempo variável. */
-export function validarTokenWebhookAsaas(
+/** Regras mínimas do authToken documentadas pelo Asaas. */
+export function tokenWebhookAsaasConfiguracaoValida(
   esperado: string | undefined,
-  recebido: string | null,
 ): boolean {
   if (
     !esperado ||
@@ -39,8 +38,29 @@ export function validarTokenWebhookAsaas(
     esperado.length > 255 ||
     /\s/.test(esperado) ||
     esperado.startsWith("$aact_") ||
-    !recebido
+    /([a-zA-Z])\1{3}/i.test(esperado)
   ) {
+    return false;
+  }
+
+  for (let i = 0; i <= esperado.length - 5; i += 1) {
+    const trecho = esperado.slice(i, i + 5);
+    if (!/^\d{5}$/.test(trecho)) continue;
+    const digitos = trecho.split("").map(Number);
+    const crescente = digitos.every((n, index) => index === 0 || n === digitos[index - 1] + 1);
+    const decrescente = digitos.every((n, index) => index === 0 || n === digitos[index - 1] - 1);
+    if (crescente || decrescente) return false;
+  }
+
+  return true;
+}
+
+/** Compara o authToken do webhook sem comparação textual de tempo variável. */
+export function validarTokenWebhookAsaas(
+  esperado: string | undefined,
+  recebido: string | null,
+): boolean {
+  if (!tokenWebhookAsaasConfiguracaoValida(esperado) || !recebido) {
     return false;
   }
 
