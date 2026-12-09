@@ -169,7 +169,9 @@ export const criarCobranca = createServerFn({ method: "POST" })
       }
 
       const { data: cobrancaAtualizada, error: erroAtualizarCobranca } =
-        await atualizacaoCobranca.select("id").maybeSingle();
+        await atualizacaoCobranca
+          .select("id")
+          .maybeSingle();
       if (erroAtualizarCobranca) {
         throw new Error(
           `Cobrança criada no Asaas (${cobranca.id}), mas o vínculo local falhou: ${erroAtualizarCobranca.message}`,
