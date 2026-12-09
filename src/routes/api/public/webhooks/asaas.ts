@@ -81,8 +81,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
           atualizado_em?: string | null;
         } | null = null;
 
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const { error: erroIdempotencia } = await (supabaseAdmin as any)
+        const { error: erroIdempotencia } = await supabaseAdmin
           .from("webhook_eventos")
           .insert({
             chave_idempotencia: chaveIdempotencia,
@@ -95,8 +94,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
         if (erroIdempotencia) {
           // Erro 23505 = chave de idempotência já adquirida/processada
           if (erroIdempotencia.code === "23505") {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const { data: eventoDb, error: erroBuscaEvento } = await (supabaseAdmin as any)
+            const { data: eventoDb, error: erroBuscaEvento } = await supabaseAdmin
               .from("webhook_eventos")
               .select("id, status, tentativas, atualizado_em")
               .eq("chave_idempotencia", chaveIdempotencia)
@@ -147,8 +145,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               );
               // A atualização do limite também usa CAS para não sobrescrever
               // uma retomada que outra instância tenha acabado de adquirir.
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              const { data: limiteAtualizado, error: erroLimite } = await (supabaseAdmin as any)
+              const { data: limiteAtualizado, error: erroLimite } = await supabaseAdmin
                 .from("webhook_eventos")
                 .update({
                   status: "falhou",
@@ -177,8 +174,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
             }
 
             // Compare-And-Swap (CAS) atômico para impedir que instâncias concorrentes retomem simultaneamente
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const { data: casUpdate, error: erroCas } = await (supabaseAdmin as any)
+            const { data: casUpdate, error: erroCas } = await supabaseAdmin
               .from("webhook_eventos")
               .update({
                 status: "processando",
@@ -586,8 +582,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
           }
 
           // 5. Marca o registro na tabela webhook_eventos como concluído com sucesso
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const { error: erroMarcarProcessado } = await (supabaseAdmin as any)
+          const { error: erroMarcarProcessado } = await supabaseAdmin
             .from("webhook_eventos")
             .update({
               status: "processado",
@@ -606,8 +601,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
           const msgErro =
             procErr instanceof Error ? procErr.message : "Erro no processamento do webhook";
           console.error("[webhook asaas] Erro ao processar evento:", procErr);
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const { error: erroMarcarFalha } = await (supabaseAdmin as any)
+          const { error: erroMarcarFalha } = await supabaseAdmin
             .from("webhook_eventos")
             .update({
               status: "falhou",
