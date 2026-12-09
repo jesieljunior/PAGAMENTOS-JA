@@ -232,61 +232,125 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
       throw erroParceiro;
     }
 
-    // Avalia se o status retornado pelo Asaas é terminal ou intermediário
-    const statusAsaas = (transferencia.status ?? "").toUpperCase();
-    let statusFinal: "executado" | "processando" | "aguardando_aprovacao" | "pendente" =
-      "processando";
-    let executadoEm: string | null = null;
-    let erroMsg: string | null = null;
-
-    if (statusAsaas === "DONE" || statusAsaas === "CONFIRMED") {
-      statusFinal = "executado";
-      executadoEm = new Date().toISOString();
-    } else if (statusAsaas === "AWAITING_CRITICAL_ACTION_AUTHORIZATION") {
-      statusFinal = "aguardando_aprovacao";
-      erroMsg = "Aguardando autorização de segurança 2FA no Asaas.";
-    } else {
-      // PENDING, BANK_PROCESSING, etc.
-      statusFinal = "processando";
+    // A resposta do POST pode estar desatualizada. Consulta o recurso atual
+    // antes de debitar ou devolver saldo.
+    const { obterTransferenciaAsaas } = await import("./asaas.server");
+    const transferenciaAtual = await obterTransferenciaAsaas(transferencia.id);
+    if (
+      transferenciaAtual.id !== transferencia.id ||
+      transferenciaAtual.externalReference !== referenciaTransferencia ||
+      !valoresMonetariosIguaisEmCentavos(transferenciaAtual.value, valor)
+    ) {
+      throw new Error(
+        "Estado atual da transferência no Asaas não corresponde à tentativa local. Pagamento mantido em processamento para reconciliação.",
+      );
     }
 
+    const statusAsaas = transferenciaAtual.status.toUpperCase();
     const descricaoDebito = `Pix para ${freelancer?.nome ?? "freelancer"}`;
-
-    // 2. Efetivação transacional atômica via RPC no PostgreSQL
     let efetivadoViaRpc = false;
-    let statusEfetivo: string = statusFinal;
-    try {
-      const { data: resEfetivacao, error: errEfetivacao } = await supabaseAdmin.rpc(
-        "efetivar_pagamento_pix_db",
-        {
-          _pagamento_id: pagamento.id,
-          _empresa_id: empresaDestino,
-          _status_final: statusFinal,
-          _txid: transferencia.id ?? null,
-          _executado_em: executadoEm,
-          _erro: erroMsg,
-          _chave_pix: chavePix,
-          _descricao_debito: descricaoDebito,
-          _referencia_tentativa: referenciaTransferencia,
-        },
+    let statusEfetivo = "processando";
+    let erroMsg: string | null = null;
+
+    const statusTerminalFalha = statusAsaas === "FAILED" || statusAsaas === "CANCELLED";
+    const statusTerminalEstorno = statusAsaas === "REVERSED";
+    const statusIntermediario = [
+      "PENDING",
+      "IN_BANK_PROCESSING",
+      "BANK_PROCESSING",
+      "BLOCKED",
+      "AWAITING_CRITICAL_ACTION_AUTHORIZATION",
+    ].includes(statusAsaas);
+
+    if (
+      !statusTerminalFalha &&
+      !statusTerminalEstorno &&
+      statusAsaas !== "DONE" &&
+      statusAsaas !== "CONFIRMED" &&
+      !statusIntermediario
+    ) {
+      throw new Error(
+        `Estado de transferência Asaas não reconhecido (${statusAsaas}); pagamento mantido em processamento para reconciliação.`,
       );
-      if (errEfetivacao) {
-        throw new Error(errEfetivacao.message);
-      }
-      const resultadoTipado = resEfetivacao as unknown as {
-        ok?: boolean;
-        erro?: string;
-        status?: string;
-      } | null;
-      if (!resultadoTipado?.ok) {
-        throw new Error(
-          resultadoTipado?.erro || "Falha na liquidação contábil transacional.",
+    }
+
+    try {
+      if (statusTerminalFalha || statusTerminalEstorno) {
+        const statusFinal = statusTerminalEstorno ? "estornado" : "falhou";
+        const motivo =
+          transferenciaAtual.failReason ||
+          (statusTerminalEstorno
+            ? "Estorno confirmado pelo Asaas."
+            : "Transferência recusada ou cancelada pelo Asaas.");
+        const { data: resReversao, error: errReversao } = await supabaseAdmin.rpc(
+          "reverter_transferencia_pagamento_pix",
+          {
+            _pagamento_id: pagamento.id,
+            _status_final: statusFinal,
+            _motivo: motivo,
+            _descricao_credito: statusTerminalEstorno
+              ? "Estorno de Pix confirmado pelo Asaas"
+              : "Reversão de débito Pix (falha ou cancelamento)",
+            _transfer_id: transferenciaAtual.id,
+            _referencia_tentativa: referenciaTransferencia,
+          },
         );
+        if (errReversao) throw new Error(errReversao.message);
+        const resultadoReversao = resReversao as unknown as {
+          ok?: boolean;
+          erro?: string;
+          status?: string;
+        } | null;
+        if (!resultadoReversao?.ok) {
+          throw new Error(
+            resultadoReversao?.erro || "Falha na reversão transacional do Pix.",
+          );
+        }
+        statusEfetivo = resultadoReversao.status ?? statusFinal;
+        erroMsg = motivo;
+        efetivadoViaRpc = true;
+      } else {
+        let statusFinal: "executado" | "processando" | "aguardando_aprovacao";
+        let executadoEm: string | null = null;
+
+        if (statusAsaas === "DONE" || statusAsaas === "CONFIRMED") {
+          statusFinal = "executado";
+          executadoEm = new Date().toISOString();
+        } else if (statusAsaas === "AWAITING_CRITICAL_ACTION_AUTHORIZATION") {
+          statusFinal = "aguardando_aprovacao";
+          erroMsg = "Aguardando autorização de segurança 2FA no Asaas.";
+        } else {
+          statusFinal = "processando";
+        }
+
+        const { data: resEfetivacao, error: errEfetivacao } = await supabaseAdmin.rpc(
+          "efetivar_pagamento_pix_db",
+          {
+            _pagamento_id: pagamento.id,
+            _empresa_id: empresaDestino,
+            _status_final: statusFinal,
+            _txid: transferenciaAtual.id,
+            _executado_em: executadoEm,
+            _erro: erroMsg,
+            _chave_pix: chavePix,
+            _descricao_debito: descricaoDebito,
+            _referencia_tentativa: referenciaTransferencia,
+          },
+        );
+        if (errEfetivacao) throw new Error(errEfetivacao.message);
+        const resultadoEfetivacao = resEfetivacao as unknown as {
+          ok?: boolean;
+          erro?: string;
+          status?: string;
+        } | null;
+        if (!resultadoEfetivacao?.ok) {
+          throw new Error(
+            resultadoEfetivacao?.erro || "Falha na liquidação contábil transacional.",
+          );
+        }
+        statusEfetivo = resultadoEfetivacao.status ?? statusFinal;
+        efetivadoViaRpc = true;
       }
-      if (typeof resultadoTipado.status === "string") {
-        statusEfetivo = resultadoTipado.status;
-      }
-      efetivadoViaRpc = true;
     } catch (e) {
       if (
         e instanceof Error &&
@@ -297,7 +361,7 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
         await supabase
           .from("pagamentos")
           .update({
-            erro: `Atenção crítica: Transferência criada no parceiro (${transferencia.id}), mas falhou na liquidação contábil transacional: ${e.message}`,
+            erro: `Atenção crítica: Transferência criada no parceiro (${transferenciaAtual.id}), mas falhou na liquidação contábil transacional: ${e.message}`,
           })
           .eq("id", pagamento.id);
         throw e;
@@ -307,7 +371,7 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
     if (!efetivadoViaRpc) {
       // Fail closed: não permite split-write inconsistente
       throw new Error(
-        `Falha crítica na efetivação contábil do pagamento: a função RPC transacional não está disponível ou falhou. Transferência Asaas: ${transferencia.id}`,
+        `Falha crítica na efetivação contábil do pagamento: a função RPC transacional não está disponível ou falhou. Transferência Asaas: ${transferenciaAtual.id}`,
       );
     }
 
