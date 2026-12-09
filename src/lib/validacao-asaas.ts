@@ -1,5 +1,25 @@
 const STATUS_PAGAMENTO_CONFIRMADO_ASAAS = new Set(["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"]);
 
+export function valoresMonetariosIguaisEmCentavos(valorA: unknown, valorB: unknown): boolean {
+  if (
+    typeof valorA !== "number" ||
+    !Number.isFinite(valorA) ||
+    valorA <= 0 ||
+    typeof valorB !== "number" ||
+    !Number.isFinite(valorB) ||
+    valorB <= 0
+  ) {
+    return false;
+  }
+
+  const centavosA = Math.round(valorA * 100);
+  const centavosB = Math.round(valorB * 100);
+  const precisaoAValida = Math.abs(valorA * 100 - centavosA) <= 1e-7;
+  const precisaoBValida = Math.abs(valorB * 100 - centavosB) <= 1e-7;
+
+  return precisaoAValida && precisaoBValida && centavosA === centavosB;
+}
+
 export type CobrancaAsaasParaValidacao = {
   id?: unknown;
   status?: unknown;
@@ -37,18 +57,8 @@ export function validarCobrancaAsaasRecebida(
   ) {
     return { ok: false, motivo: "Referência externa da cobrança diverge do registro local." };
   }
-  if (
-    typeof esperado.valor !== "number" ||
-    !Number.isFinite(esperado.valor) ||
-    esperado.valor <= 0 ||
-    typeof cobranca.value !== "number" ||
-    !Number.isFinite(cobranca.value) ||
-    cobranca.value <= 0
-  ) {
-    return { ok: false, motivo: "Valor da cobrança ausente ou inválido." };
-  }
-  if (Math.round(cobranca.value * 100) !== Math.round(esperado.valor * 100)) {
-    return { ok: false, motivo: "Valor recebido diverge do valor esperado da cobrança." };
+  if (!valoresMonetariosIguaisEmCentavos(cobranca.value, esperado.valor)) {
+    return { ok: false, motivo: "Valor recebido ausente, inválido ou divergente do valor esperado." };
   }
   return { ok: true, valorConfirmado: cobranca.value };
 }
