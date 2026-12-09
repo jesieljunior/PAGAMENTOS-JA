@@ -461,3 +461,112 @@ REVOKE ALL ON FUNCTION public.reverter_transferencia_pagamento_pix(uuid, text, t
   FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.reverter_transferencia_pagamento_pix(uuid, text, text, text)
   TO service_role;
+
+CREATE OR REPLACE FUNCTION public.efetivar_pagamento_pix_db(
+  _pagamento_id uuid,
+  _empresa_id uuid,
+  _status_final text,
+  _txid text,
+  _executado_em timestamptz,
+  _erro text,
+  _chave_pix text,
+  _descricao_debito text
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $
+DECLARE
+  v_pagamento RECORD;
+  v_status_enum public.status_pagamento;
+  v_empresa_real uuid;
+BEGIN
+  -- 1. Consulta e validação da empresa real do pagamento
+  v_empresa_real := public.empresa_do_pagamento(_pagamento_id);
+  IF v_empresa_real IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'erro', 'Pagamento não localizado.');
+  END IF;
+
+  -- 2. Rejeição explícita de qualquer _empresa_id divergente da empresa real
+  IF _empresa_id IS NOT NULL AND _empresa_id <> v_empresa_real THEN
+    RAISE EXCEPTION 'Acesso negado: empresa informada divergente da organização dona do pagamento.';
+  END IF;
+
+  -- 3. Validação de usuário autenticado, vínculo ativo e permissão financeira
+  IF auth.uid() IS NOT NULL THEN
+    IF NOT (public.eh_equipe_plataforma()) THEN
+      IF NOT EXISTS (
+        SELECT 1 FROM public.usuarios u
+        WHERE u.id = auth.uid()
+          AND u.empresa_id = v_empresa_real
+          AND u.ativo = true
+      ) THEN
+        RAISE EXCEPTION 'Acesso negado: usuário não possui vínculo ativo com a agência do pagamento.';
+      END IF;
+
+      IF NOT (
+        public.tem_capacidade(auth.uid(), 'financeiro.gerenciar')
+        OR public.has_role(auth.uid(), 'admin')
+      ) THEN
+        RAISE EXCEPTION 'Acesso negado: permissão financeira necessária para efetivar pagamentos.';
+      END IF;
+    END IF;
+  END IF;
+
+  SELECT id, valor, status
+  INTO v_pagamento
+  FROM public.pagamentos
+  WHERE id = _pagamento_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', false, 'erro', 'Pagamento não encontrado.');
+  END IF;
+
+  -- Um webhook de sucesso atrasado não pode desfazer um estorno já confirmado.
+  IF v_pagamento.status = 'estornado' THEN
+    RETURN jsonb_build_object('ok', true, 'ignorado', true, 'status', 'estornado');
+  END IF;
+
+  -- Converte text para status_pagamento com fallback seguro
+  BEGIN
+    v_status_enum := _status_final::public.status_pagamento;
+  EXCEPTION WHEN OTHERS THEN
+    v_status_enum := 'pendente'::public.status_pagamento;
+  END;
+
+  UPDATE public.pagamentos
+  SET status = v_status_enum,
+      txid_parceiro = _txid,
+      parceiro_transferencia_id = _txid,
+      executado_em = _executado_em,
+      erro = _erro,
+      chave_pix_destino = _chave_pix,
+      atualizado_em = now()
+  WHERE id = _pagamento_id;
+
+  -- Insere débito contábil garantido usando SEMPRE a empresa real
+  IF NOT EXISTS (
+    SELECT 1 FROM public.movimentos_saldo
+    WHERE pagamento_id = _pagamento_id AND tipo = 'debito'
+  ) THEN
+    INSERT INTO public.movimentos_saldo (
+      empresa_id,
+      tipo,
+      valor,
+      descricao,
+      pagamento_id
+    ) VALUES (
+      v_empresa_real,
+      'debito',
+      v_pagamento.valor,
+      _descricao_debito,
+      _pagamento_id
+    );
+  END IF;
+
+  RETURN jsonb_build_object('ok', true, 'status', v_status_enum::text);
+END;
+$$;
+
