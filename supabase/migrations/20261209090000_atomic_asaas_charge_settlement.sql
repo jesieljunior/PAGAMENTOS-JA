@@ -620,7 +620,11 @@ BEGIN
   END IF;
 
   IF _referencia_tentativa IS NOT NULL
-     AND v_pagamento.referencia_transferencia_ativa IS DISTINCT FROM _referencia_tentativa THEN
+     AND v_pagamento.referencia_transferencia_ativa IS DISTINCT FROM _referencia_tentativa
+     AND NOT (
+       v_pagamento.referencia_transferencia_ativa IS NULL
+       AND _referencia_tentativa = _pagamento_id::text
+     ) THEN
     RETURN jsonb_build_object(
       'ok', true,
       'ignorado', true,
