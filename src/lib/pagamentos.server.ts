@@ -275,7 +275,7 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
     }
 
     return {
-      ok: true,
+      ok: statusEfetivo !== "falhou" && statusEfetivo !== "estornado",
       txid: transferencia.id as string,
       status: statusEfetivo,
       taxa: 0,
