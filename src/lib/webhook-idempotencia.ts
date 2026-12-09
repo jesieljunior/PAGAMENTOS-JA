@@ -29,9 +29,7 @@ export function gerarChaveWebhookAsaas(payload: EventoAsaasWebhook): string {
 }
 
 /** Regras mínimas do authToken documentadas pelo Asaas. */
-export function tokenWebhookAsaasConfiguracaoValida(
-  esperado: string | undefined,
-): boolean {
+export function tokenWebhookAsaasConfiguracaoValida(esperado: string | undefined): boolean {
   if (
     !esperado ||
     esperado.length < 32 ||
@@ -66,10 +64,7 @@ export function validarTokenWebhookAsaas(
 
   const esperadoBytes = Buffer.from(esperado, "utf8");
   const recebidoBytes = Buffer.from(recebido, "utf8");
-  return (
-    esperadoBytes.length === recebidoBytes.length &&
-    timingSafeEqual(esperadoBytes, recebidoBytes)
-  );
+  return esperadoBytes.length === recebidoBytes.length && timingSafeEqual(esperadoBytes, recebidoBytes);
 }
 
 /** Extrai o pagamento de uma referência de tentativa; aceita o formato legado UUID. */
