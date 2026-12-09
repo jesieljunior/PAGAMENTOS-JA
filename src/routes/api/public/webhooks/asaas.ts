@@ -286,7 +286,9 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               );
               if (errRpc || !resRpc || !(resRpc as { ok?: boolean }).ok) {
                 console.error("[webhook asaas] Falha na RPC de liquidação SaaS:", errRpc ?? resRpc);
-                throw new Error("Não foi possível liquidar a fatura SaaS no banco. Evento será retentado.");
+                throw new Error(
+                  "Não foi possível liquidar a fatura SaaS no banco. Evento será retentado.",
+                );
               }
             }
           }
