@@ -530,7 +530,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                     _descricao_debito: "Pix confirmado via webhook Asaas",
                   },
                 );
-                if (error || !resultado || !(resultado as { ok?: boolean }).ok) {
+                if (error || !resultado || !resultado.ok) {
                   throw new Error(
                     error?.message ?? "Falha ao registrar transferência concluída no razão.",
                   );
