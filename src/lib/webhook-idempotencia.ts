@@ -1,3 +1,5 @@
+import { timingSafeEqual } from "node:crypto";
+
 export type EventoAsaasWebhook = {
   id?: string;
   event?: string;
@@ -24,4 +26,28 @@ export function gerarChaveWebhookAsaas(payload: EventoAsaasWebhook): string {
     throw new Error("Webhook Asaas sem identificador único do evento.");
   }
   return `asaas:${id}`;
+}
+
+/** Compara o authToken do webhook sem comparação textual de tempo variável. */
+export function validarTokenWebhookAsaas(
+  esperado: string | undefined,
+  recebido: string | null,
+): boolean {
+  if (
+    !esperado ||
+    esperado.length < 32 ||
+    esperado.length > 255 ||
+    /\\s/.test(esperado) ||
+    esperado.startsWith("$aact_") ||
+    !recebido
+  ) {
+    return false;
+  }
+
+  const esperadoBytes = Buffer.from(esperado, "utf8");
+  const recebidoBytes = Buffer.from(recebido, "utf8");
+  return (
+    esperadoBytes.length === recebidoBytes.length &&
+    timingSafeEqual(esperadoBytes, recebidoBytes)
+  );
 }
