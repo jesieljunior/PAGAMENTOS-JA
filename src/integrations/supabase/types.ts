@@ -2332,11 +2332,13 @@ export type Database = {
           atualizado_em?: string;
           chave_idempotencia?: string;
           criado_em?: string;
+          erro?: string | null;
           evento?: string;
           id?: string;
           payload?: Json;
           provedor?: string;
           status?: string;
+          tentativas?: number;
         };
         Relationships: [];
       };
