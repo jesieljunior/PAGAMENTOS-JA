@@ -162,7 +162,8 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
     }
 
     const referenciaTransferencia = `${pagamento.id}:${randomUUID()}`;
-    const { data: referenciaAtualizada, error: erroReferencia } = await supabase
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: referenciaAtualizada, error: erroReferencia } = await supabaseAdmin
       .from("pagamentos")
       .update({
         referencia_transferencia_ativa: referenciaTransferencia,
