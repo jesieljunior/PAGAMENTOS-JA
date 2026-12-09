@@ -13,9 +13,7 @@ export type DadosEsperadosCobrancaAsaas = {
   valor: number;
 };
 
-export type ResultadoValidacaoCobrancaAsaas =
-  | { ok: true; valorConfirmado: number }
-  | { ok: false; motivo: string };
+export type ResultadoValidacaoCobrancaAsaas = { ok: true; valorConfirmado: number } | { ok: false; motivo: string };
 
 /** Valida dados consultados na API oficial do Asaas antes de liquidar ou creditar. */
 export function validarCobrancaAsaasRecebida(
@@ -25,7 +23,10 @@ export function validarCobrancaAsaasRecebida(
   if (!esperado.id || cobranca.id !== esperado.id) {
     return { ok: false, motivo: "Identificador da cobrança diverge do esperado." };
   }
-  if (typeof cobranca.status !== "string" || !STATUS_PAGAMENTO_CONFIRMADO_ASAAS.has(cobranca.status)) {
+  if (
+    typeof cobranca.status !== "string" ||
+    !STATUS_PAGAMENTO_CONFIRMADO_ASAAS.has(cobranca.status)
+  ) {
     return { ok: false, motivo: "O Asaas não confirmou a cobrança como recebida." };
   }
   if (
