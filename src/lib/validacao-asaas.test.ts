@@ -44,9 +44,7 @@ describe("validarCobrancaAsaasRecebida", () => {
   it.each(["PENDING", "CONFIRMED", "OVERDUE", "REFUNDED", "RECEIVED_IN_CASH"])(
     "rejeita status %s que ainda não representa saldo recebido",
     (status) => {
-      expect(validarCobrancaAsaasRecebida({ ...cobrancaValida, status }, esperado).ok).toBe(
-        false,
-      );
+      expect(validarCobrancaAsaasRecebida({ ...cobrancaValida, status }, esperado).ok).toBe(false);
     },
   );
 
@@ -63,7 +61,7 @@ describe("validarCobrancaAsaasRecebida", () => {
 describe("comparação monetária em centavos", () => {
   it("aceita valores com precisão de centavos apesar de ruído de ponto flutuante", () => {
     expect(valoresMonetariosIguaisEmCentavos(0.29, 0.29)).toBe(true);
-    expect(valoresMonetariosIguaisEmCentavos(125.5, 125.50)).toBe(true);
+    expect(valoresMonetariosIguaisEmCentavos(125.5, 125.5)).toBe(true);
   });
 
   it("rejeita frações de centavo e valores inválidos", () => {
