@@ -174,8 +174,7 @@ export const sincronizarCobranca = createServerFn({ method: "POST" })
     // A RPC é restrita a service_role. A autorização e a propriedade da
     // cobrança já foram verificadas acima com o cliente autenticado.
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const { data: resultadoLiquidacao, error: erroLiquidacao } = await (supabaseAdmin.rpc as any)(
+    const { data: resultadoLiquidacao, error: erroLiquidacao } = await supabaseAdmin.rpc(
       "liquidar_cobranca_asaas",
       {
         _cobranca_id: cobranca.id,
@@ -184,8 +183,16 @@ export const sincronizarCobranca = createServerFn({ method: "POST" })
       },
     );
 
-    if (erroLiquidacao || !resultadoLiquidacao || !(resultadoLiquidacao as { ok?: boolean }).ok) {
-      throw new Error(erroLiquidacao?.message ?? "Não foi possível liquidar a cobrança no banco.");
+    const resultadoTipado = resultadoLiquidacao as unknown as {
+      ok?: boolean;
+      erro?: string;
+    } | null;
+    if (erroLiquidacao || !resultadoTipado?.ok) {
+      throw new Error(
+        erroLiquidacao?.message ??
+          resultadoTipado?.erro ??
+          "Não foi possível liquidar a cobrança no banco.",
+      );
     }
 
     return { status: "pago" as const };
