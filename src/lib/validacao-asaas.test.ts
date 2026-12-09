@@ -18,7 +18,7 @@ describe("validarCobrancaAsaasRecebida", () => {
   });
 
   it("aceita somente o status RECEIVED", () => {
-    const status = "RECEIVED";("aceita status %s", (status) => {
+    const status = "RECEIVED";
     expect(validarCobrancaAsaasRecebida({ ...cobrancaValida, status }, esperado).ok).toBe(true);
   });
 
