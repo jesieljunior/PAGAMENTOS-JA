@@ -2309,20 +2309,24 @@ export type Database = {
           chave_idempotencia: string;
           criado_em: string;
           evento: string;
+          erro: string | null;
           id: string;
           payload: Json;
           provedor: string;
           status: string;
+          tentativas: number;
         };
         Insert: {
           atualizado_em?: string;
           chave_idempotencia: string;
           criado_em?: string;
           evento: string;
+          erro?: string | null;
           id?: string;
           payload?: Json;
           provedor?: string;
           status?: string;
+          tentativas?: number;
         };
         Update: {
           atualizado_em?: string;
