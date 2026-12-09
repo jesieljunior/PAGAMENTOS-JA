@@ -252,10 +252,6 @@ BEGIN
     -- O movimento é a referência do líquido já liquidado. Não recalcular o
     -- valor com taxas mutáveis em reentregas de um pagamento concluído.
     v_valor_liquido := v_movimento.valor;
-    IF v_valor_liquido <= 0 THEN
-      RAISE EXCEPTION 'Cobrança sem valor líquido, mas existe crédito contábil; requer reconciliação.';
-    END IF;
-
     IF v_cobranca.tipo = 'aporte_agencia'
        AND (
          v_funding.status NOT IN (
@@ -277,12 +273,6 @@ BEGIN
          OR v_funding.referencia_parceiro IS DISTINCT FROM _parceiro_id
        ) THEN
       RAISE EXCEPTION 'Cobrança consta paga, mas o funding diverge; requer reconciliação.';
-    END IF;
-
-    IF v_tem_taxa_pendente THEN
-      UPDATE public.taxas_plataforma
-      SET status = 'cobrada', atualizado_em = now()
-      WHERE cobranca_id = _cobranca_id AND status = 'pendente';
     END IF;
 
     RETURN jsonb_build_object('ok', true, 'ja_liquidada', true, 'cobranca_id', _cobranca_id);
