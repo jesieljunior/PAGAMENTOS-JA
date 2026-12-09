@@ -83,6 +83,7 @@ export const criarCobranca = createServerFn({ method: "POST" })
         forma: data.forma,
         vencimento: data.vencimento,
         status: "rascunho",
+        provedor_pagamento: "asaas",
       })
       .select("id")
       .single();
