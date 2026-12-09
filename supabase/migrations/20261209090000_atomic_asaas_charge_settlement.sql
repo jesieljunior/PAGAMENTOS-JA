@@ -99,6 +99,10 @@ BEGIN
     RAISE EXCEPTION 'Identificador, referência do Asaas e valor positivo são obrigatórios.';
   END IF;
 
+  IF _valor <> round(_valor, 2) THEN
+    RAISE EXCEPTION 'Valor recebido deve possuir precisão máxima de duas casas decimais.';
+  END IF;
+
   SELECT id, empresa_id, tipo, descricao, valor, status,
          parceiro_cobranca_id, pago_em
     INTO v_cobranca
@@ -293,6 +297,10 @@ BEGIN
 
   IF _valor IS NULL OR _valor <= 0 THEN
     RAISE EXCEPTION 'Valor confirmado pelo provedor é obrigatório.';
+  END IF;
+
+  IF _valor <> round(_valor, 2) THEN
+    RAISE EXCEPTION 'Valor confirmado deve possuir precisão máxima de duas casas decimais.';
   END IF;
 
   SELECT id, empresa_id, assinatura_id, plano_id, status, total, referencia_provedor
