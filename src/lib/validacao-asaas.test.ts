@@ -55,3 +55,16 @@ describe("validarCobrancaAsaasRecebida", () => {
     );
   });
 });
+
+describe("comparação monetária em centavos", () => {
+  it("aceita valores com precisão de centavos apesar de ruído de ponto flutuante", () => {
+    expect(valoresMonetariosIguaisEmCentavos(0.29, 0.29)).toBe(true);
+    expect(valoresMonetariosIguaisEmCentavos(125.5, 125.50)).toBe(true);
+  });
+
+  it("rejeita frações de centavo e valores inválidos", () => {
+    expect(valoresMonetariosIguaisEmCentavos(10.001, 10)).toBe(false);
+    expect(valoresMonetariosIguaisEmCentavos(0, 0)).toBe(false);
+    expect(valoresMonetariosIguaisEmCentavos(Number.NaN, 10)).toBe(false);
+  });
+});
