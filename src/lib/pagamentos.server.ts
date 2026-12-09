@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 /**
  * Núcleo do Pix de saída ao freelancer sem taxa percentual da Já.
  * Recebe o cliente Supabase de fora para servir tanto a agência (RLS do
@@ -159,6 +161,26 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
       travaAdquirida = true;
     }
 
+    const referenciaTransferencia = `${pagamento.id}:${randomUUID()}`;
+    const { data: referenciaAtualizada, error: erroReferencia } = await supabase
+      .from("pagamentos")
+      .update({
+        referencia_transferencia_ativa: referenciaTransferencia,
+        parceiro_transferencia_id: null,
+        txid_parceiro: null,
+        erro: null,
+      })
+      .eq("id", pagamento.id)
+      .eq("status", "processando")
+      .select("id")
+      .maybeSingle();
+
+    if (erroReferencia || !referenciaAtualizada) {
+      throw new Error(
+        erroReferencia?.message ?? "Não foi possível registrar a referência desta tentativa Pix.",
+      );
+    }
+
     const { transferirPix, AsaasError } = await import("./asaas.server");
     tentativaTransferenciaIniciada = true;
     let transferencia: import("./asaas.server").TransferenciaAsaas;
@@ -167,7 +189,7 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
         valor,
         chavePix,
         descricao: `Já — ${freelancer?.nome ?? "freelancer"} · ${evento?.nome ?? "evento"}`,
-        referenciaExterna: pagamento.id,
+        referenciaExterna: referenciaTransferencia,
       });
       transferenciaCriada = true;
     } catch (erroParceiro) {
