@@ -301,16 +301,5 @@ export async function transferirPix(dados: {
     },
   });
 
-  if (
-    transferencia.status === "FAILED" ||
-    transferencia.status === "CANCELLED" ||
-    transferencia.failReason
-  ) {
-    throw new AsaasError(
-      `Pix recusado pelo parceiro: ${transferencia.failReason || "Falha na transferência"}`,
-      400,
-    );
-  }
-
   return transferencia;
 }
