@@ -747,6 +747,10 @@ BEGIN
 
   -- Status inválido é erro explícito; nunca rebaixa silenciosamente para pendente.
   BEGIN
+    IF _status_final NOT IN ('executado', 'processando', 'aguardando_aprovacao') THEN
+      RAISE EXCEPTION 'Status final não permitido para efetivação de débito Pix: %.', _status_final;
+    END IF;
+
     v_status_enum := _status_final::public.status_pagamento;
   EXCEPTION WHEN invalid_text_representation THEN
     RAISE EXCEPTION 'Status final inválido para pagamento: %', _status_final;
