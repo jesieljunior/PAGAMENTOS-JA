@@ -327,7 +327,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
           // serializa a cobrança e efetiva razão, funding e taxa numa RPC única.
           if (PAGAS.has(evento) && corpo.payment?.id) {
             const parceiroId = corpo.payment.id;
-            const { data: cobranca, error: erroBuscaCobranca } = await supabaseAdmin
+            const { data: cobrancaPorParceiro, error: erroBuscaCobranca } = await supabaseAdmin
               .from("cobrancas")
               .select("id, empresa_id, valor, status, descricao, parceiro_cobranca_id")
               .eq("parceiro_cobranca_id", parceiroId)
@@ -335,6 +335,26 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
 
             if (erroBuscaCobranca) {
               throw new Error(`Falha ao localizar cobrança local: ${erroBuscaCobranca.message}`);
+            }
+
+            let cobranca = cobrancaPorParceiro;
+            if (!cobranca && corpo.payment.externalReference) {
+              // O webhook pode chegar antes de persistirmos o ID do Asaas na
+              // cobrança local. A referência externa permite localizar a linha
+              // criada antes da chamada remota; a RPC fará o vínculo atômico.
+              const { data: cobrancaPorReferencia, error: erroBuscaPorReferencia } =
+                await supabaseAdmin
+                  .from("cobrancas")
+                  .select("id, empresa_id, valor, status, descricao, parceiro_cobranca_id")
+                  .eq("id", corpo.payment.externalReference)
+                  .maybeSingle();
+
+              if (erroBuscaPorReferencia) {
+                throw new Error(
+                  `Falha ao localizar cobrança pela referência externa: ${erroBuscaPorReferencia.message}`,
+                );
+              }
+              cobranca = cobrancaPorReferencia;
             }
 
             if (cobranca) {
