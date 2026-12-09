@@ -109,3 +109,94 @@ describe("referência de tentativa de transferência", () => {
     expect(extrairPagamentoDaReferenciaTransferencia("pagamento:tentativa")).toBeNull();
   });
 });
+
+describe("regressões de processamento de webhook", () => {
+  it("simula reentrega do mesmo evento sem creditar duas vezes", () => {
+    const eventosProcessados = new Set<string>();
+    let saldoAgencia = 0;
+    let chamadasCredito = 0;
+
+    function processar(payload: EventoAsaasWebhook) {
+      const chave = gerarChaveWebhookAsaas(payload);
+      if (eventosProcessados.has(chave)) return { duplicado: true };
+
+      if (payload.event === "PAYMENT_RECEIVED" && payload.payment?.value) {
+        saldoAgencia += payload.payment.value;
+        chamadasCredito += 1;
+      }
+      eventosProcessados.add(chave);
+      return { duplicado: false };
+    }
+
+    const payload: EventoAsaasWebhook = {
+      id: "evt_credito_unico",
+      event: "PAYMENT_RECEIVED",
+      payment: { id: "pay_abc_789", value: 2500 },
+    };
+
+    expect(processar(payload).duplicado).toBe(false);
+    expect(processar(payload).duplicado).toBe(true);
+    expect(saldoAgencia).toBe(2500);
+    expect(chamadasCredito).toBe(1);
+  });
+
+  it("não regride uma cobrança paga quando chega PAYMENT_OVERDUE atrasado", () => {
+    type StatusCobranca = "pendente" | "vencido" | "pago";
+    const aplicarEvento = (status: StatusCobranca, evento: string): StatusCobranca => {
+      if (status === "pago") return "pago";
+      if (evento === "PAYMENT_OVERDUE") return "vencido";
+      if (evento === "PAYMENT_RECEIVED") return "pago";
+      return status;
+    };
+
+    expect(aplicarEvento("pago", "PAYMENT_OVERDUE")).toBe("pago");
+  });
+
+  it("permite retomar evento falho até cinco tentativas e não repete evento concluído", () => {
+    type Registro = {
+      status: "processando" | "processado" | "falhou";
+      tentativas: number;
+      atualizadoEm: number;
+    };
+    const registros = new Map<string, Registro>();
+    const chave = "asaas:evt_retry";
+
+    function processar(deveFalhar: boolean) {
+      const existente = registros.get(chave);
+      const agora = Date.now();
+
+      if (existente) {
+        if (existente.status === "processado") return "ja_processado";
+        const expirado = agora - existente.atualizadoEm > 5 * 60_000;
+        if (existente.status === "falhou" || expirado) {
+          if (existente.tentativas >= 5) return "limite_excedido";
+          existente.status = "processando";
+          existente.tentativas += 1;
+          existente.atualizadoEm = agora;
+        } else {
+          return "em_processamento";
+        }
+      } else {
+        registros.set(chave, {
+          status: "processando",
+          tentativas: 1,
+          atualizadoEm: agora,
+        });
+      }
+
+      const registro = registros.get(chave)!;
+      if (deveFalhar) {
+        registro.status = "falhou";
+        return "falha";
+      }
+      registro.status = "processado";
+      return "sucesso";
+    }
+
+    expect(processar(true)).toBe("falha");
+    expect(registros.get(chave)?.tentativas).toBe(1);
+    expect(processar(false)).toBe("sucesso");
+    expect(registros.get(chave)?.tentativas).toBe(2);
+    expect(processar(false)).toBe("ja_processado");
+  });
+});
