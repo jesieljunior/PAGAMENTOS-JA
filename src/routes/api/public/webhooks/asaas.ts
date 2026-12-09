@@ -439,7 +439,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               } else {
                 const { data: cobrancaPorParceiro, error: erroBuscaCobranca } = await supabaseAdmin
                   .from("cobrancas")
-                  .select("id, parceiro_cobranca_id")
+                  .select("id, parceiro_cobranca_id, provedor_pagamento")
                   .eq("parceiro_cobranca_id", corpo.payment.id)
                   .maybeSingle();
                 if (erroBuscaCobranca) {
@@ -452,7 +452,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                   const { data: cobrancaPorReferencia, error: erroBuscaPorReferencia } =
                     await supabaseAdmin
                       .from("cobrancas")
-                      .select("id, parceiro_cobranca_id")
+                      .select("id, parceiro_cobranca_id, provedor_pagamento")
                       .eq("id", cobrancaOficial.externalReference)
                       .maybeSingle();
                   if (erroBuscaPorReferencia) {
@@ -465,7 +465,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
 
                 const { data: faturaPorParceiro, error: erroBuscaFatura } = await supabaseAdmin
                   .from("faturas_plataforma")
-                  .select("id, referencia_provedor")
+                  .select("id, referencia_provedor, provedor")
                   .eq("referencia_provedor", corpo.payment.id)
                   .maybeSingle();
                 if (erroBuscaFatura) {
@@ -478,7 +478,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                   const { data: faturaPorReferencia, error: erroBuscaPorReferencia } =
                     await supabaseAdmin
                       .from("faturas_plataforma")
-                      .select("id, referencia_provedor")
+                      .select("id, referencia_provedor, provedor")
                       .eq("id", cobrancaOficial.externalReference)
                       .maybeSingle();
                   if (erroBuscaPorReferencia) {
@@ -493,6 +493,15 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                   throw new Error(
                     "Referência externa da cobrança está ambígua entre cobrança e fatura local.",
                   );
+                }
+
+                if (
+                  (cobrancaLocal &&
+                    cobrancaLocal.provedor_pagamento &&
+                    cobrancaLocal.provedor_pagamento !== "asaas") ||
+                  (faturaLocal && faturaLocal.provedor && faturaLocal.provedor !== "asaas")
+                ) {
+                  throw new Error("Registro local já está vinculado a outro provedor de pagamento.");
                 }
 
                 if (
