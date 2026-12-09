@@ -28,12 +28,15 @@ describe("validarCobrancaAsaasRecebida", () => {
   });
 
   it("rejeita identificador e referência externa divergentes ou ausentes", () => {
-    expect(validarCobrancaAsaasRecebida({ ...cobrancaValida, id: "pay_other" }, esperado).ok).toBe(false);
+    expect(
+      validarCobrancaAsaasRecebida({ ...cobrancaValida, id: "pay_other" }, esperado).ok,
+    ).toBe(false);
     expect(
       validarCobrancaAsaasRecebida({ ...cobrancaValida, externalReference: "other" }, esperado).ok,
     ).toBe(false);
     expect(
-      validarCobrancaAsaasRecebida({ ...cobrancaValida, externalReference: undefined }, esperado).ok,
+      validarCobrancaAsaasRecebida({ ...cobrancaValida, externalReference: undefined }, esperado)
+        .ok,
     ).toBe(false);
   });
 
@@ -47,8 +50,8 @@ describe("validarCobrancaAsaasRecebida", () => {
     expect(
       validarCobrancaAsaasRecebida({ ...cobrancaValida, value: 150.5000000001 }, esperado).ok,
     ).toBe(true);
-    expect(
-      validarCobrancaAsaasRecebida({ ...cobrancaValida, value: 150.51 }, esperado).ok,
-    ).toBe(false);
+    expect(validarCobrancaAsaasRecebida({ ...cobrancaValida, value: 150.51 }, esperado).ok).toBe(
+      false,
+    );
   });
 });
