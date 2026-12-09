@@ -41,12 +41,37 @@ export function tokenWebhookAsaasConfiguracaoValida(esperado: string | undefined
     return false;
   }
 
-  for (let i = 0; i <= esperado.length - 5; i += 1) {
-    const trecho = esperado.slice(i, i + 5);
+  const tokenNormalizado = esperado.toLowerCase();
+  const sequenciasTeclado = [
+    "qwer",
+    "wert",
+    "erty",
+    "asdf",
+    "sdfg",
+    "dfgh",
+    "zxcv",
+    "xcvb",
+    "cvbn",
+    "poiu",
+    "oiuy",
+    "iuyt",
+    "lkjh",
+    "kjhg",
+    "jhgf",
+    "mnbv",
+    "nbvc",
+    "bvcx",
+  ];
+  if (sequenciasTeclado.some((sequencia) => tokenNormalizado.includes(sequencia))) {
+    return false;
+  }
+
+  for (let i = 0; i <= esperado.length - 4; i += 1) {
+    const trecho = esperado.slice(i, i + 4);
     const caracteres = [...trecho];
     const codigos = caracteres.map((caractere) => caractere.toLowerCase().charCodeAt(0));
-    const sequenciaNumerica = /^\d{5}$/.test(trecho);
-    const sequenciaAlfabetica = /^[a-z]{5}$/i.test(trecho);
+    const sequenciaNumerica = /^\d{4}$/.test(trecho);
+    const sequenciaAlfabetica = /^[a-z]{4}$/i.test(trecho);
     if (!sequenciaNumerica && !sequenciaAlfabetica) continue;
 
     const crescente = codigos.every(
