@@ -9,6 +9,7 @@ import { z } from "zod";
 
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { requireOrganizationContext } from "@/lib/autorizacao.server";
+import { validarCobrancaAsaasRecebida } from "@/lib/validacao-asaas";
 
 const cobrancaSchema = z.object({
   clienteId: z.string().uuid(),
@@ -82,6 +83,7 @@ export const criarCobranca = createServerFn({ method: "POST" })
         forma: data.forma,
         vencimento: data.vencimento,
         status: "rascunho",
+        provedor_pagamento: "asaas",
       })
       .select("id")
       .single();
@@ -98,10 +100,15 @@ export const criarCobranca = createServerFn({ method: "POST" })
         referenciaExterna: cliente.id,
       });
 
-      await supabase
+      const { error: erroVincularCliente } = await supabase
         .from("clientes")
         .update({ parceiro_cliente_id: clienteAsaasId })
         .eq("id", cliente.id);
+      if (erroVincularCliente) {
+        throw new Error(
+          `Cliente Asaas criado, mas não foi possível persistir o vínculo local: ${erroVincularCliente.message}`,
+        );
+      }
 
       const cobranca = await criarCobrancaAsaas({
         clienteAsaasId,
@@ -112,22 +119,112 @@ export const criarCobranca = createServerFn({ method: "POST" })
         referenciaExterna: registro.id,
       });
 
-      const pix = data.forma === "pix" ? await obterPixCopiaCola(cobranca.id) : null;
+      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+      const { data: cobrancaLocalAtual, error: erroBuscarCobrancaLocal } = await supabaseAdmin
+        .from("cobrancas")
+        .select("id, status, parceiro_cobranca_id, link_pagamento")
+        .eq("id", registro.id)
+        .maybeSingle();
 
-      await supabase
+      if (erroBuscarCobrancaLocal || !cobrancaLocalAtual) {
+        throw new Error(
+          erroBuscarCobrancaLocal?.message ??
+            "Cobrança local não encontrada após criação no Asaas. Requer reconciliação.",
+        );
+      }
+      if (
+        cobrancaLocalAtual.parceiro_cobranca_id &&
+        cobrancaLocalAtual.parceiro_cobranca_id !== cobranca.id
+      ) {
+        throw new Error(
+          "Cobrança local já está vinculada a outro pagamento do Asaas; requer reconciliação.",
+        );
+      }
+
+      // O webhook pode liquidar antes de a resposta da criação ser persistida.
+      // O CAS preserva o estado terminal e não permite regredir uma cobrança paga.
+      const statusPersistido =
+        cobrancaLocalAtual.status === "rascunho"
+          ? "aguardando_pagamento"
+          : cobrancaLocalAtual.status;
+      let atualizacaoCobranca = supabaseAdmin
         .from("cobrancas")
         .update({
-          status: "aguardando_pagamento",
+          status: statusPersistido,
+          provedor_pagamento: "asaas",
           parceiro_cobranca_id: cobranca.id,
-          link_pagamento: cobranca.invoiceUrl ?? cobranca.bankSlipUrl ?? null,
-          pix_copia_cola: pix,
+          link_pagamento:
+            cobranca.invoiceUrl ?? cobranca.bankSlipUrl ?? cobrancaLocalAtual.link_pagamento,
         })
-        .eq("id", registro.id);
+        .eq("id", registro.id)
+        .eq("status", cobrancaLocalAtual.status);
+
+      if (cobrancaLocalAtual.parceiro_cobranca_id) {
+        atualizacaoCobranca = atualizacaoCobranca.eq(
+          "parceiro_cobranca_id",
+          cobrancaLocalAtual.parceiro_cobranca_id,
+        );
+      } else {
+        atualizacaoCobranca = atualizacaoCobranca.is("parceiro_cobranca_id", null);
+      }
+
+      const { data: cobrancaAtualizada, error: erroAtualizarCobranca } =
+        await atualizacaoCobranca
+          .select("id")
+          .maybeSingle();
+      if (erroAtualizarCobranca) {
+        throw new Error(
+          `Cobrança criada no Asaas (${cobranca.id}), mas o vínculo local falhou: ${erroAtualizarCobranca.message}`,
+        );
+      }
+
+      if (!cobrancaAtualizada) {
+        const { data: estadoConcorrente, error: erroEstadoConcorrente } = await supabaseAdmin
+          .from("cobrancas")
+          .select("status, parceiro_cobranca_id")
+          .eq("id", registro.id)
+          .maybeSingle();
+
+        if (
+          erroEstadoConcorrente ||
+          !estadoConcorrente ||
+          estadoConcorrente.parceiro_cobranca_id !== cobranca.id
+        ) {
+          throw new Error(
+            "Cobrança criada no Asaas, mas outra atualização alterou o vínculo local. " +
+              "Não crie outra cobrança; solicite reconciliação.",
+          );
+        }
+      }
+
+      const pix = data.forma === "pix" ? await obterPixCopiaCola(cobranca.id) : null;
+      if (pix) {
+        const { error: erroSalvarPix } = await supabaseAdmin
+          .from("cobrancas")
+          .update({ pix_copia_cola: pix })
+          .eq("id", registro.id)
+          .eq("parceiro_cobranca_id", cobranca.id);
+        if (erroSalvarPix) {
+          console.error(
+            "[financeiro] Cobrança vinculada, mas não foi possível persistir o QR Pix:",
+            erroSalvarPix,
+          );
+        }
+      }
 
       return { id: registro.id, link: cobranca.invoiceUrl ?? null, pix };
     } catch (e) {
       const mensagem = e instanceof Error ? e.message : "Falha no parceiro de pagamento.";
-      await supabase.from("cobrancas").update({ erro: mensagem }).eq("id", registro.id);
+      const { error: erroPersistirFalha } = await supabase
+        .from("cobrancas")
+        .update({ erro: mensagem })
+        .eq("id", registro.id);
+      if (erroPersistirFalha) {
+        console.error(
+          "[financeiro] Não foi possível persistir a falha da cobrança:",
+          erroPersistirFalha,
+        );
+      }
       throw new Error(mensagem);
     }
   });
@@ -142,62 +239,56 @@ export const sincronizarCobranca = createServerFn({ method: "POST" })
     const { exigirCapacidade } = await import("./autorizacao.server");
     await exigirCapacidade(supabase, userId, "financeiro.gerenciar");
     const contextoEmpresa = requireOrganizationContext(context);
-    const { data: cobranca } = await supabase
+    const { data: cobranca, error: erroBuscaCobranca } = await supabase
       .from("cobrancas")
       .select("id, empresa_id, valor, status, parceiro_cobranca_id, descricao")
       .eq("id", data.id)
       .maybeSingle();
+    if (erroBuscaCobranca) {
+      throw new Error(`Falha ao consultar cobrança: ${erroBuscaCobranca.message}`);
+    }
     if (!cobranca) throw new Error("Cobrança não encontrada.");
     if (cobranca.empresa_id !== contextoEmpresa.empresaId) {
       throw new Error("Cobrança não pertence à sua agência.");
     }
-    if (cobranca.status === "pago") return { status: "pago" as const };
     if (!cobranca.parceiro_cobranca_id) throw new Error("Cobrança sem registro no parceiro.");
 
     const { obterCobrancaAsaas } = await import("./asaas.server");
     const remota = await obterCobrancaAsaas(cobranca.parceiro_cobranca_id);
-    const pago = ["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"].includes(remota.status);
+    const pago = remota.status === "RECEIVED";
     if (!pago) return { status: remota.status };
 
-    const { data: taxaPendente } = await supabase
-      .from("taxas_plataforma")
-      .select("id, valor")
-      .eq("cobranca_id", cobranca.id)
-      .eq("status", "pendente")
-      .maybeSingle();
-
-    const valorCredito = taxaPendente
-      ? Math.max(0, Number(cobranca.valor) - Number(taxaPendente.valor))
-      : Number(cobranca.valor);
-
-    await supabase
-      .from("cobrancas")
-      .update({ status: "pago", pago_em: new Date().toISOString() })
-      .eq("id", cobranca.id);
-
-    await supabase.from("movimentos_saldo").insert({
-      empresa_id: cobranca.empresa_id,
-      tipo: "credito",
-      valor: valorCredito,
-      descricao: `Cobrança paga — ${cobranca.descricao}`,
-      cobranca_id: cobranca.id,
+    const validacao = validarCobrancaAsaasRecebida(remota, {
+      id: cobranca.parceiro_cobranca_id,
+      externalReference: cobranca.id,
+      valor: Number(cobranca.valor),
     });
+    if (!validacao.ok) {
+      throw new Error(`Cobrança não pode ser creditada: ${validacao.motivo}`);
+    }
 
-    await supabase
-      .from("fundings")
-      .update({
-        status: "available",
-        valor_disponivel: valorCredito,
-        referencia_parceiro: cobranca.parceiro_cobranca_id,
-      })
-      .eq("cobranca_id", cobranca.id)
-      .eq("status", "pending");
+    // A RPC é restrita a service_role. A autorização e a propriedade da
+    // cobrança já foram verificadas acima com o cliente autenticado.
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: resultadoLiquidacao, error: erroLiquidacao } = await supabaseAdmin.rpc(
+      "liquidar_cobranca_asaas",
+      {
+        _cobranca_id: cobranca.id,
+        _parceiro_id: cobranca.parceiro_cobranca_id,
+        _valor: validacao.valorConfirmado,
+      },
+    );
 
-    if (taxaPendente) {
-      await supabase
-        .from("taxas_plataforma")
-        .update({ status: "cobrada" })
-        .eq("id", taxaPendente.id);
+    const resultadoTipado = resultadoLiquidacao as unknown as {
+      ok?: boolean;
+      erro?: string;
+    } | null;
+    if (erroLiquidacao || !resultadoTipado?.ok) {
+      throw new Error(
+        erroLiquidacao?.message ??
+          resultadoTipado?.erro ??
+          "Não foi possível liquidar a cobrança no banco.",
+      );
     }
 
     return { status: "pago" as const };

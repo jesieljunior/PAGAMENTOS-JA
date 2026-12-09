@@ -269,14 +269,24 @@ export function normalizarChavePix(chave: string): {
   return { chave: chaveFormatada, tipo };
 }
 
-export type TransferenciaAsaas = { id: string; status: string; failReason?: string };
+export type TransferenciaAsaas = {
+  id: string;
+  status: string;
+  value?: number;
+  externalReference?: string;
+  failReason?: string;
+};
+
+/** Consulta pontual do estado atual da transferência para conciliar eventos fora de ordem. */
+export async function obterTransferenciaAsaas(transferenciaId: string) {
+  return chamar<TransferenciaAsaas>(`/transfers/${encodeURIComponent(transferenciaId)}`);
+}
 
 export async function transferirPix(dados: {
   valor: number;
   chavePix: string;
   descricao: string;
   referenciaExterna: string;
-  chaveIdempotencia: string;
 }): Promise<TransferenciaAsaas> {
   const { chave: pixAddressKey, tipo: pixAddressKeyType } = normalizarChavePix(dados.chavePix);
   const transferencia = await chamar<TransferenciaAsaas>("/transfers", {
@@ -288,16 +298,8 @@ export async function transferirPix(dados: {
       pixAddressKeyType,
       description: dados.descricao,
       externalReference: dados.referenciaExterna,
-      idempotencyKey: dados.chaveIdempotencia,
     },
   });
-
-  if (transferencia.status === "FAILED" || transferencia.failReason) {
-    throw new AsaasError(
-      `Pix recusado pelo parceiro: ${transferencia.failReason || "Falha na transferência"}`,
-      400,
-    );
-  }
 
   return transferencia;
 }
