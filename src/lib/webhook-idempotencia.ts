@@ -98,7 +98,9 @@ export function validarTokenWebhookAsaas(
   const esperadoBytes = Buffer.from(esperado, "utf8");
   const recebidoBytes = Buffer.from(recebido, "utf8");
   const mesmoComprimento = esperadoBytes.length === recebidoBytes.length;
-  return mesmoComprimento && timingSafeEqual(esperadoBytes, recebidoBytes);
+  return (
+    mesmoComprimento && timingSafeEqual(esperadoBytes, recebidoBytes)
+  );
 }
 
 /** Extrai o pagamento de uma referência de tentativa; aceita o formato legado UUID. */
