@@ -246,17 +246,17 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
           }
 
           // 2. Confirmação de fatura SaaS da plataforma (Planos e Assinaturas Já)
+          let faturaPlataforma: {
+            id: string;
+            status: string;
+            total: number;
+            empresa_id: string;
+            referencia_provedor?: string | null;
+          } | null = null;
+
           if (PAGAS.has(evento) && (corpo.payment?.id || corpo.payment?.externalReference)) {
             const faturaIdRef = corpo.payment.externalReference;
             const parceiroId = corpo.payment.id;
-
-            let faturaPlataforma: {
-              id: string;
-              status: string;
-              total: number;
-              empresa_id: string;
-              referencia_provedor?: string | null;
-            } | null = null;
 
             if (faturaIdRef) {
               const { data: f, error: erroFaturaPorId } = await supabaseAdmin
@@ -277,6 +277,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 .from("faturas_plataforma")
                 .select("id, status, total, empresa_id, referencia_provedor")
                 .eq("referencia_provedor", parceiroId)
+                .eq("provedor", "asaas")
                 .maybeSingle();
               if (erroFaturaPorReferencia) {
                 throw new Error(
@@ -355,8 +356,9 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 }
               }
             }
+          }
 
-          if (!faturaPlataforma) {
+          if (PAGAS.has(evento) && !faturaPlataforma) {
             // 2.1 Liquidação atômica de cobrança de aporte/cliente.
             // A confirmação vem sempre da consulta oficial ao Asaas; o banco
             // serializa a cobrança e efetiva razão, funding e taxa numa RPC única.
@@ -424,8 +426,9 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 }
               }
             }
+          }
 
-            if (evento === "PAYMENT_OVERDUE" && corpo.payment?.id) {
+          if (evento === "PAYMENT_OVERDUE" && corpo.payment?.id) {
               // O rótulo do evento pode chegar fora de ordem. O estado atual da API
               // oficial prevalece; não regride um pagamento que já foi recebido.
               const { obterCobrancaAsaas } = await import("@/lib/asaas.server");
@@ -563,8 +566,6 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 }
               }
             }
-
-          }
 
           // 3. Transferências Pix: concilia o estado atual na API oficial.
           // O evento pode chegar fora de ordem; o estado consultado prevalece
