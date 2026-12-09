@@ -249,37 +249,44 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               if (f) faturaPlataforma = f;
             }
 
-            // Tratamento de pagamentos duplicados para a mesma fatura
+            // Tratamento de pagamentos duplicados/inconsistentes para a mesma fatura.
+            // Não retornar daqui: o evento ainda precisa ser marcado como processado.
             if (
               faturaPlataforma &&
               (faturaPlataforma.status === "pago" || faturaPlataforma.status === "paga")
             ) {
-              if (
-                faturaPlataforma.referencia_provedor &&
-                parceiroId &&
-                faturaPlataforma.referencia_provedor !== parceiroId
-              ) {
-                console.warn(
-                  `[webhook asaas] ALERTA: Cobrança duplicada detectada para a fatura ${faturaPlataforma.id}. Original: ${faturaPlataforma.referencia_provedor}, Nova: ${parceiroId}`,
-                );
-                await supabaseAdmin.from("logs_auditoria").insert({
-                  empresa_id: faturaPlataforma.empresa_id,
-                  ator_id: "00000000-0000-0000-0000-000000000000",
-                  ator_contexto: "sistema",
-                  acao: "fatura_plataforma_pagamento_duplicado_alerta",
-                  recurso_tipo: "fatura_plataforma",
-                  recurso_id: faturaPlataforma.id,
-                  resultado: "alerta",
-                  detalhes: {
-                    fatura_id: faturaPlataforma.id,
-                    cobranca_original_id: faturaPlataforma.referencia_provedor,
-                    cobranca_duplicada_id: parceiroId,
-                    valor_recebido: corpo.payment?.value,
-                    evento,
-                  },
-                });
+              if (!parceiroId) {
+                throw new Error("Webhook de fatura já paga sem identificador da cobrança no Asaas.");
               }
-              return new Response("ok", { status: 200 });
+
+              if (faturaPlataforma.referencia_provedor !== parceiroId) {
+                console.warn(
+                  `[webhook asaas] ALERTA: cobrança duplicada ou referência ausente para a fatura ${faturaPlataforma.id}. Original: ${faturaPlataforma.referencia_provedor ?? "ausente"}, Nova: ${parceiroId}`,
+                );
+                const { error: erroAuditoria } = await supabaseAdmin
+                  .from("logs_auditoria")
+                  .insert({
+                    empresa_id: faturaPlataforma.empresa_id,
+                    ator_id: "00000000-0000-0000-0000-000000000000",
+                    ator_contexto: "sistema",
+                    acao: "fatura_plataforma_pagamento_duplicado_alerta",
+                    recurso_tipo: "fatura_plataforma",
+                    recurso_id: faturaPlataforma.id,
+                    resultado: "alerta",
+                    detalhes: {
+                      fatura_id: faturaPlataforma.id,
+                      cobranca_original_id: faturaPlataforma.referencia_provedor,
+                      cobranca_duplicada_id: parceiroId,
+                      valor_recebido: corpo.payment?.value,
+                      evento,
+                    },
+                  });
+                if (erroAuditoria) {
+                  throw new Error(
+                    `Falha ao registrar alerta de cobrança SaaS duplicada: ${erroAuditoria.message}`,
+                  );
+                }
+              }
             }
 
             if (
