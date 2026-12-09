@@ -648,7 +648,7 @@ BEGIN
 
   -- Bloqueio pessimista de linha (FOR UPDATE)
   SELECT id, valor, status, fechamento_id, chave_idempotencia,
-         parceiro_transferencia_id, txid_parceiro
+         parceiro_transferencia_id, txid_parceiro, referencia_transferencia_ativa
   INTO v_pagamento
   FROM public.pagamentos
   WHERE id = _pagamento_id
@@ -664,6 +664,14 @@ BEGIN
 
   IF v_pagamento.status = 'processando' THEN
     RETURN jsonb_build_object('ok', false, 'erro', 'Pagamento já está sendo processado.');
+  END IF;
+
+  IF v_pagamento.status = 'falhou'
+     AND v_pagamento.referencia_transferencia_ativa IS NULL THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'erro', 'Pagamento legado sem referência de tentativa Asaas. Reconcilie antes de reenviar.'
+    );
   END IF;
 
   IF v_pagamento.status NOT IN ('pendente', 'agendado', 'falhou') THEN
