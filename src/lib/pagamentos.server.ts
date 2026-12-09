@@ -358,12 +358,18 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
         !e.message.includes("does not exist")
       ) {
         console.error("[pagamentos] Erro crítico na liquidação transacional atômica:", e);
-        await supabase
+        const { error: erroRegistroCritico } = await supabaseAdmin
           .from("pagamentos")
           .update({
             erro: `Atenção crítica: Transferência criada no parceiro (${transferenciaAtual.id}), mas falhou na liquidação contábil transacional: ${e.message}`,
           })
           .eq("id", pagamento.id);
+        if (erroRegistroCritico) {
+          console.error(
+            "[pagamentos] Não foi possível persistir o alerta da falha contábil:",
+            erroRegistroCritico,
+          );
+        }
         throw e;
       }
     }
@@ -377,7 +383,7 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
 
     return {
       ok: statusEfetivo !== "falhou" && statusEfetivo !== "estornado",
-      txid: transferencia.id as string,
+      txid: transferenciaAtual.id,
       status: statusEfetivo,
       taxa: 0,
     };
