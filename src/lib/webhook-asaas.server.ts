@@ -14,9 +14,11 @@
 
 import { createHash, timingSafeEqual } from "node:crypto";
 
-import type { TransferenciaAsaas } from "@/lib/asaas.server";
+import type { CobrancaOficialAsaas, TransferenciaAsaas } from "@/lib/asaas.server";
 import { centavosParaReais, parseParaCentavos } from "@/lib/moeda";
 import { gerarChaveWebhookAsaas, type EventoAsaasWebhook } from "@/lib/webhook-idempotencia";
+
+export type { CobrancaOficialAsaas };
 
 const PAGAS = new Set(["PAYMENT_RECEIVED", "PAYMENT_CONFIRMED", "PAYMENT_RECEIVED_IN_CASH"]);
 const STATUS_COBRANCA_PAGA_ASAAS = new Set(["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"]);
@@ -36,15 +38,6 @@ const MOTIVOS_REJEICAO_AUDITADA = new Set([
   "cobranca_cancelada",
   "taxa_superior_cobranca",
 ]);
-
-export type CobrancaOficialAsaas = {
-  id: string;
-  status: string;
-  paymentDate?: string;
-  value?: number;
-  externalReference?: string;
-  invoiceUrl?: string;
-};
 
 export interface WebhookAsaasDeps {
   supabaseAdmin: any;
@@ -131,25 +124,60 @@ async function registrarDivergenciaPersistente(
     txidParaPreservar?: string | null;
   },
 ): Promise<void> {
-  const { error: errDiv } = await supabaseAdmin.rpc("registrar_divergencia_financeira", {
-    _tipo_inconsistencia: dados.tipoInconsistencia,
-    _recurso_tipo: dados.recursoTipo,
-    _recurso_id: dados.recursoId,
-    _detalhes: dados.detalhes,
-    _empresa_id: dados.empresaId ?? null,
-    _acao_auditoria: dados.acaoAuditoria ?? null,
-  });
+  const { data: resDiv, error: errDiv } = await supabaseAdmin.rpc(
+    "registrar_divergencia_financeira",
+    {
+      _tipo_inconsistencia: dados.tipoInconsistencia,
+      _recurso_tipo: dados.recursoTipo,
+      _recurso_id: dados.recursoId,
+      _detalhes: dados.detalhes,
+      _empresa_id: dados.empresaId ?? null,
+      _acao_auditoria: dados.acaoAuditoria ?? null,
+    },
+  );
   exigirSemErro(errDiv, `registrar_divergencia_financeira(${dados.tipoInconsistencia})`);
+  if (!resDiv || typeof resDiv !== "object" || (resDiv as { ok?: boolean }).ok !== true) {
+    throw new Error(
+      `[webhook asaas] registrar_divergencia_financeira(${dados.tipoInconsistencia}) não confirmou persistência.`,
+    );
+  }
 
   if (dados.pagamentoIdParaProteger) {
-    const { error: errRec } = await supabaseAdmin.rpc("marcar_pagamento_reconciliacao_pendente", {
-      _pagamento_id: dados.pagamentoIdParaProteger,
-      _motivo:
-        dados.motivoProtecao ??
-        `Divergência detectada no webhook Asaas (${dados.tipoInconsistencia}); requer revisão manual.`,
-      _txid: dados.txidParaPreservar ?? null,
-    });
+    const { data: resRec, error: errRec } = await supabaseAdmin.rpc(
+      "marcar_pagamento_reconciliacao_pendente",
+      {
+        _pagamento_id: dados.pagamentoIdParaProteger,
+        _motivo:
+          dados.motivoProtecao ??
+          `Divergência detectada no webhook Asaas (${dados.tipoInconsistencia}); requer revisão manual.`,
+        _txid: dados.txidParaPreservar ?? null,
+      },
+    );
     exigirSemErro(errRec, "marcar_pagamento_reconciliacao_pendente (divergência webhook)");
+
+    const resultadoRec = resRec as {
+      ok?: boolean;
+      conflito_txid?: boolean;
+      motivo?: string;
+      erro?: string;
+    } | null;
+    if (
+      resultadoRec &&
+      (resultadoRec.conflito_txid === true || resultadoRec.motivo === "txid_divergente")
+    ) {
+      // PostgreSQL preservou o TXID original, manteve a reserva ativa e auditou o conflito
+      console.warn(
+        `[webhook asaas] Conflito de TXID protegido pelo banco para pagamento ${dados.pagamentoIdParaProteger}:`,
+        resultadoRec,
+      );
+      return;
+    }
+    if (!resultadoRec || resultadoRec.ok !== true) {
+      throw new Error(
+        resultadoRec?.erro ??
+          "[webhook asaas] Falha ao proteger pagamento em reconciliacao_pendente.",
+      );
+    }
   }
 }
 
@@ -331,6 +359,8 @@ export async function processarWebhookAsaasRequest(
         const cobrancaOficial = await consultarCobrancaOficial(parceiroId);
 
         let cobrancaConfirmada = true;
+        const refOficialFatura = (cobrancaOficial.externalReference ?? "").trim();
+
         if (cobrancaOficial.id.trim() !== parceiroId) {
           const motivo = `ID da cobrança retornado pelo Asaas (${cobrancaOficial.id}) diverge do consultado (${parceiroId}).`;
           await registrarDivergenciaPersistente(supabaseAdmin, {
@@ -348,24 +378,21 @@ export async function processarWebhookAsaasRequest(
           cobrancaConfirmada = false;
         } else if (!STATUS_COBRANCA_PAGA_ASAAS.has(cobrancaOficial.status)) {
           cobrancaConfirmada = false;
-        } else {
-          const refOficialFatura = (cobrancaOficial.externalReference ?? "").trim();
-          if (!refOficialFatura || refOficialFatura !== faturaPlataforma.id) {
-            const motivo = `Referência externa da fatura ${faturaPlataforma.id} ausente ou divergente (${refOficialFatura || "ausente"}).`;
-            await registrarAlertaAuditoria(supabaseAdmin, {
-              empresaId: faturaPlataforma.empresa_id,
-              acao: "fatura_plataforma_referencia_divergente_alerta",
-              recursoTipo: "fatura_plataforma",
-              recursoId: faturaPlataforma.id,
-              detalhes: {
-                parceiro_id: parceiroId,
-                referencia_esperada: faturaPlataforma.id,
-                referencia_recebida: cobrancaOficial.externalReference ?? null,
-              },
-            });
-            motivoRevisaoManual = motivo;
-            cobrancaConfirmada = false;
-          }
+        } else if (!refOficialFatura || refOficialFatura !== faturaPlataforma.id) {
+          const motivo = `Referência externa da fatura ${faturaPlataforma.id} ausente ou divergente (${refOficialFatura || "ausente"}).`;
+          await registrarAlertaAuditoria(supabaseAdmin, {
+            empresaId: faturaPlataforma.empresa_id,
+            acao: "fatura_plataforma_referencia_divergente_alerta",
+            recursoTipo: "fatura_plataforma",
+            recursoId: faturaPlataforma.id,
+            detalhes: {
+              parceiro_id: parceiroId,
+              referencia_esperada: faturaPlataforma.id,
+              referencia_recebida: cobrancaOficial.externalReference ?? null,
+            },
+          });
+          motivoRevisaoManual = motivo;
+          cobrancaConfirmada = false;
         }
 
         if (cobrancaConfirmada) {
@@ -385,6 +412,7 @@ export async function processarWebhookAsaasRequest(
               _fatura_id: faturaPlataforma.id,
               _parceiro_id: parceiroId,
               _valor: centavosParaReais(valorOficialCentavos),
+              _referencia_externa: refOficialFatura,
             },
           );
 
@@ -407,11 +435,27 @@ export async function processarWebhookAsaasRequest(
             } else {
               throw new Error(msg);
             }
-          } else if (!resRpc || !(resRpc as { ok?: boolean }).ok) {
-            throw new Error(
-              (resRpc as { erro?: string } | null)?.erro ??
-                "RPC liquidar_fatura_plataforma_asaas recusou a liquidação.",
-            );
+          } else {
+            const resultadoFatura = resRpc as {
+              ok?: boolean;
+              motivo?: string;
+              erro?: string;
+            } | null;
+            if (!resultadoFatura?.ok) {
+              if (
+                resultadoFatura?.motivo &&
+                MOTIVOS_REJEICAO_AUDITADA.has(resultadoFatura.motivo)
+              ) {
+                motivoRevisaoManual =
+                  resultadoFatura.erro ??
+                  `Liquidação de fatura SaaS bloqueada (${resultadoFatura.motivo}).`;
+              } else {
+                throw new Error(
+                  resultadoFatura?.erro ??
+                    "RPC liquidar_fatura_plataforma_asaas recusou a liquidação.",
+                );
+              }
+            }
           }
         }
       }

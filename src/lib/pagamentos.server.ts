@@ -25,6 +25,21 @@ import {
 import type { StatusPagamento } from "@/lib/dominio";
 import { parseParaCentavos } from "@/lib/moeda";
 
+/**
+ * Erro explícito disparado quando a persistência obrigatória da auditoria financeira falha.
+ * Jamais deve liberar reserva financeira, consolidar pagamento ou disparar novo Pix.
+ */
+export class ErroAuditoriaFinanceira extends Error {
+  constructor(
+    message: string,
+    readonly tipoInconsistencia: string,
+    readonly pagamentoId: string,
+  ) {
+    super(message);
+    this.name = "ErroAuditoriaFinanceira";
+  }
+}
+
 const STATUS_TERMINAIS_BLOQUEIO_ENVIO = new Set<string>([
   "executado",
   "processando",
@@ -98,13 +113,42 @@ async function exigirCadastroFiscalValidado(supabase: any, empresaId: string) {
     throw new Error("Pix bloqueado: complete e aguarde a validação fiscal da agência.");
 }
 
-function classificarStatusTransferenciaAsaas(transferencia: TransferenciaAsaas): {
-  categoria: "ativa_ou_concluida" | "falha_ou_cancelada" | "estornada";
-  statusFinal: "executado" | "processando" | "aguardando_aprovacao" | "falhou" | "estornado";
-  statusOficial: string;
-  executadoEm: string | null;
-  erroMsg: string | null;
-} {
+const STATUS_PROCESSANDO_ASAAS = new Set([
+  "PENDING",
+  "BANK_PROCESSING",
+  "IN_PROCESSING",
+  "SCHEDULED",
+]);
+
+function classificarStatusTransferenciaAsaas(transferencia: TransferenciaAsaas):
+  | {
+      categoria: "ativa_ou_concluida";
+      statusFinal: "executado" | "processando" | "aguardando_aprovacao";
+      statusOficial: string;
+      executadoEm: string | null;
+      erroMsg: string | null;
+    }
+  | {
+      categoria: "falha_ou_cancelada";
+      statusFinal: "falhou";
+      statusOficial: string;
+      executadoEm: null;
+      erroMsg: string;
+    }
+  | {
+      categoria: "estornada";
+      statusFinal: "estornado";
+      statusOficial: string;
+      executadoEm: null;
+      erroMsg: string;
+    }
+  | {
+      categoria: "desconhecido";
+      statusFinal: "reconciliacao_pendente";
+      statusOficial: string;
+      executadoEm: null;
+      erroMsg: string;
+    } {
   const statusAsaas = (transferencia.status ?? "").trim().toUpperCase();
 
   if (statusAsaas === "DONE" || statusAsaas === "CONFIRMED") {
@@ -124,6 +168,16 @@ function classificarStatusTransferenciaAsaas(transferencia: TransferenciaAsaas):
       statusOficial: statusAsaas,
       executadoEm: null,
       erroMsg: "Aguardando autorização de segurança 2FA no Asaas.",
+    };
+  }
+
+  if (STATUS_PROCESSANDO_ASAAS.has(statusAsaas)) {
+    return {
+      categoria: "ativa_ou_concluida",
+      statusFinal: "processando",
+      statusOficial: statusAsaas,
+      executadoEm: null,
+      erroMsg: null,
     };
   }
 
@@ -147,17 +201,21 @@ function classificarStatusTransferenciaAsaas(transferencia: TransferenciaAsaas):
     };
   }
 
-  // PENDING, BANK_PROCESSING, etc.
   return {
-    categoria: "ativa_ou_concluida",
-    statusFinal: "processando",
-    statusOficial: statusAsaas || "PENDING",
+    categoria: "desconhecido",
+    statusFinal: "reconciliacao_pendente",
+    statusOficial: statusAsaas || "AUSENTE",
     executadoEm: null,
-    erroMsg: null,
+    erroMsg: `Status oficial inesperado ou ausente no Asaas (${statusAsaas || "ausente"}).`,
   };
 }
 
-async function registrarDivergenciaPagamento(
+/**
+ * Persiste divergência financeira de forma OBRIGATÓRIA e verificada.
+ * Jamais engole erros: valida ausência de erro RPC, `data.ok === true` e `data.inconsistencia_id`.
+ * Em caso de falha, lança `ErroAuditoriaFinanceira` para bloquear consolidação e manter reserva protegida.
+ */
+export async function registrarDivergenciaPagamento(
   supabaseAdmin: any,
   dados: {
     tipoInconsistencia: string;
@@ -166,68 +224,128 @@ async function registrarDivergenciaPagamento(
     detalhes: Record<string, unknown>;
     acaoAuditoria?: string;
   },
-): Promise<void> {
-  const { error } = await supabaseAdmin.rpc("registrar_divergencia_financeira", {
-    _tipo_inconsistencia: dados.tipoInconsistencia,
-    _recurso_tipo: "pagamento",
-    _recurso_id: dados.pagamentoId,
-    _detalhes: dados.detalhes,
-    _empresa_id: dados.empresaId ?? null,
-    _acao_auditoria: dados.acaoAuditoria ?? null,
-  });
-  if (error) {
+): Promise<{ inconsistenciaId: string }> {
+  let res: { data: any; error: any };
+  try {
+    res = await supabaseAdmin.rpc("registrar_divergencia_financeira", {
+      _tipo_inconsistencia: dados.tipoInconsistencia,
+      _recurso_tipo: "pagamento",
+      _recurso_id: dados.pagamentoId,
+      _detalhes: dados.detalhes,
+      _empresa_id: dados.empresaId ?? null,
+      _acao_auditoria: dados.acaoAuditoria ?? null,
+    });
+  } catch (err) {
     console.error(
-      `[pagamentos] Erro crítico ao gravar auditoria persistente (${dados.tipoInconsistencia}):`,
-      error,
+      `[pagamentos] Exceção crítica ao gravar auditoria obrigatória (${dados.tipoInconsistencia}):`,
+      { pagamentoId: dados.pagamentoId, erro: err },
+    );
+    throw new ErroAuditoriaFinanceira(
+      `Falha crítica ao persistir auditoria financeira obrigatória (${dados.tipoInconsistencia}): ${err instanceof Error ? err.message : "erro desconhecido"}`,
+      dados.tipoInconsistencia,
+      dados.pagamentoId,
     );
   }
+
+  const { data, error } = res ?? { data: null, error: { message: "Resposta vazia da RPC" } };
+  const inconsistenciaId =
+    data && typeof data === "object" && typeof data.inconsistencia_id === "string"
+      ? data.inconsistencia_id.trim()
+      : "";
+
+  if (error || !data || typeof data !== "object" || data.ok !== true || !inconsistenciaId) {
+    const detalheErro =
+      error?.message ??
+      (data && typeof data === "object" && typeof data.erro === "string" ? data.erro : null) ??
+      "Banco não confirmou a gravação da auditoria financeira (ok/inconsistencia_id ausente).";
+
+    console.error(
+      `[pagamentos] Erro crítico ao gravar auditoria obrigatória (${dados.tipoInconsistencia}):`,
+      { pagamentoId: dados.pagamentoId, error, data },
+    );
+    throw new ErroAuditoriaFinanceira(
+      `Falha crítica ao persistir auditoria financeira obrigatória (${dados.tipoInconsistencia}): ${detalheErro}`,
+      dados.tipoInconsistencia,
+      dados.pagamentoId,
+    );
+  }
+
+  return { inconsistenciaId };
 }
 
+/**
+ * Marca o pagamento em `reconciliacao_pendente` preservando reserva ativa e TXID original.
+ * Sem recursão com `registrarDivergenciaPagamento`: conflitos de TXID já são auditados no PostgreSQL;
+ * falhas de RPC são propagadas explicitamente sem ocultar erro.
+ */
 async function marcarReconciliacaoPendenteSeguro(
   supabaseAdmin: any,
   pagamentoId: string,
   motivo: string,
   txid?: string | null,
-  empresaId?: string | null,
-): Promise<boolean> {
+): Promise<{ ok: true; conflitoTxid: false } | { ok: false; conflitoTxid: true; erro: string }> {
   const { data, error } = await supabaseAdmin.rpc("marcar_pagamento_reconciliacao_pendente", {
     _pagamento_id: pagamentoId,
     _motivo: motivo,
     _txid: txid ?? null,
   });
 
-  if (error || (data && typeof data === "object" && !data.ok)) {
-    const detalheErro = error?.message ?? (data as { erro?: string } | null)?.erro ?? "erro";
-    await registrarDivergenciaPagamento(supabaseAdmin, {
-      tipoInconsistencia: "falha_marcar_reconciliacao_pendente",
-      pagamentoId,
-      empresaId: empresaId ?? null,
-      detalhes: { motivo_original: motivo, txid: txid ?? null, erro: detalheErro },
-      acaoAuditoria: "falha_marcar_reconciliacao_pendente_alerta",
-    });
-    return false;
+  if (error) {
+    console.error(
+      `[pagamentos] Erro crítico em marcar_pagamento_reconciliacao_pendente (${pagamentoId}):`,
+      error,
+    );
+    throw new Error(
+      `Falha crítica ao marcar pagamento ${pagamentoId} em reconciliacao_pendente: ${error.message ?? "erro"}`,
+    );
   }
 
-  return true;
+  if (
+    data &&
+    typeof data === "object" &&
+    (data.conflito_txid === true || data.motivo === "txid_divergente")
+  ) {
+    const erro =
+      typeof data.erro === "string"
+        ? data.erro
+        : "Conflito de TXID ao marcar pagamento em reconciliação pendente; TXID original preservado.";
+    console.error(`[pagamentos] Conflito de TXID protegido pelo banco (${pagamentoId}):`, data);
+    return { ok: false, conflitoTxid: true, erro };
+  }
+
+  if (!data || typeof data !== "object" || data.ok !== true) {
+    const detalhe =
+      data && typeof data === "object" && typeof data.erro === "string"
+        ? data.erro
+        : "Banco não confirmou a transição para reconciliacao_pendente.";
+    console.error(
+      `[pagamentos] Resposta inválida em marcar_pagamento_reconciliacao_pendente (${pagamentoId}):`,
+      data,
+    );
+    throw new Error(detalhe);
+  }
+
+  return { ok: true, conflitoTxid: false };
 }
 
 /**
  * Persiste o identificador da transferência retornado pelo Asaas exigindo confirmação explícita
  * do banco (`registrar_txid_pagamento_pix`). Jamais oculta erro nem considera persistido sem
- * confirmação; em falha, registra auditoria persistente para rastreamento.
+ * confirmação; em falha, registra auditoria obrigatória (propagando erro se a auditoria falhar).
  */
 async function persistirTxidImediatamente(
   supabaseAdmin: any,
   pagamentoId: string,
   txid: string,
   empresaId?: string | null,
-): Promise<{ ok: true } | { ok: false; erro: string }> {
+): Promise<{ ok: true } | { ok: false; erro: string; motivo?: string }> {
   const txidLimpo = txid.trim();
   if (!txidLimpo) {
     return { ok: false, erro: "Identificador da transferência vazio." };
   }
 
   let ultimoErro = "Falha desconhecida ao persistir txid.";
+  let ultimoMotivo: string | undefined;
   for (let tentativa = 1; tentativa <= 2; tentativa += 1) {
     const { data, error } = await supabaseAdmin.rpc("registrar_txid_pagamento_pix", {
       _pagamento_id: pagamentoId,
@@ -249,9 +367,17 @@ async function persistirTxidImediatamente(
       (data as { erro?: string } | null)?.erro ??
       "Banco não confirmou a persistência do txid.";
 
-    // Se houve divergência de txid ou status inválido, não repetir
+    // Se houve divergência/conflito definitivo de txid ou status inválido, não repetir
     const motivo = (data as { motivo?: string } | null)?.motivo;
-    if (motivo === "txid_divergente" || motivo === "status_invalido") {
+    if (typeof motivo === "string") {
+      ultimoMotivo = motivo;
+    }
+    if (
+      motivo === "txid_divergente" ||
+      motivo === "txid_outro_pagamento" ||
+      motivo === "txid_tentativa_encerrada" ||
+      motivo === "status_invalido"
+    ) {
       break;
     }
   }
@@ -262,6 +388,7 @@ async function persistirTxidImediatamente(
     empresaId: empresaId ?? null,
     detalhes: {
       txid: txidLimpo,
+      motivo: ultimoMotivo ?? null,
       erro: ultimoErro,
       observacao:
         "Transferência criada no Asaas, mas a persistência imediata do txid não foi confirmada pelo banco.",
@@ -269,7 +396,9 @@ async function persistirTxidImediatamente(
     acaoAuditoria: "falha_persistencia_txid_pix_alerta",
   });
 
-  return { ok: false, erro: ultimoErro };
+  return ultimoMotivo
+    ? { ok: false, erro: ultimoErro, motivo: ultimoMotivo }
+    : { ok: false, erro: ultimoErro };
 }
 
 /** Resolve a empresa do pagamento seguindo a cadeia de dependência do pagamento. */
@@ -407,7 +536,7 @@ export async function enviarPix(
       deps?.buscarTransferenciaConfirmada ?? buscarTransferenciaConfirmadaNoAsaas;
     const transferirPix = deps?.transferirPix ?? (await import("./asaas.server")).transferirPix;
 
-    // 1.1 Em retentativas ou quando já houve referência anterior, verifica no Asaas antes de disparar (Etapa 2)
+    // 1.1 Em retentativas ou quando já houve referência anterior, verifica no Asaas antes de disparar (Etapa 2 & Parte 3)
     let transferencia: TransferenciaAsaas | null = null;
     let valorConfirmadoCentavos: number | null = null;
 
@@ -426,37 +555,130 @@ export async function enviarPix(
       });
 
       if (busca.status === "incompleta" || busca.status === "ambigua") {
-        // Nunca envia novo Pix sobre consulta incompleta ou ambígua!
+        // Nunca envia novo Pix sobre consulta incompleta ou ambígua; registra auditoria obrigatória
+        await registrarDivergenciaPagamento(supabaseAdmin, {
+          tipoInconsistencia:
+            busca.status === "ambigua"
+              ? "pagamento_pix_retentativa_identidade_divergente"
+              : "pagamento_pix_retentativa_consulta_incompleta",
+          pagamentoId: pagamento.id,
+          empresaId: empresaDestino,
+          detalhes: {
+            txid_anterior: transferenciaCriadaId,
+            status_busca: busca.status,
+            motivo: busca.motivo,
+          },
+          acaoAuditoria: "pagamento_pix_retentativa_bloqueada_alerta",
+        });
         throw new Error(busca.motivo);
       }
 
       if (busca.status === "encontrada") {
         const classif = classificarStatusTransferenciaAsaas(busca.transferencia);
         if (classif.categoria === "ativa_ou_concluida") {
+          // Transferência anterior ativa/em processamento/concluída -> reaproveita sem enviar segundo POST
           transferencia = busca.transferencia;
           transferenciaCriadaId = busca.transferencia.id;
           valorConfirmadoCentavos = busca.valorCentavos;
+        } else if (classif.categoria === "estornada") {
+          // Parte 3: transferência estornada (REVERSED/REFUNDED) segue fluxo de estorno; NUNCA gera nova tentativa automática
+          const { data: resEstorno, error: errEstorno } = await supabaseAdmin.rpc(
+            "reverter_transferencia_pagamento_pix",
+            {
+              _pagamento_id: pagamento.id,
+              _status_final: "estornado",
+              _motivo: classif.erroMsg,
+              _descricao_credito: "Estorno de Pix (estornado)",
+              _txid_confirmado: busca.transferencia.id,
+              _referencia_externa: (busca.transferencia.externalReference ?? "").trim(),
+              _status_oficial_asaas: classif.statusOficial,
+            },
+          );
+          if (errEstorno || !resEstorno?.ok) {
+            throw new Error(
+              errEstorno?.message ??
+                resEstorno?.erro ??
+                "Falha ao registrar estorno da transferência anterior no Asaas.",
+            );
+          }
+          reservaAdquirida = false;
+          throw new Error(
+            "Transferência anterior foi estornada no Asaas; nova tentativa automática bloqueada.",
+          );
+        } else if (classif.categoria === "falha_ou_cancelada") {
+          // Parte 3: somente após confirmação oficial de FAILED/CANCELLED (ID, ref e valor exatos) rotaciona tentativa preservando histórico
+          const { data: resRotacao, error: errRotacao } = await supabaseAdmin.rpc(
+            "rotacionar_tentativa_pagamento_pix",
+            {
+              _pagamento_id: pagamento.id,
+              _txid_anterior: busca.transferencia.id,
+              _status_oficial_anterior: classif.statusOficial,
+              _referencia_externa: (busca.transferencia.externalReference ?? "").trim(),
+              _valor_confirmado_centavos: busca.valorCentavos,
+              _motivo_falha: classif.erroMsg,
+            },
+          );
+
+          if (
+            errRotacao ||
+            !resRotacao ||
+            typeof resRotacao !== "object" ||
+            resRotacao.ok !== true ||
+            resRotacao.pronto_para_nova_tentativa !== true
+          ) {
+            const msgRotacao =
+              errRotacao?.message ??
+              (resRotacao as { erro?: string } | null)?.erro ??
+              "Banco recusou a rotação controlada de tentativa Pix.";
+            await registrarDivergenciaPagamento(supabaseAdmin, {
+              tipoInconsistencia: "pagamento_pix_rotacao_tentativa_recusada",
+              pagamentoId: pagamento.id,
+              empresaId: empresaDestino,
+              detalhes: {
+                txid_anterior: busca.transferencia.id,
+                status_oficial_anterior: classif.statusOficial,
+                erro: msgRotacao,
+              },
+              acaoAuditoria: "pagamento_pix_rotacao_tentativa_recusada_alerta",
+            });
+            throw new Error(msgRotacao);
+          }
+
+          // Tentativa anterior arquivada com histórico preservado; pronto para nova tentativa
+          transferenciaCriadaId = null;
+        } else {
+          await registrarDivergenciaPagamento(supabaseAdmin, {
+            tipoInconsistencia: "pagamento_pix_status_desconhecido_retentativa",
+            pagamentoId: pagamento.id,
+            empresaId: empresaDestino,
+            detalhes: {
+              txid_anterior: busca.transferencia.id,
+              status_oficial: classif.statusOficial,
+            },
+            acaoAuditoria: "pagamento_pix_status_desconhecido_retentativa_alerta",
+          });
+          throw new Error(classif.erroMsg);
         }
       }
     }
 
-    // 1.2 Dispara nova transferência somente se comprovadamente inexistente ou primeira tentativa limpa
+    // 1.2 Dispara nova transferência e executa confirmação oficial obrigatória via GET /v3/transfers/{id} (Parte 1 — P0)
     if (!transferencia) {
       disparoAsaasIniciado = true;
-      transferencia = await transferirPix({
+      const respostaCriacao = await transferirPix({
         valorCentavos,
         chavePix,
         descricao: `Já — ${freelancer?.nome ?? "freelancer"} · ${evento?.nome ?? "evento"}`,
         referenciaExterna: pagamento.id,
       });
 
-      const txidRetornado = (transferencia?.id ?? "").trim();
+      const txidRetornado = (respostaCriacao?.id ?? "").trim();
       if (!txidRetornado) {
         await registrarDivergenciaPagamento(supabaseAdmin, {
           tipoInconsistencia: "transferencia_criada_sem_id_asaas",
           pagamentoId: pagamento.id,
           empresaId: empresaDestino,
-          detalhes: { resposta_asaas: transferencia ?? null },
+          detalhes: { resposta_asaas: respostaCriacao ?? null },
           acaoAuditoria: "transferencia_criada_sem_id_asaas_alerta",
         });
         throw new Error(
@@ -466,7 +688,7 @@ export async function enviarPix(
 
       transferenciaCriadaId = txidRetornado;
 
-      // P1: Persistência confirmada do txid antes da consolidação; erro nunca é ocultado nem cria outro Pix
+      // Parte 1 (passo 2): Persistência confirmada do txid imediatamente antes de qualquer consulta ou consolidação
       const resPersistencia = await persistirTxidImediatamente(
         supabaseAdmin,
         pagamento.id,
@@ -479,18 +701,92 @@ export async function enviarPix(
         );
       }
 
-      if (
-        typeof transferencia.value === "number" &&
-        Number.isFinite(transferencia.value) &&
-        transferencia.value > 0
-      ) {
-        valorConfirmadoCentavos = parseParaCentavos(transferencia.value);
+      // Parte 1 (passos 3 e 4 — P0): Consulta obrigatória GET /v3/transfers/{id} e validação estrita de identidade
+      // (id oficial === id consultado, externalReference === pagamento.id, valor exato em centavos, chave Pix compatível)
+      const confirmacaoOficial = await buscarTransferenciaConfirmada({
+        pagamentoId: pagamento.id,
+        valorEsperadoCentavos: valorCentavos,
+        chavePixEsperada: chavePix,
+        transferenciaId: txidRetornado,
+        criadoEm: pagamento.criado_em ?? null,
+      });
+
+      if (confirmacaoOficial.status !== "encontrada") {
+        const motivoConfirmacao =
+          confirmacaoOficial.status === "inexistente"
+            ? `Transferência ${txidRetornado} recém-criada não localizada na consulta oficial GET /transfers/${txidRetornado}.`
+            : confirmacaoOficial.motivo;
+
+        await registrarDivergenciaPagamento(supabaseAdmin, {
+          tipoInconsistencia:
+            confirmacaoOficial.status === "ambigua"
+              ? "pagamento_pix_identidade_divergente_pos_criacao"
+              : "pagamento_pix_confirmacao_pos_criacao_incompleta",
+          pagamentoId: pagamento.id,
+          empresaId: empresaDestino,
+          detalhes: {
+            txid_criado: txidRetornado,
+            status_consulta: confirmacaoOficial.status,
+            motivo: motivoConfirmacao,
+            candidatas:
+              confirmacaoOficial.status === "ambigua"
+                ? confirmacaoOficial.candidatas.map((c) => ({
+                    id: c.id,
+                    status: c.status,
+                    value: c.value,
+                    externalReference: c.externalReference ?? null,
+                  }))
+                : undefined,
+          },
+          acaoAuditoria: "pagamento_pix_confirmacao_pos_criacao_falhou_alerta",
+        });
+
+        throw new Error(
+          `Confirmação oficial da transferência ${txidRetornado} falhou; reserva preservada para reconciliação: ${motivoConfirmacao}`,
+        );
       }
+
+      transferencia = confirmacaoOficial.transferencia;
+      valorConfirmadoCentavos = confirmacaoOficial.valorCentavos;
     }
 
     const classificado = classificarStatusTransferenciaAsaas(transferencia);
-    if (classificado.categoria !== "ativa_ou_concluida") {
-      throw new AsaasError(classificado.erroMsg || "Transferência recusada pelo parceiro.", 400);
+    if (classificado.categoria === "desconhecido") {
+      await registrarDivergenciaPagamento(supabaseAdmin, {
+        tipoInconsistencia: "pagamento_pix_status_oficial_invalido",
+        pagamentoId: pagamento.id,
+        empresaId: empresaDestino,
+        detalhes: {
+          txid: transferenciaCriadaId,
+          status_oficial: classificado.statusOficial,
+        },
+        acaoAuditoria: "pagamento_pix_status_oficial_invalido_alerta",
+      });
+      throw new Error(classificado.erroMsg);
+    }
+
+    if (classificado.categoria === "falha_ou_cancelada" || classificado.categoria === "estornada") {
+      const { data: resRevPos, error: errRevPos } = await supabaseAdmin.rpc(
+        "reverter_transferencia_pagamento_pix",
+        {
+          _pagamento_id: pagamento.id,
+          _status_final: classificado.statusFinal,
+          _motivo: classificado.erroMsg,
+          _descricao_credito: `Estorno de Pix (${classificado.statusFinal === "estornado" ? "estornado" : "recusado"})`,
+          _txid_confirmado: transferencia.id,
+          _referencia_externa: (transferencia.externalReference ?? "").trim(),
+          _status_oficial_asaas: classificado.statusOficial,
+        },
+      );
+      if (errRevPos || !resRevPos?.ok) {
+        throw new Error(
+          errRevPos?.message ??
+            resRevPos?.erro ??
+            "Falha ao reverter transferência não concluída após confirmação oficial no Asaas.",
+        );
+      }
+      reservaAdquirida = false;
+      throw new AsaasError(classificado.erroMsg, 400);
     }
 
     // P1: Quando status é 'executado', exige valor confirmado pelo Asaas (jamais substitui pelo banco)
@@ -503,13 +799,13 @@ export async function enviarPix(
         acaoAuditoria: "pagamento_pix_valor_confirmado_ausente_alerta",
       });
       throw new Error(
-        "Transferência marcada como concluída no Asaas sem valor confirmado; consolidacão bloqueada para reconciliação.",
+        "Transferência marcada como concluída no Asaas sem valor confirmado; consolidação bloqueada para reconciliação.",
       );
     }
 
     const descricaoDebito = `Pix para ${freelancer?.nome ?? "freelancer"}`;
 
-    // 2. Etapa 1 & 4: Consolidação contábil unificada exclusivamente via service_role
+    // 2. Etapa 1 & 4: Consolidação contábil unificada exclusivamente via service_role após GET oficial
     const { data: resEfetivacao, error: errEfetivacao } = await supabaseAdmin.rpc(
       "efetivar_pagamento_pix_db",
       {
@@ -541,9 +837,10 @@ export async function enviarPix(
   } catch (e) {
     const mensagem = e instanceof Error ? e.message : "Falha ao enviar o Pix.";
 
-    // Só altera status/reserva se esta execução criou a reserva
+    // Só altera status/reserva se esta execução ainda mantém a reserva ativa
     if (reservaAdquirida) {
       const rejeicaoConfirmadaAntesDoEnvio =
+        !(e instanceof ErroAuditoriaFinanceira) &&
         !transferenciaCriadaId &&
         (!disparoAsaasIniciado || (e instanceof AsaasError && e.isConfirmedRejection));
 
@@ -555,30 +852,45 @@ export async function enviarPix(
           _motivo: mensagem,
         });
         if (errLibera) {
+          try {
+            await marcarReconciliacaoPendenteSeguro(
+              supabaseAdmin,
+              pagamento.id,
+              `Falha ao liberar reserva após rejeição: ${mensagem}`,
+              null,
+            );
+          } catch (errSecundario) {
+            console.error(
+              "[pagamentos] Falha secundária ao marcar reconciliação após erro de liberação:",
+              errSecundario,
+            );
+          }
+        }
+      } else {
+        // Etapa 3 & P0/P1: resultado desconhecido, falha de auditoria ou falha pós-criação → mantém reserva ATIVA e exige reconciliação
+        const motivoReconciliacao = transferenciaCriadaId
+          ? `Transferência criada no Asaas (${transferenciaCriadaId}), mas a validação/persistência local falhou: ${mensagem}`
+          : `Resultado desconhecido na comunicação com o Asaas; reserva mantida e reconciliação obrigatória: ${mensagem}`;
+
+        try {
           await marcarReconciliacaoPendenteSeguro(
             supabaseAdmin,
             pagamento.id,
-            `Falha ao liberar reserva após rejeição: ${mensagem}`,
-            null,
-            empresaDestino,
+            motivoReconciliacao,
+            transferenciaCriadaId,
+          );
+        } catch (errSecundario) {
+          console.error(
+            "[pagamentos] Falha secundária ao marcar reconciliação pendente (reserva mantida protegida):",
+            errSecundario,
           );
         }
-      } else {
-        // Etapa 3 & P1: resultado desconhecido ou falha pós-criação → mantém reserva ATIVA e exige reconciliação
-        const motivoReconciliacao = transferenciaCriadaId
-          ? `Transferência criada no Asaas (${transferenciaCriadaId}), mas a persistência/consolidação local falhou: ${mensagem}`
-          : `Resultado desconhecido na comunicação com o Asaas; reserva mantida e reconciliação obrigatória: ${mensagem}`;
-
-        await marcarReconciliacaoPendenteSeguro(
-          supabaseAdmin,
-          pagamento.id,
-          motivoReconciliacao,
-          transferenciaCriadaId,
-          empresaDestino,
-        );
       }
     }
 
+    if (e instanceof ErroAuditoriaFinanceira) {
+      throw e;
+    }
     throw new Error(mensagem);
   }
 }
@@ -684,7 +996,6 @@ export async function reconciliarPagamentoPix(
       pagamento.id,
       `Revisão manual obrigatória: ${resultadoBusca.motivo}`,
       txidPersistido,
-      empresaDestino,
     );
 
     return {
@@ -715,7 +1026,6 @@ export async function reconciliarPagamentoPix(
       pagamento.id,
       resultadoBusca.motivo,
       txidPersistido,
-      empresaDestino,
     );
 
     return {
@@ -734,7 +1044,6 @@ export async function reconciliarPagamentoPix(
         pagamento.id,
         "Não foi possível confirmar ausência da transferência com segurança.",
         txidPersistido,
-        empresaDestino,
       );
       return {
         ok: true,
@@ -771,6 +1080,33 @@ export async function reconciliarPagamentoPix(
   // Transferência comprovadamente encontrada (ID + externalReference + valor exato + destinatário validados)
   const relevante = resultadoBusca.transferencia;
   const classificado = classificarStatusTransferenciaAsaas(relevante);
+
+  if (classificado.categoria === "desconhecido") {
+    await registrarDivergenciaPagamento(supabaseAdmin, {
+      tipoInconsistencia: "reconciliacao_status_oficial_invalido",
+      pagamentoId: pagamento.id,
+      empresaId: empresaDestino,
+      detalhes: {
+        txid: relevante.id ?? txidPersistido,
+        status_oficial: classificado.statusOficial,
+      },
+      acaoAuditoria: "reconciliacao_status_oficial_invalido_alerta",
+    });
+
+    await marcarReconciliacaoPendenteSeguro(
+      supabaseAdmin,
+      pagamento.id,
+      classificado.erroMsg,
+      relevante.id ?? txidPersistido,
+    );
+
+    return {
+      ok: true,
+      status: "reconciliacao_pendente",
+      txid: relevante.id ?? txidPersistido,
+      mensagem: `Reconciliação mantida pendente: ${classificado.erroMsg}`,
+    };
+  }
 
   if (classificado.categoria === "ativa_ou_concluida") {
     const { data: resEfet, error: errEfet } = await supabaseAdmin.rpc("efetivar_pagamento_pix_db", {

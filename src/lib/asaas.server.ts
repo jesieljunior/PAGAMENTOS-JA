@@ -264,27 +264,50 @@ export async function obterPixCopiaCola(cobrancaId: string): Promise<string | nu
   return (await obterPixQrCode(cobrancaId)).payload;
 }
 
-export async function obterCobrancaAsaas(cobrancaId: string) {
-  return chamar<{
-    id: string;
-    status: string;
-    paymentDate?: string;
-    value?: number;
-    externalReference?: string;
-    invoiceUrl?: string;
-  }>(`/payments/${encodeURIComponent(cobrancaId)}`);
+export type CobrancaOficialAsaas = {
+  id: string;
+  status: string;
+  paymentDate?: string;
+  value?: number;
+  externalReference?: string | null;
+  invoiceUrl?: string;
+};
+
+export type PaginaCobrancasAsaas = {
+  data: CobrancaOficialAsaas[];
+  hasMore: boolean;
+  totalCount?: number;
+  limit?: number;
+  offset?: number;
+};
+
+export async function obterCobrancaAsaas(cobrancaId: string): Promise<CobrancaOficialAsaas> {
+  return chamar<CobrancaOficialAsaas>(`/payments/${encodeURIComponent(cobrancaId)}`);
 }
 
-export async function buscarCobrancaPorReferencia(referenciaExterna: string) {
-  return chamar<{
-    data: Array<{
-      id: string;
-      status: string;
-      paymentDate?: string;
-      value?: number;
-      invoiceUrl?: string;
-    }>;
-  }>(`/payments?externalReference=${encodeURIComponent(referenciaExterna)}&limit=1`);
+export async function buscarCobrancaPorReferencia(
+  referenciaExterna: string,
+  limit = 10,
+): Promise<PaginaCobrancasAsaas> {
+  const limiteSeguro = Math.max(2, Math.min(100, Math.trunc(limit)));
+  const res = await chamar<Partial<PaginaCobrancasAsaas>>(
+    `/payments?externalReference=${encodeURIComponent(referenciaExterna)}&limit=${limiteSeguro}`,
+  );
+  if (!res || !Array.isArray(res.data)) {
+    throw new AsaasError(
+      "Resposta inválida ao consultar cobranças por referência externa no Asaas.",
+      502,
+    );
+  }
+
+  const pagina: PaginaCobrancasAsaas = {
+    data: res.data,
+    hasMore: Boolean(res.hasMore),
+  };
+  if (typeof res.totalCount === "number") pagina.totalCount = res.totalCount;
+  if (typeof res.limit === "number") pagina.limit = res.limit;
+  if (typeof res.offset === "number") pagina.offset = res.offset;
+  return pagina;
 }
 
 /** Tipo da chave Pix inferido pelo formato, como o Asaas espera. */

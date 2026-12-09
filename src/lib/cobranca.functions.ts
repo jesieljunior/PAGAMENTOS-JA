@@ -3,8 +3,10 @@ import { z } from "zod";
 
 import type { Database, Tables } from "@/integrations/supabase/types";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import type { CobrancaOficialAsaas, PaginaCobrancasAsaas } from "./asaas.server";
 import { requireOrganizationContext } from "./autorizacao.server";
 import { calcularFatura } from "./cobranca-v2";
+import { centavosParaReais, parseParaCentavos } from "./moeda";
 import { PLANOS_CATALOGO } from "./planos-catalogo";
 
 type PlanoRow = Tables<"planos">;
@@ -697,9 +699,494 @@ export const selecionarPlanoEmpresa = createServerFn({ method: "POST" })
     };
   });
 
+const STATUS_COBRANCA_PAGA_ASAAS = new Set(["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"]);
+
+export type ValidacaoCobrancaFaturaResultado =
+  | {
+      ok: true;
+      parceiroId: string;
+      referenciaExterna: string;
+      valorCentavos: number;
+      statusOficial: string;
+    }
+  | {
+      ok: false;
+      tipo:
+        | "id_divergente"
+        | "referencia_ausente"
+        | "referencia_divergente"
+        | "nao_paga"
+        | "valor_invalido"
+        | "valor_precisao_invalida"
+        | "valor_divergente";
+      motivo: string;
+      statusOficial?: string;
+    };
+
+/**
+ * Validação estrita da identidade e do valor de uma cobrança oficial do Asaas para uma fatura SaaS.
+ * Exige:
+ * 1. `id` remoto presente e idêntico ao consultado (quando consultado por ID);
+ * 2. `externalReference` presente, não vazia e idêntica ao `faturaId`;
+ * 3. status oficial de pagamento confirmado (`RECEIVED`, `CONFIRMED`, `RECEIVED_IN_CASH`);
+ * 4. valor numérico finito, positivo, com precisão válida em centavos e igual ao total da fatura.
+ */
+export function validarCobrancaAsaasParaFatura(
+  cobranca: CobrancaOficialAsaas | null | undefined,
+  esperado: {
+    faturaId: string;
+    totalEsperadoCentavos: number;
+    cobrancaIdEsperado?: string | null;
+  },
+): ValidacaoCobrancaFaturaResultado {
+  const idOficial = (cobranca?.id ?? "").trim();
+  if (!idOficial) {
+    return {
+      ok: false,
+      tipo: "id_divergente",
+      motivo: "Cobrança retornada pelo Asaas não possui identificador (id) válido.",
+    };
+  }
+
+  const idEsperado = esperado.cobrancaIdEsperado?.trim();
+  if (idEsperado && idOficial !== idEsperado) {
+    return {
+      ok: false,
+      tipo: "id_divergente",
+      motivo: `ID da cobrança retornado pelo Asaas (${idOficial}) diverge do consultado (${idEsperado}).`,
+    };
+  }
+
+  const refOficial = (cobranca?.externalReference ?? "").trim();
+  if (!refOficial) {
+    return {
+      ok: false,
+      tipo: "referencia_ausente",
+      motivo: `Cobrança ${idOficial} retornada pelo Asaas sem externalReference obrigatória.`,
+    };
+  }
+
+  if (refOficial !== esperado.faturaId) {
+    return {
+      ok: false,
+      tipo: "referencia_divergente",
+      motivo: `Referência externa da cobrança ${idOficial} (${refOficial}) diverge da fatura ${esperado.faturaId}.`,
+    };
+  }
+
+  const statusOficial = (cobranca?.status ?? "").trim().toUpperCase();
+  if (!STATUS_COBRANCA_PAGA_ASAAS.has(statusOficial)) {
+    return {
+      ok: false,
+      tipo: "nao_paga",
+      statusOficial,
+      motivo: `Cobrança ${idOficial} ainda não está paga no Asaas (status=${statusOficial || "ausente"}).`,
+    };
+  }
+
+  if (
+    typeof cobranca?.value !== "number" ||
+    !Number.isFinite(cobranca.value) ||
+    cobranca.value <= 0
+  ) {
+    return {
+      ok: false,
+      tipo: "valor_invalido",
+      motivo: `Cobrança ${idOficial} sem valor numérico válido na API oficial do Asaas.`,
+    };
+  }
+
+  let valorCentavos: number;
+  try {
+    valorCentavos = parseParaCentavos(cobranca.value);
+  } catch {
+    return {
+      ok: false,
+      tipo: "valor_precisao_invalida",
+      motivo: `Valor da cobrança ${idOficial} possui precisão monetária inválida (${cobranca.value}).`,
+    };
+  }
+
+  if (valorCentavos !== esperado.totalEsperadoCentavos) {
+    return {
+      ok: false,
+      tipo: "valor_divergente",
+      motivo: `Valor oficial da cobrança ${idOficial} (${centavosParaReais(valorCentavos).toFixed(2)}) diverge do total da fatura (${centavosParaReais(esperado.totalEsperadoCentavos).toFixed(2)}).`,
+    };
+  }
+
+  return {
+    ok: true,
+    parceiroId: idOficial,
+    referenciaExterna: refOficial,
+    valorCentavos,
+    statusOficial,
+  };
+}
+
+export interface ConfirmarFaturaPlanoDeps {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  supabaseAdmin?: any;
+  obterCobrancaAsaas?: (cobrancaId: string) => Promise<CobrancaOficialAsaas>;
+  buscarCobrancaPorReferencia?: (referenciaExterna: string) => Promise<PaginaCobrancasAsaas>;
+}
+
+export interface ConfirmarFaturaPlanoContext {
+  userId: string;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  supabase: any;
+  contexto?: {
+    platformContext?: { papeis: string[] } | null;
+    papeisPlataforma?: string[];
+    empresaId?: string | null;
+    organizationContext?: { empresaId: string } | null;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    [key: string]: any;
+  } | null;
+}
+
+async function registrarDivergenciaFaturaObrigatoria(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  admin: any,
+  dados: {
+    tipoInconsistencia: string;
+    faturaId: string;
+    empresaId: string;
+    detalhes: Record<string, unknown>;
+    acaoAuditoria?: string;
+  },
+): Promise<void> {
+  const { data, error } = await admin.rpc("registrar_divergencia_financeira", {
+    _tipo_inconsistencia: dados.tipoInconsistencia,
+    _recurso_tipo: "fatura_plataforma",
+    _recurso_id: dados.faturaId,
+    _detalhes: dados.detalhes,
+    _empresa_id: dados.empresaId,
+    _acao_auditoria: dados.acaoAuditoria ?? `${dados.tipoInconsistencia}_alerta`,
+  });
+
+  if (
+    error ||
+    !data ||
+    typeof data !== "object" ||
+    (data as { ok?: boolean }).ok !== true ||
+    !(data as { inconsistencia_id?: string }).inconsistencia_id
+  ) {
+    console.error(
+      `[confirmarPagamentoFaturaPlano] Erro crítico ao gravar auditoria obrigatória (${dados.tipoInconsistencia}):`,
+      { error, data, faturaId: dados.faturaId },
+    );
+    throw new Error(
+      `Falha crítica ao persistir auditoria financeira obrigatória (${dados.tipoInconsistencia}). Operação bloqueada.`,
+    );
+  }
+}
+
+/**
+ * Núcleo auditável de confirmação/conciliação de fatura SaaS:
+ * - Fluxo de organização: consulta oficial obrigatória no Asaas (ID exato, externalReference obrigatória,
+ *   status pago, valor exato em centavos inteiros, sem ambiguidade/paginação incompleta) -> `liquidar_fatura_plataforma_asaas` (4 args).
+ * - Fluxo de administrador da plataforma (`admin_master`): caminho separado e auditado via
+ *   `conciliar_fatura_plataforma_manual`, sem bypass para usuários comuns de organização.
+ */
+export async function executarConfirmacaoFaturaPlano(
+  params: {
+    data: {
+      faturaId: string;
+      metodo: "pix" | "cartao";
+      conciliacaoManual?: boolean;
+      justificativa?: string;
+    };
+    context: ConfirmarFaturaPlanoContext;
+  },
+  deps?: ConfirmarFaturaPlanoDeps,
+): Promise<{
+  ok: true;
+  jaPaga?: boolean;
+  status: "pago";
+  modo?: "asaas" | "manual";
+}> {
+  const { data, context } = params;
+  const admin = deps?.supabaseAdmin ?? (await getAdminClientSafe());
+  if (!admin) {
+    throw new Error(
+      "Serviço administrativo do Supabase indisponível para confirmar a fatura com segurança.",
+    );
+  }
+
+  const ehAdminMasterPlataforma = Boolean(
+    context.contexto?.platformContext &&
+    !context.contexto?.organizationContext &&
+    context.contexto.platformContext.papeis.includes("admin_master") &&
+    context.contexto.papeisPlataforma?.includes("admin_master") === true,
+  );
+
+  // Bloqueio explícito: usuário comum ou admin de organização JAMAS pode invocar conciliação manual
+  if (data.conciliacaoManual === true && !ehAdminMasterPlataforma) {
+    throw new Error(
+      "Acesso negado: conciliação manual de fatura é exclusiva de administrador da plataforma.",
+    );
+  }
+
+  // 1. Carrega a fatura respeitando o contexto de autorização
+  let empresaIdEscopo: string | null = null;
+  if (!ehAdminMasterPlataforma) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const org = requireOrganizationContext(context as any);
+    empresaIdEscopo = org.empresaId ?? null;
+    if (!empresaIdEscopo) {
+      throw new Error("Agência não identificada.");
+    }
+  } else {
+    empresaIdEscopo = context.contexto?.empresaId ?? null;
+  }
+
+  let queryFatura = admin.from("faturas_plataforma").select("*").eq("id", data.faturaId);
+  if (empresaIdEscopo) {
+    queryFatura = queryFatura.eq("empresa_id", empresaIdEscopo);
+  }
+
+  const { data: fatura, error: errFatura } = await queryFatura.maybeSingle();
+  if (errFatura || !fatura) {
+    throw new Error("Fatura não encontrada para esta organização.");
+  }
+
+  if (fatura.status === "pago" || fatura.status === "paga") {
+    return { ok: true, jaPaga: true, status: "pago" };
+  }
+
+  let totalEsperadoCentavos: number;
+  try {
+    totalEsperadoCentavos = parseParaCentavos(fatura.total);
+  } catch {
+    throw new Error("Valor total da fatura possui precisão monetária inválida.");
+  }
+  if (totalEsperadoCentavos < 1) {
+    throw new Error("Fatura com valor total inválido para liquidação.");
+  }
+
+  // 2A. Fluxo separado e auditado de conciliação manual (EXCLUSIVO admin_master da plataforma)
+  if (ehAdminMasterPlataforma && data.conciliacaoManual !== false) {
+    const justificativaBruta = data.justificativa;
+    if (justificativaBruta !== undefined && justificativaBruta.trim().length < 5) {
+      throw new Error(
+        "Justificativa obrigatória com ao menos 5 caracteres para conciliação manual.",
+      );
+    }
+    const justificativaFinal =
+      justificativaBruta?.trim() ||
+      "Conciliação manual executada por administrador da plataforma via painel.";
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const { data: resManual, error: errManual } = await (admin.rpc as any)(
+      "conciliar_fatura_plataforma_manual",
+      {
+        _fatura_id: data.faturaId,
+        _ator_id: context.userId,
+        _justificativa: justificativaFinal,
+        _valor: centavosParaReais(totalEsperadoCentavos),
+        _metodo: data.metodo,
+      },
+    );
+
+    if (errManual) {
+      throw new Error(errManual.message ?? "Falha na conciliação manual transacional da fatura.");
+    }
+    if (
+      !resManual ||
+      typeof resManual !== "object" ||
+      (resManual as { ok?: boolean }).ok !== true
+    ) {
+      throw new Error(
+        (resManual as { erro?: string } | null)?.erro ??
+          "Não foi possível concluir a conciliação manual da fatura.",
+      );
+    }
+
+    return { ok: true, status: "pago", modo: "manual" };
+  }
+
+  // 2B. Fluxo de confirmação automática via API oficial do Asaas (sempre obrigatório para organizações)
+  const asaasMod =
+    !deps?.obterCobrancaAsaas || !deps?.buscarCobrancaPorReferencia
+      ? await import("./asaas.server")
+      : null;
+  const obterCobrancaAsaas = deps?.obterCobrancaAsaas ?? asaasMod!.obterCobrancaAsaas;
+  const buscarCobrancaPorReferencia =
+    deps?.buscarCobrancaPorReferencia ?? asaasMod!.buscarCobrancaPorReferencia;
+
+  const referenciaProvedor = (fatura.referencia_provedor ?? "").trim();
+  let confirmacaoOficial: Extract<ValidacaoCobrancaFaturaResultado, { ok: true }> | null = null;
+
+  if (referenciaProvedor) {
+    let cobranca: CobrancaOficialAsaas;
+    try {
+      cobranca = await obterCobrancaAsaas(referenciaProvedor);
+    } catch (errGateway) {
+      console.error(
+        "[confirmarPagamentoFaturaPlano] Erro ao consultar cobrança por ID no Asaas:",
+        errGateway,
+      );
+      throw new Error(
+        "Não foi possível validar o pagamento com o Asaas no momento. Tente novamente em instantes.",
+      );
+    }
+
+    const validacao = validarCobrancaAsaasParaFatura(cobranca, {
+      faturaId: data.faturaId,
+      totalEsperadoCentavos,
+      cobrancaIdEsperado: referenciaProvedor,
+    });
+
+    if (!validacao.ok) {
+      if (validacao.tipo === "nao_paga") {
+        throw new Error(
+          "Pagamento ainda não confirmado pelo Asaas. Se você já realizou o pagamento via Pix ou Cartão, aguarde alguns instantes pela compensação bancária e tente novamente.",
+        );
+      }
+
+      await registrarDivergenciaFaturaObrigatoria(admin, {
+        tipoInconsistencia: `fatura_plataforma_${validacao.tipo}`,
+        faturaId: data.faturaId,
+        empresaId: fatura.empresa_id,
+        detalhes: {
+          referencia_provedor: referenciaProvedor,
+          cobranca_id_retornado: cobranca?.id ?? null,
+          external_reference_retornada: cobranca?.externalReference ?? null,
+          status_oficial: cobranca?.status ?? null,
+          valor_retornado: cobranca?.value ?? null,
+          total_esperado_centavos: totalEsperadoCentavos,
+          motivo: validacao.motivo,
+        },
+      });
+
+      throw new Error(`Liquidação bloqueada para revisão manual: ${validacao.motivo}`);
+    }
+
+    confirmacaoOficial = validacao;
+  } else {
+    let resultado: PaginaCobrancasAsaas;
+    try {
+      resultado = await buscarCobrancaPorReferencia(data.faturaId);
+    } catch (errGateway) {
+      console.error(
+        "[confirmarPagamentoFaturaPlano] Erro ao buscar cobrança por referência no Asaas:",
+        errGateway,
+      );
+      throw new Error(
+        "Não foi possível validar o pagamento com o Asaas no momento. Tente novamente em instantes.",
+      );
+    }
+
+    if (
+      !resultado ||
+      !Array.isArray(resultado.data) ||
+      resultado.hasMore === true ||
+      (typeof resultado.totalCount === "number" && resultado.totalCount > resultado.data.length)
+    ) {
+      await registrarDivergenciaFaturaObrigatoria(admin, {
+        tipoInconsistencia: "fatura_plataforma_consulta_incompleta",
+        faturaId: data.faturaId,
+        empresaId: fatura.empresa_id,
+        detalhes: {
+          has_more: resultado?.hasMore ?? null,
+          total_count: resultado?.totalCount ?? null,
+          quantidade_retornada: Array.isArray(resultado?.data) ? resultado.data.length : null,
+        },
+      });
+      throw new Error(
+        "Consulta de cobranças no Asaas incompleta; liquidação bloqueada para revisão manual.",
+      );
+    }
+
+    if (resultado.data.length === 0) {
+      throw new Error(
+        "Pagamento ainda não confirmado pelo Asaas. Se você já realizou o pagamento via Pix ou Cartão, aguarde alguns instantes pela compensação bancária e tente novamente.",
+      );
+    }
+
+    // Valida identidade de todas as candidatas retornadas
+    const candidatas = resultado.data;
+    if (candidatas.length > 1) {
+      await registrarDivergenciaFaturaObrigatoria(admin, {
+        tipoInconsistencia: "fatura_plataforma_cobrancas_ambiguas",
+        faturaId: data.faturaId,
+        empresaId: fatura.empresa_id,
+        detalhes: {
+          quantidade: candidatas.length,
+          candidatas: candidatas.map((c) => ({
+            id: c.id ?? null,
+            status: c.status ?? null,
+            value: c.value ?? null,
+            externalReference: c.externalReference ?? null,
+          })),
+        },
+      });
+      throw new Error(
+        `Múltiplas cobranças (${candidatas.length}) localizadas no Asaas para a fatura; liquidação bloqueada para revisão manual.`,
+      );
+    }
+
+    const unica = candidatas[0]!;
+    const validacao = validarCobrancaAsaasParaFatura(unica, {
+      faturaId: data.faturaId,
+      totalEsperadoCentavos,
+    });
+
+    if (!validacao.ok) {
+      if (validacao.tipo === "nao_paga") {
+        throw new Error(
+          "Pagamento ainda não confirmado pelo Asaas. Se você já realizou o pagamento via Pix ou Cartão, aguarde alguns instantes pela compensação bancária e tente novamente.",
+        );
+      }
+
+      await registrarDivergenciaFaturaObrigatoria(admin, {
+        tipoInconsistencia: `fatura_plataforma_${validacao.tipo}`,
+        faturaId: data.faturaId,
+        empresaId: fatura.empresa_id,
+        detalhes: {
+          cobranca_id_retornado: unica.id ?? null,
+          external_reference_retornada: unica.externalReference ?? null,
+          status_oficial: unica.status ?? null,
+          valor_retornado: unica.value ?? null,
+          total_esperado_centavos: totalEsperadoCentavos,
+          motivo: validacao.motivo,
+        },
+      });
+
+      throw new Error(`Liquidação bloqueada para revisão manual: ${validacao.motivo}`);
+    }
+
+    confirmacaoOficial = validacao;
+  }
+
+  // 3. Liquidação atômica exclusiva via service_role RPC com 4 argumentos obrigatórios (sem fallback parcial)
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const { data: resRpc, error: errRpc } = await (admin.rpc as any)(
+    "liquidar_fatura_plataforma_asaas",
+    {
+      _fatura_id: data.faturaId,
+      _parceiro_id: confirmacaoOficial.parceiroId,
+      _valor: centavosParaReais(confirmacaoOficial.valorCentavos),
+      _referencia_externa: confirmacaoOficial.referenciaExterna,
+    },
+  );
+
+  if (errRpc) {
+    throw new Error(errRpc.message ?? "Falha na liquidação transacional da fatura do plano.");
+  }
+  if (!resRpc || typeof resRpc !== "object" || (resRpc as { ok?: boolean }).ok !== true) {
+    throw new Error(
+      (resRpc as { erro?: string } | null)?.erro ?? "Não foi possível liquidar a fatura do plano.",
+    );
+  }
+
+  return { ok: true, status: "pago", modo: "asaas" };
+}
+
 /**
  * Permite liquidar uma fatura de plano APÓS confirmação verificada no gateway Asaas
- * ou por conciliação manual por administrador da plataforma.
+ * ou por conciliação manual autorizada por administrador da plataforma.
  */
 export const confirmarPagamentoFaturaPlano = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
@@ -708,153 +1195,29 @@ export const confirmarPagamentoFaturaPlano = createServerFn({ method: "POST" })
       .object({
         faturaId: z.string().uuid(),
         metodo: z.enum(["pix", "cartao"]),
+        conciliacaoManual: z.boolean().optional(),
+        justificativa: z.string().max(500).optional(),
       })
       .parse(input),
   )
   .handler(async ({ data, context }) => {
-    const org = requireOrganizationContext(context);
-    const empresaId = org.empresaId;
-    if (!empresaId) throw new Error("Agência não identificada.");
-
-    const client = context.supabase;
-    const admin = await getAdminClientSafe();
-    const dbClient = admin || client;
-
-    // 1. Busca a fatura
-    const { data: fatura, error: errFatura } = await dbClient
-      .from("faturas_plataforma")
-      .select("*")
-      .eq("id", data.faturaId)
-      .eq("empresa_id", empresaId)
-      .maybeSingle();
-
-    if (errFatura || !fatura) {
-      throw new Error("Fatura não encontrada para esta organização.");
+    const payload: {
+      faturaId: string;
+      metodo: "pix" | "cartao";
+      conciliacaoManual?: boolean;
+      justificativa?: string;
+    } = {
+      faturaId: data.faturaId,
+      metodo: data.metodo,
+    };
+    if (data.conciliacaoManual !== undefined) {
+      payload.conciliacaoManual = data.conciliacaoManual;
     }
-
-    if (fatura.status === "pago" || fatura.status === "paga") {
-      return { ok: true, jaPaga: true, status: "pago" };
+    if (data.justificativa !== undefined) {
+      payload.justificativa = data.justificativa;
     }
-
-    const ehPlataforma = Boolean(
-      context.contexto?.platformContext ||
-      context.contexto?.papeisPlataforma?.includes("admin_master"),
-    );
-
-    let confirmadoGateway = false;
-    let parceiroPagamentoId: string | null = fatura.referencia_provedor || null;
-    let valorConfirmado: number | null = null;
-
-    if (ehPlataforma) {
-      // Administrador da plataforma realizando conciliação manual autorizada
-      confirmadoGateway = true;
-      valorConfirmado = Number(fatura.total);
-    } else {
-      // Validação real e obrigatória com a API oficial do Asaas
-      try {
-        const { buscarCobrancaPorReferencia, obterCobrancaAsaas } = await import("./asaas.server");
-        const statusPagosAsaas = new Set(["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"]);
-
-        // Tenta buscar pelo referencia_provedor caso já registrado
-        if (fatura.referencia_provedor) {
-          try {
-            const cobranca = await obterCobrancaAsaas(fatura.referencia_provedor);
-            if (
-              cobranca &&
-              statusPagosAsaas.has(cobranca.status) &&
-              typeof cobranca.value === "number" &&
-              Number.isFinite(cobranca.value)
-            ) {
-              confirmadoGateway = true;
-              parceiroPagamentoId = cobranca.id;
-              valorConfirmado = cobranca.value;
-            }
-          } catch {
-            // Continua para busca por externalReference
-          }
-        }
-
-        // Se ainda não confirmado, busca por externalReference (faturaId)
-        if (!confirmadoGateway) {
-          const resultado = await buscarCobrancaPorReferencia(data.faturaId);
-          const cobranca = resultado.data?.[0];
-          if (
-            cobranca &&
-            statusPagosAsaas.has(cobranca.status) &&
-            typeof cobranca.value === "number" &&
-            Number.isFinite(cobranca.value)
-          ) {
-            confirmadoGateway = true;
-            parceiroPagamentoId = cobranca.id;
-            valorConfirmado = cobranca.value;
-          }
-        }
-      } catch (errGateway) {
-        console.error(
-          "[confirmarPagamentoFaturaPlano] Erro ao consultar gateway Asaas:",
-          errGateway,
-        );
-        throw new Error(
-          "Não foi possível validar o pagamento com o Asaas no momento. Tente novamente em instantes.",
-        );
-      }
-
-      if (!confirmadoGateway || valorConfirmado === null) {
-        throw new Error(
-          "Pagamento ainda não confirmado pelo Asaas. Se você já realizou o pagamento via Pix ou Cartão, aguarde alguns instantes pela compensação bancária e tente novamente.",
-        );
-      }
-    }
-
-    // 2. Liquidação atômica exclusiva via service_role RPC (ZERO fallback não transacional)
-    if (!admin) {
-      throw new Error(
-        "Serviço administrativo do Supabase indisponível para liquidar a fatura com segurança.",
-      );
-    }
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const { data: resRpc, error: errRpc } = await (admin.rpc as any)(
-      "liquidar_fatura_plataforma_asaas",
-      {
-        _fatura_id: data.faturaId,
-        _parceiro_id: parceiroPagamentoId || `manual_${data.metodo}`,
-        _valor: valorConfirmado,
-      },
-    );
-
-    if (errRpc) {
-      throw new Error(errRpc.message ?? "Falha na liquidação transacional da fatura do plano.");
-    }
-    if (!resRpc || !(resRpc as { ok?: boolean }).ok) {
-      throw new Error(
-        (resRpc as { erro?: string } | null)?.erro ??
-          "Não foi possível liquidar a fatura do plano.",
-      );
-    }
-
-    // 3. Auditoria
-    try {
-      await admin.from("logs_auditoria").insert({
-        empresa_id: empresaId,
-        ator_id: context.userId,
-        ator_contexto: ehPlataforma ? "plataforma" : "organizacao",
-        acao: ehPlataforma
-          ? "fatura_plano_conciliada_manual"
-          : `fatura_plano_confirmada_${data.metodo}`,
-        recurso_tipo: "fatura_plataforma",
-        recurso_id: data.faturaId,
-        resultado: "sucesso",
-        detalhes: {
-          metodo: data.metodo,
-          quitado_em: new Date().toISOString(),
-          parceiro_id: parceiroPagamentoId,
-          confirmadoGateway,
-        },
-      });
-    } catch {
-      // não-bloqueante
-    }
-
-    return { ok: true, status: "pago" };
+    return executarConfirmacaoFaturaPlano({
+      data: payload,
+      context,
+    });
   });

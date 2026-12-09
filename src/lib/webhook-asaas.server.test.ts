@@ -55,6 +55,9 @@ function criarMockSupabaseAdmin(config: MockDbConfig = {}) {
     if (fn === "concluir_lease_webhook") {
       return { data: { ok: true, status: args._status }, error: null };
     }
+    if (fn === "registrar_divergencia_financeira") {
+      return { data: { ok: true, inconsistencia_id: "inc_wh_1" }, error: null };
+    }
     return { data: { ok: true }, error: null };
   });
 
@@ -987,6 +990,108 @@ describe("Webhook Asaas endurecido (ACH-01..ACH-10 e Etapa 4)", () => {
           ),
         ).toBe(true);
       }
+    });
+
+    it("Parte 2 & Parte 3: webhook SaaS envia _referencia_externa obrigatória (4 args) e conflito de TXID fecha como revisao_manual sem sobrescrever TXID", async () => {
+      // 1) Fatura SaaS recebe 4 argumentos obrigatórios (incluindo _referencia_externa)
+      const mockSaas = criarMockSupabaseAdmin({
+        faturaById: {
+          id: "fat_001",
+          status: "em_aberto",
+          total: 499.0,
+          empresa_id: "emp_001",
+          referencia_provedor: "pay_saas_001",
+        },
+        rpcHandlers: {
+          liquidar_fatura_plataforma_asaas: () => ({
+            data: { ok: true, ja_paga: false, tipo_liquidacao: "asaas" },
+            error: null,
+          }),
+        },
+      });
+
+      const resSaas = await processarWebhookAsaasRequest(
+        criarRequestWebhook({
+          id: "evt_saas_4args",
+          event: "PAYMENT_RECEIVED",
+          payment: { id: "pay_saas_001", externalReference: "fat_001", value: 499 },
+        }),
+        {
+          supabaseAdmin: mockSaas.supabaseAdmin,
+          obterCobrancaAsaas: vi.fn().mockResolvedValue({
+            id: "pay_saas_001",
+            status: "RECEIVED",
+            value: 499,
+            externalReference: "fat_001",
+          } satisfies CobrancaOficialAsaas),
+          obterTransferenciaAsaas: vi.fn(),
+          webhookToken: VALID_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+
+      expect(resSaas.status).toBe(200);
+      expect(mockSaas.rpcCalls).toContainEqual({
+        fn: "liquidar_fatura_plataforma_asaas",
+        args: {
+          _fatura_id: "fat_001",
+          _parceiro_id: "pay_saas_001",
+          _valor: 499,
+          _referencia_externa: "fat_001",
+        },
+      });
+
+      // 2) Conflito de TXID retornado por marcar_pagamento_reconciliacao_pendente fecha lease como revisao_manual (HTTP 200)
+      const mockConflito = criarMockSupabaseAdmin({
+        rpcHandlers: {
+          efetivar_pagamento_pix_db: () => ({
+            data: {
+              ok: false,
+              motivo: "valor_divergente",
+              erro: "Valor confirmado diverge.",
+            },
+            error: null,
+          }),
+          marcar_pagamento_reconciliacao_pendente: () => ({
+            data: {
+              ok: false,
+              motivo: "txid_divergente",
+              conflito_txid: true,
+              txid_preservado: "tr_original_1",
+              erro: "TXID conflitante rejeitado; TXID original preservado.",
+            },
+            error: null,
+          }),
+        },
+      });
+
+      const resConflito = await processarWebhookAsaasRequest(
+        criarRequestWebhook({
+          id: "evt_tr_conflito_txid",
+          event: "TRANSFER_DONE",
+          transfer: { id: "tr_conflito_2", externalReference: "pag_001" },
+        }),
+        {
+          supabaseAdmin: mockConflito.supabaseAdmin,
+          obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+            id: "tr_conflito_2",
+            status: "DONE",
+            value: 349.99,
+            externalReference: "pag_001",
+          }),
+          webhookToken: VALID_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+
+      expect(resConflito.status).toBe(200);
+      expect(await resConflito.text()).toBe("revisao_manual");
+      expect(
+        mockConflito.rpcCalls.some(
+          (c) => c.fn === "concluir_lease_webhook" && c.args._status === "revisao_manual",
+        ),
+      ).toBe(true);
     });
   });
 });
