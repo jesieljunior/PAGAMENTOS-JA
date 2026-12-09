@@ -37,7 +37,7 @@ export function validarTokenWebhookAsaas(
     !esperado ||
     esperado.length < 32 ||
     esperado.length > 255 ||
-    /\\s/.test(esperado) ||
+    /\s/.test(esperado) ||
     esperado.startsWith("$aact_") ||
     !recebido
   ) {
