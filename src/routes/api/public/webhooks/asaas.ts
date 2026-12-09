@@ -444,6 +444,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                   .from("cobrancas")
                   .select("id, parceiro_cobranca_id, provedor_pagamento")
                   .eq("parceiro_cobranca_id", corpo.payment.id)
+                  .eq("provedor_pagamento", "asaas")
                   .maybeSingle();
                 if (erroBuscaCobranca) {
                   throw new Error(
@@ -470,6 +471,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                   .from("faturas_plataforma")
                   .select("id, referencia_provedor, provedor")
                   .eq("referencia_provedor", corpo.payment.id)
+                  .eq("provedor", "asaas")
                   .maybeSingle();
                 if (erroBuscaFatura) {
                   throw new Error(
