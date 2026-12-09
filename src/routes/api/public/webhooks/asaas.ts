@@ -411,7 +411,11 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
           // O evento pode chegar fora de ordem; o estado consultado prevalece
           // sobre o rótulo do evento recebido, exceto o evento explícito de estorno.
           if (
-            (evento === "TRANSFER_DONE" ||
+            (evento === "TRANSFER_CREATED" ||
+              evento === "TRANSFER_PENDING" ||
+              evento === "TRANSFER_IN_BANK_PROCESSING" ||
+              evento === "TRANSFER_BLOCKED" ||
+              evento === "TRANSFER_DONE" ||
               evento === "TRANSFER_CONFIRMED" ||
               evento === "TRANSFER_FAILED" ||
               evento === "TRANSFER_CANCELLED" ||
@@ -525,8 +529,27 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                   error?.message ?? "Não foi possível registrar a falha da transferência.",
                 );
               }
+            } else {
+              // Eventos intermediários também associam o ID remoto à operação.
+              // Isso permite recuperar um POST cuja resposta original se perdeu.
+              const { error } = await supabaseAdmin
+                .from("pagamentos")
+                .update({
+                  status: "processando",
+                  txid_parceiro: transferenciaAtual.id,
+                  parceiro_transferencia_id: transferenciaAtual.id,
+                  erro: null,
+                })
+                .eq("id", pagamentoId)
+                .neq("status", "executado")
+                .neq("status", "estornado");
+
+              if (error) {
+                throw new Error(
+                  `Falha ao registrar estado intermediário da transferência: ${error.message}`,
+                );
+              }
             }
-            // PENDING, SCHEDULED, BANK_PROCESSING e BLOCKED não são estados finais.
           }
 
           // 5. Marca o registro na tabela webhook_eventos como concluído com sucesso
