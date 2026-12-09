@@ -9,6 +9,7 @@ import { z } from "zod";
 
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { requireOrganizationContext } from "@/lib/autorizacao.server";
+import { validarCobrancaAsaasRecebida } from "@/lib/validacao-asaas";
 
 const cobrancaSchema = z.object({
   clienteId: z.string().uuid(),
@@ -168,45 +169,26 @@ export const sincronizarCobranca = createServerFn({ method: "POST" })
       throw new Error(`Cobrança não pode ser creditada: ${validacao.motivo}`);
     }
 
-    const { data: taxaPendente } = await supabase
-      .from("taxas_plataforma")
-      .select("id, valor")
-      .eq("cobranca_id", cobranca.id)
-      .eq("status", "pendente")
-      .maybeSingle();
+    // A mesma RPC do webhook é a única via de crédito: evita que a
+    // sincronização manual contorne a atomicidade ou credite duas vezes.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const { data: resultadoLiquidacao, error: erroLiquidacao } = await (supabase.rpc as any)(
+      "liquidar_cobranca_asaas",
+      {
+        _cobranca_id: cobranca.id,
+        _parceiro_id: cobranca.parceiro_cobranca_id,
+        _valor: validacao.valorConfirmado,
+      },
+    );
 
-    const valorCredito = taxaPendente
-      ? Math.max(0, Number(cobranca.valor) - Number(taxaPendente.valor))
-      : Number(cobranca.valor);
-
-    await supabase
-      .from("cobrancas")
-      .update({ status: "pago", pago_em: new Date().toISOString() })
-      .eq("id", cobranca.id);
-
-    await supabase.from("movimentos_saldo").insert({
-      empresa_id: cobranca.empresa_id,
-      tipo: "credito",
-      valor: valorCredito,
-      descricao: `Cobrança paga — ${cobranca.descricao}`,
-      cobranca_id: cobranca.id,
-    });
-
-    await supabase
-      .from("fundings")
-      .update({
-        status: "available",
-        valor_disponivel: valorCredito,
-        referencia_parceiro: cobranca.parceiro_cobranca_id,
-      })
-      .eq("cobranca_id", cobranca.id)
-      .eq("status", "pending");
-
-    if (taxaPendente) {
-      await supabase
-        .from("taxas_plataforma")
-        .update({ status: "cobrada" })
-        .eq("id", taxaPendente.id);
+    if (
+      erroLiquidacao ||
+      !resultadoLiquidacao ||
+      !(resultadoLiquidacao as { ok?: boolean }).ok
+    ) {
+      throw new Error(
+        erroLiquidacao?.message ?? "Não foi possível liquidar a cobrança no banco.",
+      );
     }
 
     return { status: "pago" as const };
