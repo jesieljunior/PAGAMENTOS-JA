@@ -385,7 +385,8 @@ CREATE OR REPLACE FUNCTION public.reverter_transferencia_pagamento_pix(
   _pagamento_id uuid,
   _status_final text,
   _motivo text,
-  _descricao_credito text DEFAULT NULL
+  _descricao_credito text DEFAULT NULL,
+  _transfer_id text DEFAULT NULL
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -426,6 +427,10 @@ BEGIN
   -- Portanto, um estado FAILED/CANCELLED atual pode corrigir um DONE local atrasado.
 
   IF v_pagamento.status = 'estornado' AND _status_final = 'falhou' THEN
+    UPDATE public.pagamentos
+    SET txid_parceiro = COALESCE(_transfer_id, txid_parceiro),
+        parceiro_transferencia_id = COALESCE(_transfer_id, parceiro_transferencia_id)
+    WHERE id = _pagamento_id;
     RETURN jsonb_build_object('ok', true, 'ignorado', true, 'motivo', 'transferencia_ja_estornada');
   END IF;
 
@@ -434,6 +439,9 @@ BEGIN
   UPDATE public.pagamentos
   SET status = v_status_enum,
       erro = _motivo,
+      txid_parceiro = COALESCE(_transfer_id, txid_parceiro),
+      parceiro_transferencia_id = COALESCE(_transfer_id, parceiro_transferencia_id),
+      executado_em = CASE WHEN _status_final = 'falhou' THEN NULL ELSE executado_em END,
       atualizado_em = now()
   WHERE id = _pagamento_id;
 
@@ -465,9 +473,9 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.reverter_transferencia_pagamento_pix(uuid, text, text, text)
+REVOKE ALL ON FUNCTION public.reverter_transferencia_pagamento_pix(uuid, text, text, text, text)
   FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.reverter_transferencia_pagamento_pix(uuid, text, text, text)
+GRANT EXECUTE ON FUNCTION public.reverter_transferencia_pagamento_pix(uuid, text, text, text, text)
   TO service_role;
 
 CREATE OR REPLACE FUNCTION public.efetivar_pagamento_pix_db(
