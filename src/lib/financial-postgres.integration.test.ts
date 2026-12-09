@@ -38,6 +38,7 @@ const PAG_A9 = "30000000-0000-4000-8000-000000000009";
 const PAG_A10 = "30000000-0000-4000-8000-000000000010";
 const PAG_A11 = "30000000-0000-4000-8000-000000000011";
 const PAG_A12 = "30000000-0000-4000-8000-000000000012";
+const PAG_A13 = "30000000-0000-4000-8000-000000000013";
 const PAG_B1 = "40000000-0000-4000-8000-000000000001";
 
 const FATURA_A1 = "50000000-0000-4000-8000-000000000001";
@@ -297,12 +298,17 @@ async function criarBancoPostgresReal(): Promise<PGlite> {
     path.join(migrationsDir, "20261209210000_pix_attempts_history_and_saas_identity_hardening.sql"),
     "utf8",
   );
+  const migRetencaoEStatus = fs.readFileSync(
+    path.join(migrationsDir, "20261209230000_financial_audit_retention_and_status_alignment.sql"),
+    "utf8",
+  );
 
   await db.exec(migSaas);
   await db.exec(migAch);
   await db.exec(migCorretiva);
   await db.exec(migRodadaFinal);
   await db.exec(migTentativasESaas);
+  await db.exec(migRetencaoEStatus);
 
   return db;
 }
@@ -328,6 +334,7 @@ interface RpcPayload {
   pronto_para_nova_tentativa?: boolean;
   tipo_liquidacao?: string;
   status?: string;
+  status_oficial_asaas?: string;
   reservas_liberadas?: number;
   alertas_registrados?: number;
   estornado?: boolean;
@@ -424,6 +431,7 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
         ('${PAG_A10}', '${fechA}', 3.00, 'pendente'),
         ('${PAG_A11}', '${fechA}', 2.00, 'pendente'),
         ('${PAG_A12}', '${fechA}', 1.00, 'pendente'),
+        ('${PAG_A13}', '${fechA}', 1.00, 'pendente'),
         ('${PAG_B1}', '${fechB}', 50.00, 'pendente');
     `);
   });
@@ -434,7 +442,7 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
       `SELECT public.liquidar_fatura_plataforma_asaas('${FATURA_A1}', 'pay_saas_a1', 499.00, '${FATURA_A1}')`,
       `SELECT public.conciliar_fatura_plataforma_manual('${FATURA_A1}', '${USER_MASTER}', 'justificativa teste', 499.00, 'pix')`,
       `SELECT public.iniciar_processamento_pagamento_pix('${PAG_A1}')`,
-      `SELECT public.efetivar_pagamento_pix_db('${PAG_A1}', '${EMPRESA_A}', 'executado', 'tr_1', now(), null, 'k', 'd', 7000)`,
+      `SELECT public.efetivar_pagamento_pix_db('${PAG_A1}', '${EMPRESA_A}', 'executado', 'tr_1', now(), null, 'k', 'd', 7000, 'DONE')`,
       `SELECT public.reverter_transferencia_pagamento_pix('${PAG_A1}', 'estornado', 'm', 'd', 'tr_1', '${PAG_A1}', 'REVERSED')`,
       `SELECT public.marcar_pagamento_reconciliacao_pendente('${PAG_A1}', 'm', null)`,
       `SELECT public.liberar_reserva_pagamento_pix('${PAG_A1}', 'falhou', 'm')`,
@@ -492,7 +500,7 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
       `SELECT public.liquidar_cobranca_funding_asaas('pay_cob_a1', 100.00, '${COBRANCA_A1}')`,
       `SELECT public.liquidar_fatura_plataforma_asaas('${FATURA_A1}', 'pay_saas_a1', 499.00, '${FATURA_A1}')`,
       `SELECT public.conciliar_fatura_plataforma_manual('${FATURA_A1}', '${USER_FIN_A}', 'forjado', 499.00, 'pix')`,
-      `SELECT public.efetivar_pagamento_pix_db('${PAG_A1}', '${EMPRESA_A}', 'executado', 'tr_fake', now(), null, 'k', 'd', 7000)`,
+      `SELECT public.efetivar_pagamento_pix_db('${PAG_A1}', '${EMPRESA_A}', 'executado', 'tr_fake', now(), null, 'k', 'd', 7000, 'DONE')`,
       `SELECT public.reverter_transferencia_pagamento_pix('${PAG_A1}', 'estornado', 'forjado', 'estorno forjado', 'tr_fake', '${PAG_A1}', 'REVERSED')`,
       `SELECT public.marcar_pagamento_reconciliacao_pendente('${PAG_A1}', 'forjado', null)`,
       `SELECT public.liberar_reserva_pagamento_pix('${PAG_A1}', 'pendente', 'forjado')`,
@@ -645,7 +653,7 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
       db,
       "service_role",
       null,
-      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_pix_70', now(), null, 'ana@pix', 'Pix Ana', 6999) AS res`,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_pix_70', now(), null, 'ana@pix', 'Pix Ana', 6999, 'DONE') AS res`,
       [pagAtivoId, EMPRESA_A],
     );
     expect(firstRow(divRes).res.ok).toBe(false);
@@ -656,7 +664,7 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
       db,
       "service_role",
       null,
-      `SELECT public.efetivar_pagamento_pix_db($1, NULL, 'executado', 'tr_pix_70', now(), null, null, 'Pix confirmado via Asaas', 7000) AS res`,
+      `SELECT public.efetivar_pagamento_pix_db($1, NULL, 'executado', 'tr_pix_70', now(), null, null, 'Pix confirmado via Asaas', 7000, 'DONE') AS res`,
       [pagAtivoId],
     );
     expect(firstRow(webhookDone).res.ok).toBe(true);
@@ -667,7 +675,7 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
       db,
       "service_role",
       null,
-      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'processando', 'tr_pix_70', null, null, 'ana@pix', 'Pix Ana', 7000) AS res`,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'processando', 'tr_pix_70', null, null, 'ana@pix', 'Pix Ana', 7000, 'PENDING') AS res`,
       [pagAtivoId, EMPRESA_A],
     );
     expect(firstRow(syncDepois).res.ok).toBe(true);
@@ -763,7 +771,7 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
       db,
       "service_role",
       null,
-      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_pix_10', now(), null, 'k', 'Pix 10', 1000)`,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_pix_10', now(), null, 'k', 'Pix 10', 1000, 'DONE')`,
       [PAG_A4, EMPRESA_A],
     );
 
@@ -1066,7 +1074,7 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
         db,
         "service_role",
         null,
-        `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_a6_ok', now(), null, 'k', 'Pix A6', $3) AS res`,
+        `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_a6_ok', now(), null, 'k', 'Pix A6', $3, 'DONE') AS res`,
         [PAG_A6, EMPRESA_A, valInvalido],
       );
       expect(firstRow(resInv).res.ok).toBe(false);
@@ -1078,7 +1086,7 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
       db,
       "service_role",
       null,
-      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_a6_ok', now(), null, 'k', 'Pix A6', 1499) AS res`,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_a6_ok', now(), null, 'k', 'Pix A6', 1499, 'DONE') AS res`,
       [PAG_A6, EMPRESA_A],
     );
     expect(firstRow(res1c).res.ok).toBe(false);
@@ -1089,7 +1097,7 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
       db,
       "service_role",
       null,
-      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'aguardando_aprovacao', 'tr_a6_ok', null, '2FA', 'k', 'Pix A6', 1500) AS res`,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'aguardando_aprovacao', 'tr_a6_ok', null, '2FA', 'k', 'Pix A6', 1500, 'AWAITING_CRITICAL_ACTION_AUTHORIZATION') AS res`,
       [PAG_A6, EMPRESA_A],
     );
     expect(firstRow(res2fa).res.ok).toBe(true);
@@ -1115,7 +1123,7 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
           db,
           "service_role",
           null,
-          `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_a6_ok', now(), null, 'k', 'Pix A6', 1500) AS res`,
+          `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_a6_ok', now(), null, 'k', 'Pix A6', 1500, 'DONE') AS res`,
           [PAG_A6, EMPRESA_A],
         ),
       ),
@@ -1139,7 +1147,7 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
       db,
       "service_role",
       null,
-      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_a8_sem_res', now(), null, 'k', 'Pix A8', 500) AS res`,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_a8_sem_res', now(), null, 'k', 'Pix A8', 500, 'DONE') AS res`,
       [PAG_A8, EMPRESA_A],
     );
     expect(firstRow(resSemRes).res.ok).toBe(true);
@@ -1319,6 +1327,7 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
     );
     expect(byName.get("conciliar_fatura_plataforma_manual")).toHaveLength(1);
     expect(byName.get("efetivar_pagamento_pix_db")).toHaveLength(1);
+    expect(byName.get("efetivar_pagamento_pix_db")?.[0]).toContain("_status_oficial_asaas text");
     expect(byName.get("reverter_transferencia_pagamento_pix")).toHaveLength(1);
     expect(byName.get("rotacionar_tentativa_pagamento_pix")).toHaveLength(1);
   });
@@ -1704,5 +1713,379 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
     );
     expect(tentB.rows).toHaveLength(1);
     expect(firstRow(tentB).empresa_id).toBe(EMPRESA_B);
+  });
+
+  it("Rodada de Retenção e Estados — Seção 3 (P1): retenção permanente de tentativas_transferencia_pix (ON DELETE RESTRICT + bloqueio de DELETE físico)", async () => {
+    // 1) Inspeciona pg_constraint: exatamente 2 FKs (pagamentos e empresas), ambas ON DELETE RESTRICT ('r'), zero CASCADE ('c')
+    const fks = await db.query<{
+      conname: string;
+      tabela_alvo: string;
+      confdeltype: string;
+    }>(`
+      SELECT
+        c.conname,
+        c.confrelid::regclass::text AS tabela_alvo,
+        c.confdeltype::text AS confdeltype
+      FROM pg_constraint c
+      JOIN pg_class t ON t.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+      WHERE n.nspname = 'public'
+        AND t.relname = 'tentativas_transferencia_pix'
+        AND c.contype = 'f'
+      ORDER BY tabela_alvo
+    `);
+    expect(fks.rows).toHaveLength(2);
+    expect(fks.rows.every((fk) => fk.confdeltype === "r")).toBe(true);
+    expect(fks.rows.map((fk) => fk.tabela_alvo).sort()).toEqual(["empresas", "pagamentos"]);
+
+    // 2) Tentar excluir fisicamente pagamento com histórico Pix (PAG_A9) falha por ON DELETE RESTRICT
+    await expect(db.query(`DELETE FROM public.pagamentos WHERE id = $1`, [PAG_A9])).rejects.toThrow(
+      /violates (RESTRICT setting of )?foreign key constraint/i,
+    );
+
+    // 3) Tentar excluir fisicamente empresa com histórico Pix (EMPRESA_A) falha por ON DELETE RESTRICT
+    await expect(
+      db.query(`DELETE FROM public.empresas WHERE id = $1`, [EMPRESA_A]),
+    ).rejects.toThrow(/violates (RESTRICT setting of )?foreign key constraint/i);
+
+    // 4) DELETE direto em tentativas_transferencia_pix falha para authenticated, service_role e até owner (trigger)
+    await expect(
+      execComoRole(
+        db,
+        "authenticated",
+        USER_FIN_A,
+        `DELETE FROM public.tentativas_transferencia_pix WHERE pagamento_id = $1`,
+        [PAG_A9],
+      ),
+    ).rejects.toThrow(/permission denied/i);
+
+    await expect(
+      execComoRole(
+        db,
+        "service_role",
+        null,
+        `DELETE FROM public.tentativas_transferencia_pix WHERE pagamento_id = $1`,
+        [PAG_A9],
+      ),
+    ).rejects.toThrow(/permission denied/i);
+
+    await expect(
+      db.query(`DELETE FROM public.tentativas_transferencia_pix WHERE pagamento_id = $1`, [PAG_A9]),
+    ).rejects.toThrow(/Exclusão física de histórico.*é proibida/i);
+
+    // 5) Registros históricos permanecem 100% íntegros (as 3 tentativas de PAG_A9 intactas)
+    const countA9 = await db.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM public.tentativas_transferencia_pix WHERE pagamento_id = $1`,
+      [PAG_A9],
+    );
+    expect(firstRow(countA9).total).toBe(3);
+
+    // 6) Fluxo lógico de atualização (não destrutivo) continua funcionando normalmente
+    await expect(
+      db.query(`UPDATE public.empresas SET nome = 'Agência Alfa (Atualizada)' WHERE id = $1`, [
+        EMPRESA_A,
+      ]),
+    ).resolves.toBeDefined();
+  });
+
+  it("Rodada de Retenção e Estados — Seção 4 (P2): lista unificada de 12 status oficiais Asaas, coerência em efetivar_pagamento_pix_db e preservação do status real", async () => {
+    // Inicia PAG_A12 (R$ 1,00) e registra tentativa ativa
+    const ini12 = await execComoRole(
+      db,
+      "authenticated",
+      USER_FIN_A,
+      `SELECT public.iniciar_processamento_pagamento_pix($1) AS res`,
+      [PAG_A12],
+    );
+    expect(firstRow(ini12).res.ok).toBe(true);
+
+    const reg12 = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.registrar_txid_pagamento_pix($1, 'tr_a12_status') AS res`,
+      [PAG_A12],
+    );
+    expect(firstRow(reg12).res.ok).toBe(true);
+
+    // 1) Rejeita status não suportado em efetivar_pagamento_pix_db e atualizar_status_tentativa_pagamento_pix
+    await expect(
+      execComoRole(
+        db,
+        "service_role",
+        null,
+        `SELECT public.efetivar_pagamento_pix_db($1, $2, 'processando', 'tr_a12_status', null, null, 'k', 'Pix A12', 100, 'STATUS_INVENTADO')`,
+        [PAG_A12, EMPRESA_A],
+      ),
+    ).rejects.toThrow(/Status oficial do Asaas não suportado/i);
+
+    await expect(
+      execComoRole(
+        db,
+        "service_role",
+        null,
+        `SELECT public.atualizar_status_tentativa_pagamento_pix($1, 'tr_a12_status', 'STATUS_INVENTADO', null)`,
+        [PAG_A12],
+      ),
+    ).rejects.toThrow(/Status oficial do Asaas não suportado/i);
+
+    // 2) Constraint CHECK da tabela rejeita status fora da lista unificada
+    await expect(
+      db.query(
+        `UPDATE public.tentativas_transferencia_pix SET status_transferencia = 'INVALID_STATE' WHERE txid_parceiro = 'tr_a12_status'`,
+      ),
+    ).rejects.toThrow(/violates check constraint/i);
+
+    // 3) Rejeita pares incoerentes entre status da aplicação e status oficial Asaas (com auditoria)
+    for (const [statusApp, statusAsaas] of [
+      ["executado", "PENDING"],
+      ["executado", "IN_PROCESSING"],
+      ["processando", "DONE"],
+      ["aguardando_aprovacao", "BANK_PROCESSING"],
+    ] as const) {
+      const resInc = await execComoRole(
+        db,
+        "service_role",
+        null,
+        `SELECT public.efetivar_pagamento_pix_db($1, $2, $3, 'tr_a12_status', null, null, 'k', 'Pix A12', 100, $4) AS res`,
+        [PAG_A12, EMPRESA_A, statusApp, statusAsaas],
+      );
+      expect(firstRow(resInc).res.ok).toBe(false);
+      expect(firstRow(resInc).res.motivo).toBe("status_oficial_incompativel");
+    }
+
+    // 4) Preserva literalmente cada status intermediário real do Asaas (sem substituir por PENDING genérico)
+    for (const [statusApp, statusAsaas] of [
+      ["processando", "BANK_PROCESSING"],
+      ["processando", "IN_PROCESSING"],
+      ["processando", "SCHEDULED"],
+      ["aguardando_aprovacao", "AWAITING_CRITICAL_ACTION_AUTHORIZATION"],
+    ] as const) {
+      const resStep = await execComoRole(
+        db,
+        "service_role",
+        null,
+        `SELECT public.efetivar_pagamento_pix_db($1, $2, $3, 'tr_a12_status', null, null, 'k', 'Pix A12', 100, $4) AS res`,
+        [PAG_A12, EMPRESA_A, statusApp, statusAsaas],
+      );
+      expect(firstRow(resStep).res.ok).toBe(true);
+      expect(firstRow(resStep).res.status_oficial_asaas).toBe(statusAsaas);
+
+      const stRow = await db.query<{ status_transferencia: string }>(
+        `SELECT status_transferencia FROM public.tentativas_transferencia_pix WHERE txid_parceiro = 'tr_a12_status'`,
+      );
+      expect(firstRow(stRow).status_transferencia).toBe(statusAsaas);
+    }
+
+    // 5) Consolida com CONFIRMED e garante que replay posterior de PENDING NÃO rebaixa CONFIRMED
+    const resConf = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_a12_status', now(), null, 'k', 'Pix A12', 100, 'CONFIRMED') AS res`,
+      [PAG_A12, EMPRESA_A],
+    );
+    expect(firstRow(resConf).res.ok).toBe(true);
+    expect(firstRow(resConf).res.debito_inserido).toBe(true);
+
+    const resReplayPending = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'processando', 'tr_a12_status', null, null, 'k', 'Pix A12', 100, 'PENDING') AS res`,
+      [PAG_A12, EMPRESA_A],
+    );
+    expect(firstRow(resReplayPending).res.ok).toBe(true);
+    expect(firstRow(resReplayPending).res.status).toBe("executado");
+
+    const stFinal = await db.query<{ status_transferencia: string }>(
+      `SELECT status_transferencia FROM public.tentativas_transferencia_pix WHERE txid_parceiro = 'tr_a12_status'`,
+    );
+    expect(firstRow(stFinal).status_transferencia).toBe("CONFIRMED");
+  });
+
+  it("Rodada de Retenção e Estados — Seção 6: webhooks atrasados de tentativa Pix antiga/encerrada após rotação são bloqueados e preservam tentativa atual e reserva", async () => {
+    // Inicia PAG_A13 (R$ 1,00), registra tentativa #1 (tr_a13_t1) e rotaciona após FAILED oficial
+    const ini13 = await execComoRole(
+      db,
+      "authenticated",
+      USER_FIN_A,
+      `SELECT public.iniciar_processamento_pagamento_pix($1) AS res`,
+      [PAG_A13],
+    );
+    expect(firstRow(ini13).res.ok).toBe(true);
+
+    await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.registrar_txid_pagamento_pix($1, 'tr_a13_t1')`,
+      [PAG_A13],
+    );
+
+    const rot13 = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.rotacionar_tentativa_pagamento_pix($1::uuid, 'tr_a13_t1', 'FAILED', $2::text, 100, 'Falha definitiva T1') AS res`,
+      [PAG_A13, PAG_A13],
+    );
+    expect(firstRow(rot13).res.ok).toBe(true);
+
+    // A) Janela crítica pós-rotação (pagamentos.txid_parceiro IS NULL antes do POST da tentativa #2):
+    //    Qualquer evento atrasado de tr_a13_t1 (DONE, FAILED, CANCELLED, REVERSED ou reconciliação) é rejeitado!
+    const lateDoneJanela = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, NULL, 'executado', 'tr_a13_t1', now(), null, null, 'Late DONE', 100, 'DONE') AS res`,
+      [PAG_A13],
+    );
+    expect(firstRow(lateDoneJanela).res.ok).toBe(false);
+    expect(firstRow(lateDoneJanela).res.motivo).toBe("txid_tentativa_encerrada");
+
+    const lateFailJanela = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.reverter_transferencia_pagamento_pix($1::uuid, 'falhou', 'Late FAIL', 'Late FAIL', 'tr_a13_t1', $2::text, 'FAILED') AS res`,
+      [PAG_A13, PAG_A13],
+    );
+    expect(firstRow(lateFailJanela).res.ok).toBe(false);
+    expect(firstRow(lateFailJanela).res.motivo).toBe("txid_tentativa_encerrada");
+
+    const lateRecJanela = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.marcar_pagamento_reconciliacao_pendente($1, 'Late event', 'tr_a13_t1') AS res`,
+      [PAG_A13],
+    );
+    expect(firstRow(lateRecJanela).res.ok).toBe(false);
+    expect(firstRow(lateRecJanela).res.motivo).toBe("txid_tentativa_encerrada");
+
+    // B) Registra Tentativa #2 ativa (tr_a13_t2)
+    const regT2 = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.registrar_txid_pagamento_pix($1, 'tr_a13_t2') AS res`,
+      [PAG_A13],
+    );
+    expect(firstRow(regT2).res.ok).toBe(true);
+    expect(firstRow(regT2).res.numero_tentativa).toBe(2);
+
+    // Webhooks atrasados da Tentativa #1 (TRANSFER_DONE, TRANSFER_FAILED, TRANSFER_CANCELLED, TRANSFER_REVERSED)
+    // NÃO sobrescrevem txid_parceiro, NÃO alteram tentativa #2, NÃO liberam reserva, NÃO debitam/creditam!
+    const lateDoneT1 = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, NULL, 'executado', 'tr_a13_t1', now(), null, null, 'Late DONE T1', 100, 'DONE') AS res`,
+      [PAG_A13],
+    );
+    expect(firstRow(lateDoneT1).res.ok).toBe(false);
+    expect(firstRow(lateDoneT1).res.motivo).toBe("txid_tentativa_encerrada");
+
+    for (const [stFinal, stOficial] of [
+      ["falhou", "FAILED"],
+      ["falhou", "CANCELLED"],
+      ["estornado", "REVERSED"],
+    ] as const) {
+      const lateRevT1 = await execComoRole(
+        db,
+        "service_role",
+        null,
+        `SELECT public.reverter_transferencia_pagamento_pix($1::uuid, $2, 'Late event T1', 'Late T1', 'tr_a13_t1', $3::text, $4) AS res`,
+        [PAG_A13, stFinal, PAG_A13, stOficial],
+      );
+      expect(firstRow(lateRevT1).res.ok).toBe(false);
+      expect(firstRow(lateRevT1).res.motivo).toBe("txid_tentativa_encerrada");
+    }
+
+    // Verifica integridade pós-ataque/atraso: txid ainda é tr_a13_t2, reserva ainda 'ativa', 0 movimentos contábeis
+    const pag13Mid = await db.query<{ status: string; txid_parceiro: string }>(
+      `SELECT status::text, txid_parceiro FROM public.pagamentos WHERE id = $1`,
+      [PAG_A13],
+    );
+    expect(firstRow(pag13Mid).txid_parceiro).toBe("tr_a13_t2");
+    expect(firstRow(pag13Mid).status).toBe("processando");
+
+    const res13Mid = await db.query<{ status: string }>(
+      `SELECT status FROM public.reservas_saldo WHERE pagamento_id = $1`,
+      [PAG_A13],
+    );
+    expect(firstRow(res13Mid).status).toBe("ativa");
+
+    const movs13Mid = await db.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM public.movimentos_saldo WHERE pagamento_id = $1`,
+      [PAG_A13],
+    );
+    expect(firstRow(movs13Mid).total).toBe(0);
+
+    // Divergências foram registradas em auditoria_inconsistencias_financeiras
+    const aud13 = await db.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM public.auditoria_inconsistencias_financeiras WHERE recurso_id = $1`,
+      [PAG_A13],
+    );
+    expect(firstRow(aud13).total).toBeGreaterThanOrEqual(2);
+
+    // C) Consolidação legítima da Tentativa #2 (tr_a13_t2) conclui normalmente com 1 débito único
+    const okT2 = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, NULL, 'executado', 'tr_a13_t2', now(), null, null, 'Pix T2 ok', 100, 'CONFIRMED') AS res`,
+      [PAG_A13],
+    );
+    expect(firstRow(okT2).res.ok).toBe(true);
+    expect(firstRow(okT2).res.debito_inserido).toBe(true);
+
+    const hist13 = await db.query<{
+      numero_tentativa: number;
+      txid_parceiro: string;
+      status_transferencia: string;
+      ativa: boolean;
+    }>(
+      `SELECT numero_tentativa, txid_parceiro, status_transferencia, ativa
+       FROM public.tentativas_transferencia_pix
+       WHERE pagamento_id = $1
+       ORDER BY numero_tentativa ASC`,
+      [PAG_A13],
+    );
+    expect(hist13.rows).toEqual([
+      {
+        numero_tentativa: 1,
+        txid_parceiro: "tr_a13_t1",
+        status_transferencia: "FAILED",
+        ativa: false,
+      },
+      {
+        numero_tentativa: 2,
+        txid_parceiro: "tr_a13_t2",
+        status_transferencia: "CONFIRMED",
+        ativa: true,
+      },
+    ]);
+  });
+
+  it("Rodada de Retenção e Estados — Seção 2 (P1 no PostgreSQL): conciliar_fatura_plataforma_manual valida tamanho da justificativa (5..500 chars) independentemente do backend", async () => {
+    for (const justInvalida of ["", "     ", "abcd", "x".repeat(501)]) {
+      await expect(
+        execComoRole(
+          db,
+          "service_role",
+          null,
+          `SELECT public.conciliar_fatura_plataforma_manual($1::uuid, $2::uuid, $3::text, 499.00, 'pix')`,
+          [FATURA_B1, USER_MASTER, justInvalida],
+        ),
+      ).rejects.toThrow(/Justificativa/i);
+    }
+
+    const fatB1 = await db.query<{ status: string }>(
+      `SELECT status FROM public.faturas_plataforma WHERE id = $1`,
+      [FATURA_B1],
+    );
+    expect(firstRow(fatB1).status).toBe("pendente");
   });
 });

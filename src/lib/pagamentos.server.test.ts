@@ -9,6 +9,7 @@ import {
 } from "./asaas.server.ts";
 import {
   ErroAuditoriaFinanceira,
+  ErroReconciliacaoPendente,
   enviarPix,
   monitorarReservasProlongadas,
   reconciliarPagamentoPix,
@@ -1297,6 +1298,172 @@ describe("Pagamentos Pix & Reconciliação Documentada Asaas (Etapas 2, 3, 4 e 5
             c.fn === "marcar_pagamento_reconciliacao_pendente" && c.args._txid === "tr_aud_fail",
         ),
       ).toBe(true);
+    });
+  });
+
+  describe("Rodada de Retenção e Alinhamento — Seções 4 e 5 (P2)", () => {
+    it("Seção 4: preserva o status oficial real do Asaas (PENDING, BANK_PROCESSING, IN_PROCESSING, SCHEDULED, AWAITING_CRITICAL_ACTION_AUTHORIZATION, DONE, CONFIRMED) em efetivar_pagamento_pix_db", async () => {
+      const casos: Array<{
+        statusAsaas: string;
+        statusEsperadoApp: "processando" | "aguardando_aprovacao" | "executado";
+      }> = [
+        { statusAsaas: "PENDING", statusEsperadoApp: "processando" },
+        { statusAsaas: "BANK_PROCESSING", statusEsperadoApp: "processando" },
+        { statusAsaas: "IN_PROCESSING", statusEsperadoApp: "processando" },
+        { statusAsaas: "SCHEDULED", statusEsperadoApp: "processando" },
+        {
+          statusAsaas: "AWAITING_CRITICAL_ACTION_AUTHORIZATION",
+          statusEsperadoApp: "aguardando_aprovacao",
+        },
+        { statusAsaas: "DONE", statusEsperadoApp: "executado" },
+        { statusAsaas: "CONFIRMED", statusEsperadoApp: "executado" },
+      ];
+
+      for (const caso of casos) {
+        const txid = `tr_status_${caso.statusAsaas.toLowerCase()}`;
+        const { supabaseUser, supabaseAdmin, adminRpcCalls } = criarMockSupabasePair({
+          pagamento: criarPagamentoFixture(),
+        });
+
+        const res = await enviarPix(supabaseUser, "pag_001", "emp_001", {
+          supabaseAdmin,
+          exigirRecursoPlano: vi.fn().mockResolvedValue(undefined),
+          transferirPix: vi.fn().mockResolvedValue({
+            id: txid,
+            status: caso.statusAsaas,
+            value: 350,
+            externalReference: "pag_001",
+          }),
+          buscarTransferenciaConfirmada: vi.fn().mockResolvedValue({
+            status: "encontrada",
+            consultaCompleta: true,
+            valorCentavos: 35000,
+            transferencia: {
+              id: txid,
+              status: caso.statusAsaas,
+              value: 350,
+              externalReference: "pag_001",
+              pixAddressKey: "ana@exemplo.com",
+            },
+          }),
+        });
+
+        expect(res.status).toBe(caso.statusEsperadoApp);
+        const chamadaEfet = adminRpcCalls.find((c) => c.fn === "efetivar_pagamento_pix_db");
+        expect(chamadaEfet?.args).toMatchObject({
+          _status_final: caso.statusEsperadoApp,
+          _status_oficial_asaas: caso.statusAsaas,
+          _txid: txid,
+        });
+      }
+    });
+
+    it("Seção 5: falha em marcar_pagamento_reconciliacao_pendente (erro RPC, resposta vazia ou ok: false) lança ErroReconciliacaoPendente sem ocultar erro, sem liberar reserva, sem 2º POST e sem recursão", async () => {
+      const respostasFalhas = [
+        { data: null, error: { message: "connection refused" } },
+        { data: null, error: null },
+        { data: { ok: false, erro: "lock timeout" }, error: null },
+      ];
+
+      for (const respFalha of respostasFalhas) {
+        const { supabaseUser, supabaseAdmin, adminRpcCalls } = criarMockSupabasePair({
+          pagamento: criarPagamentoFixture(),
+          rpcHandlers: {
+            marcar_pagamento_reconciliacao_pendente: () => respFalha,
+          },
+        });
+        const transferirPix = vi.fn().mockResolvedValue({
+          id: "tr_rec_fail",
+          status: "PENDING",
+          value: 350,
+          externalReference: "pag_001",
+        });
+
+        let erroCapturado: unknown = null;
+        try {
+          await enviarPix(supabaseUser, "pag_001", "emp_001", {
+            supabaseAdmin,
+            exigirRecursoPlano: vi.fn().mockResolvedValue(undefined),
+            transferirPix,
+            buscarTransferenciaConfirmada: vi.fn().mockResolvedValue({
+              status: "incompleta",
+              consultaCompleta: false,
+              motivo: "Timeout 504 ao consultar GET /transfers/tr_rec_fail",
+            }),
+          });
+        } catch (err) {
+          erroCapturado = err;
+        }
+
+        expect(erroCapturado).toBeInstanceOf(ErroReconciliacaoPendente);
+        expect(erroCapturado).toBeInstanceOf(AggregateError);
+        const agg = erroCapturado as ErroReconciliacaoPendente;
+        expect(agg.pagamentoId).toBe("pag_001");
+        expect(agg.txid).toBe("tr_rec_fail");
+        expect(agg.reservaPreservada).toBe(true);
+        expect(agg.errors).toHaveLength(2);
+        expect(agg.message).toMatch(/Timeout 504/i);
+        expect(agg.message).toMatch(/reconciliacao_pendente/i);
+
+        expect(transferirPix).toHaveBeenCalledTimes(1);
+        expect(adminRpcCalls.some((c) => c.fn === "liberar_reserva_pagamento_pix")).toBe(false);
+        expect(adminRpcCalls.some((c) => c.fn === "efetivar_pagamento_pix_db")).toBe(false);
+        // Zero recursão: registrar_divergencia_financeira foi chamada apenas 1 vez (para a consulta incompleta)
+        expect(
+          adminRpcCalls.filter((c) => c.fn === "registrar_divergencia_financeira"),
+        ).toHaveLength(1);
+      }
+    });
+
+    it("Seção 5: falha ao liberar reserva seguida de falha em marcar_pagamento_reconciliacao_pendente propaga ErroReconciliacaoPendente", async () => {
+      const { supabaseUser, supabaseAdmin, adminRpcCalls } = criarMockSupabasePair({
+        pagamento: criarPagamentoFixture(),
+        rpcHandlers: {
+          liberar_reserva_pagamento_pix: () => ({
+            data: { ok: false, erro: "falha transacional na liberação" },
+            error: null,
+          }),
+          marcar_pagamento_reconciliacao_pendente: () => ({
+            data: null,
+            error: { message: "banco indisponível" },
+          }),
+        },
+      });
+      const transferirPix = vi.fn().mockRejectedValue(new AsaasError("Chave Pix inválida", 400));
+
+      await expect(
+        enviarPix(supabaseUser, "pag_001", "emp_001", {
+          supabaseAdmin,
+          exigirRecursoPlano: vi.fn().mockResolvedValue(undefined),
+          transferirPix,
+        }),
+      ).rejects.toBeInstanceOf(ErroReconciliacaoPendente);
+
+      expect(transferirPix).toHaveBeenCalledTimes(1);
+      expect(adminRpcCalls.some((c) => c.fn === "efetivar_pagamento_pix_db")).toBe(false);
+    });
+
+    it("Seção 5: reconciliarPagamentoPix propaga erro quando marcar_pagamento_reconciliacao_pendente falha (não declara sucesso fictício)", async () => {
+      const { supabaseUser, supabaseAdmin } = criarMockSupabasePair({
+        pagamento: criarPagamentoFixture({ status: "processando", txid_parceiro: "tr_rec_err" }),
+        rpcHandlers: {
+          marcar_pagamento_reconciliacao_pendente: () => ({
+            data: { ok: false, erro: "falha de persistência" },
+            error: null,
+          }),
+        },
+      });
+
+      await expect(
+        reconciliarPagamentoPix(supabaseUser, "pag_001", "emp_001", {
+          supabaseAdmin,
+          buscarTransferenciaConfirmada: vi.fn().mockResolvedValue({
+            status: "incompleta",
+            consultaCompleta: false,
+            motivo: "Asaas 503",
+          }),
+        }),
+      ).rejects.toThrow(/falha de persistência/i);
     });
   });
 });

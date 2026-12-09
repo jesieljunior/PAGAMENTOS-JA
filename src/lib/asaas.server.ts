@@ -352,6 +352,23 @@ export function normalizarChavePix(chave: string): {
   return { chave: chaveFormatada, tipo };
 }
 
+export const STATUS_TRANSFERENCIA_OFICIAL_ASAAS = [
+  "PENDING",
+  "BANK_PROCESSING",
+  "IN_PROCESSING",
+  "SCHEDULED",
+  "AWAITING_CRITICAL_ACTION_AUTHORIZATION",
+  "DONE",
+  "CONFIRMED",
+  "FAILED",
+  "CANCELLED",
+  "REVERSED",
+  "REFUNDED",
+  "UNKNOWN",
+] as const;
+
+export type StatusTransferenciaOficialAsaas = (typeof STATUS_TRANSFERENCIA_OFICIAL_ASAAS)[number];
+
 export type TransferenciaAsaas = {
   id: string;
   status: string;

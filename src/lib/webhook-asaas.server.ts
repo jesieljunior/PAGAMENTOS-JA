@@ -34,9 +34,16 @@ const MOTIVOS_REJEICAO_AUDITADA = new Set([
   "referencia_divergente",
   "txid_ausente",
   "txid_divergente",
+  "txid_tentativa_encerrada",
+  "txid_outro_pagamento",
   "status_oficial_incompativel",
   "cobranca_cancelada",
   "taxa_superior_cobranca",
+]);
+const MOTIVOS_CONFLITO_TENTATIVA_ANTIGA = new Set([
+  "txid_divergente",
+  "txid_tentativa_encerrada",
+  "txid_outro_pagamento",
 ]);
 
 export interface WebhookAsaasDeps {
@@ -163,7 +170,10 @@ async function registrarDivergenciaPersistente(
     } | null;
     if (
       resultadoRec &&
-      (resultadoRec.conflito_txid === true || resultadoRec.motivo === "txid_divergente")
+      (resultadoRec.conflito_txid === true ||
+        resultadoRec.motivo === "txid_divergente" ||
+        resultadoRec.motivo === "txid_tentativa_encerrada" ||
+        resultadoRec.motivo === "txid_outro_pagamento")
     ) {
       // PostgreSQL preservou o TXID original, manteve a reserva ativa e auditou o conflito
       console.warn(
@@ -757,7 +767,7 @@ export async function processarWebhookAsaasRequest(
           }
 
           if (valorConfirmadoCentavos !== null) {
-            // Consolidação contábil unificada via RPC service_role com valor confirmado obrigatório
+            // Consolidação contábil unificada via RPC service_role com valor confirmado e status oficial obrigatórios
             const { data: resCons, error: errCons } = await supabaseAdmin.rpc(
               "efetivar_pagamento_pix_db",
               {
@@ -770,6 +780,7 @@ export async function processarWebhookAsaasRequest(
                 _chave_pix: null,
                 _descricao_debito: "Pix confirmado via Asaas",
                 _valor_confirmado_centavos: valorConfirmadoCentavos,
+                _status_oficial_asaas: statusOficial,
               },
             );
             exigirSemErro(errCons, "efetivar_pagamento_pix_db (webhook TRANSFER_DONE)");
@@ -780,7 +791,8 @@ export async function processarWebhookAsaasRequest(
                 const motivo =
                   resultado.erro ??
                   `Consolidação de transferência bloqueada (${resultado.motivo}).`;
-                if (resultado.motivo !== "nao_encontrada") {
+                if (MOTIVOS_CONFLITO_TENTATIVA_ANTIGA.has(resultado.motivo)) {
+                  // Seção 6: evento atrasado/conflitante de tentativa antiga — registra auditoria SEM alterar estado/TXID/reserva da tentativa atual
                   await registrarDivergenciaPersistente(supabaseAdmin, {
                     tipoInconsistencia: `webhook_transfer_done_${resultado.motivo}`,
                     recursoTipo: "pagamento",
@@ -789,12 +801,27 @@ export async function processarWebhookAsaasRequest(
                       evento,
                       transfer_id: idOficial,
                       valor_confirmado_centavos: valorConfirmadoCentavos,
+                      status_oficial: statusOficial,
+                      motivo: resultado.motivo,
+                      erro: resultado.erro ?? null,
+                    },
+                  });
+                } else if (resultado.motivo !== "nao_encontrada") {
+                  await registrarDivergenciaPersistente(supabaseAdmin, {
+                    tipoInconsistencia: `webhook_transfer_done_${resultado.motivo}`,
+                    recursoTipo: "pagamento",
+                    recursoId: refOficial,
+                    detalhes: {
+                      evento,
+                      transfer_id: idOficial,
+                      valor_confirmado_centavos: valorConfirmadoCentavos,
+                      status_oficial: statusOficial,
                       motivo: resultado.motivo,
                       erro: resultado.erro ?? null,
                     },
                     pagamentoIdParaProteger: refOficial,
                     motivoProtecao: motivo,
-                    txidParaPreservar: resultado.motivo === "txid_divergente" ? null : idOficial,
+                    txidParaPreservar: idOficial,
                   });
                 } else {
                   await registrarDivergenciaPersistente(supabaseAdmin, {
@@ -968,14 +995,32 @@ export async function processarWebhookAsaasRequest(
           });
           motivoRevisaoManual = motivo;
         } else {
-          // Valida precisão monetária em centavos inteiros e confere contra o pagamento quando consultável
+          // Valida precisão monetária em centavos inteiros e confere identidade/valor contra o pagamento quando consultável
           let valorValido = true;
           try {
             const valorCentavosOficial = parseParaCentavos(transferenciaOficial.value);
             const pagInterno = await localizarPagamentoPorTxidOuRef(supabaseAdmin, {
               referencia: refOficial,
             });
-            if (pagInterno && typeof pagInterno.valor === "number") {
+            const txidAtualInterno = pagInterno?.txid_parceiro?.trim() || null;
+
+            if (txidAtualInterno && txidAtualInterno !== idOficial) {
+              // Seção 6: webhook atrasado/conflitante referente a outro TXID — registra divergência SEM tocar na tentativa atual
+              const motivo = `Evento ${evento} para transferência ${idOficial} diverge do TXID atual (${txidAtualInterno}) do pagamento ${refOficial}; tentativa atual preservada.`;
+              await registrarDivergenciaPersistente(supabaseAdmin, {
+                tipoInconsistencia: "reversao_txid_tentativa_antiga",
+                recursoTipo: "pagamento",
+                recursoId: refOficial,
+                detalhes: {
+                  evento,
+                  transfer_id_recebido: idOficial,
+                  txid_atual_pagamento: txidAtualInterno,
+                  status_oficial: statusOficial,
+                },
+              });
+              motivoRevisaoManual = motivo;
+              valorValido = false;
+            } else if (pagInterno && typeof pagInterno.valor === "number") {
               const valorCentavosInterno = parseParaCentavos(pagInterno.valor);
               if (valorCentavosOficial !== valorCentavosInterno) {
                 const motivo = `Valor da transferência ${transferId} (${centavosParaReais(valorCentavosOficial).toFixed(2)}) diverge do pagamento ${refOficial} (${centavosParaReais(valorCentavosInterno).toFixed(2)}) em ${evento}.`;
@@ -1037,6 +1082,20 @@ export async function processarWebhookAsaasRequest(
             const resultado = resRpc as { ok?: boolean; motivo?: string; erro?: string } | null;
             if (!resultado?.ok) {
               if (resultado?.motivo && MOTIVOS_REJEICAO_AUDITADA.has(resultado.motivo)) {
+                if (MOTIVOS_CONFLITO_TENTATIVA_ANTIGA.has(resultado.motivo)) {
+                  await registrarDivergenciaPersistente(supabaseAdmin, {
+                    tipoInconsistencia: `webhook_reversao_${resultado.motivo}`,
+                    recursoTipo: "pagamento",
+                    recursoId: refOficial,
+                    detalhes: {
+                      evento,
+                      transfer_id: idOficial,
+                      status_oficial: statusOficial,
+                      motivo: resultado.motivo,
+                      erro: resultado.erro ?? null,
+                    },
+                  });
+                }
                 motivoRevisaoManual =
                   resultado.erro ?? `Reversão bloqueada com auditoria (${resultado.motivo}).`;
               } else {

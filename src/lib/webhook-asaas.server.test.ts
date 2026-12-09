@@ -29,6 +29,7 @@ type MockDbConfig = {
   faturaById?: any;
   faturaByRef?: any;
   cobrancaByParceiroId?: any;
+  pagamentoById?: any;
   updateErrors?: Record<string, { message: string } | null>;
 };
 
@@ -108,6 +109,9 @@ function criarMockSupabaseAdmin(config: MockDbConfig = {}) {
         }
         if (table === "cobrancas") {
           return { data: config.cobrancaByParceiroId ?? null, error: null };
+        }
+        if (table === "pagamentos") {
+          return { data: config.pagamentoById ?? null, error: null };
         }
         return { data: null, error: null };
       },
@@ -1092,6 +1096,243 @@ describe("Webhook Asaas endurecido (ACH-01..ACH-10 e Etapa 4)", () => {
           (c) => c.fn === "concluir_lease_webhook" && c.args._status === "revisao_manual",
         ),
       ).toBe(true);
+    });
+  });
+
+  describe("Rodada de Retenção e Alinhamento — Seções 4 e 6: _status_oficial_asaas e Webhooks Atrasados de Tentativa Antiga", () => {
+    it("TRANSFER_CONFIRMED envia _status_oficial_asaas='CONFIRMED' (sem converter para DONE/PENDING)", async () => {
+      const { supabaseAdmin, rpcCalls } = criarMockSupabaseAdmin({
+        rpcHandlers: {
+          efetivar_pagamento_pix_db: () => ({
+            data: { ok: true, status: "executado", status_oficial_asaas: "CONFIRMED" },
+            error: null,
+          }),
+        },
+      });
+
+      const res = await processarWebhookAsaasRequest(
+        criarRequestWebhook({
+          id: "evt_tr_confirmed_atual",
+          event: "TRANSFER_CONFIRMED",
+          transfer: { id: "tr_tentativa_2", externalReference: "pag_001" },
+        }),
+        {
+          supabaseAdmin,
+          obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+            id: "tr_tentativa_2",
+            status: "CONFIRMED",
+            value: 350,
+            externalReference: "pag_001",
+          }),
+          webhookToken: VALID_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("ok");
+      expect(rpcCalls.find((c) => c.fn === "efetivar_pagamento_pix_db")?.args).toMatchObject({
+        _pagamento_id: "pag_001",
+        _txid: "tr_tentativa_2",
+        _status_final: "executado",
+        _status_oficial_asaas: "CONFIRMED",
+        _valor_confirmado_centavos: 35000,
+      });
+    });
+
+    it("Seção 6: webhook atrasado TRANSFER_DONE da tentativa #1 após rotação NÃO altera tentativa #2, registra divergência e encerra em revisao_manual", async () => {
+      const { supabaseAdmin, rpcCalls } = criarMockSupabaseAdmin({
+        rpcHandlers: {
+          efetivar_pagamento_pix_db: () => ({
+            data: {
+              ok: false,
+              motivo: "txid_tentativa_encerrada",
+              erro: "Evento referente a tentativa Pix anterior já encerrada; tentativa atual e reserva preservadas.",
+            },
+            error: null,
+          }),
+        },
+      });
+
+      const res = await processarWebhookAsaasRequest(
+        criarRequestWebhook({
+          id: "evt_late_done_t1",
+          event: "TRANSFER_DONE",
+          transfer: { id: "tr_tentativa_1", externalReference: "pag_001" },
+        }),
+        {
+          supabaseAdmin,
+          obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+            id: "tr_tentativa_1",
+            status: "DONE",
+            value: 350,
+            externalReference: "pag_001",
+          }),
+          webhookToken: VALID_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("revisao_manual");
+      // Não pode corromper o estado/TXID da tentativa #2 via marcar_pagamento_reconciliacao_pendente
+      expect(rpcCalls.some((c) => c.fn === "marcar_pagamento_reconciliacao_pendente")).toBe(false);
+      expect(
+        rpcCalls.some(
+          (c) =>
+            c.fn === "registrar_divergencia_financeira" &&
+            c.args._tipo_inconsistencia === "webhook_transfer_done_txid_tentativa_encerrada",
+        ),
+      ).toBe(true);
+      expect(
+        rpcCalls.some(
+          (c) => c.fn === "concluir_lease_webhook" && c.args._status === "revisao_manual",
+        ),
+      ).toBe(true);
+    });
+
+    it("Seção 6: webhooks atrasados TRANSFER_FAILED, TRANSFER_CANCELLED e TRANSFER_REVERSED da tentativa #1 após rotação NÃO revertem nem liberam reserva da tentativa #2", async () => {
+      const eventosAntigos: Array<{
+        id: string;
+        event: "TRANSFER_FAILED" | "TRANSFER_CANCELLED" | "TRANSFER_REVERSED";
+        statusOficial: string;
+      }> = [
+        { id: "evt_late_fail_t1", event: "TRANSFER_FAILED", statusOficial: "FAILED" },
+        { id: "evt_late_cancel_t1", event: "TRANSFER_CANCELLED", statusOficial: "CANCELLED" },
+        { id: "evt_late_rev_t1", event: "TRANSFER_REVERSED", statusOficial: "REVERSED" },
+      ];
+
+      for (const caso of eventosAntigos) {
+        const { supabaseAdmin, rpcCalls } = criarMockSupabaseAdmin({
+          pagamentoById: {
+            id: "pag_001",
+            valor: 350,
+            status: "processando",
+            txid_parceiro: "tr_tentativa_2",
+          },
+        });
+
+        const res = await processarWebhookAsaasRequest(
+          criarRequestWebhook({
+            id: caso.id,
+            event: caso.event,
+            transfer: { id: "tr_tentativa_1", externalReference: "pag_001" },
+          }),
+          {
+            supabaseAdmin,
+            obterCobrancaAsaas: vi.fn(),
+            obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+              id: "tr_tentativa_1",
+              status: caso.statusOficial,
+              value: 350,
+              externalReference: "pag_001",
+            }),
+            webhookToken: VALID_TOKEN,
+            asaasApiKey: API_KEY,
+          },
+        );
+
+        expect(res.status).toBe(200);
+        expect(await res.text()).toBe("revisao_manual");
+        expect(rpcCalls.some((c) => c.fn === "reverter_transferencia_pagamento_pix")).toBe(false);
+        expect(rpcCalls.some((c) => c.fn === "marcar_pagamento_reconciliacao_pendente")).toBe(
+          false,
+        );
+        expect(
+          rpcCalls.some(
+            (c) =>
+              c.fn === "registrar_divergencia_financeira" &&
+              c.args._tipo_inconsistencia === "reversao_txid_tentativa_antiga",
+          ),
+        ).toBe(true);
+      }
+    });
+
+    it("Seção 6: webhook atrasado da tentativa encerrada durante janela pós-rotação (txid_parceiro null) é bloqueado pela RPC com txid_tentativa_encerrada e evento repetido é ignorado por idempotência", async () => {
+      // 1) Durante janela pós-rotação, RPC retorna txid_tentativa_encerrada
+      const mockJanela = criarMockSupabaseAdmin({
+        pagamentoById: {
+          id: "pag_001",
+          valor: 350,
+          status: "processando",
+          txid_parceiro: null,
+        },
+        rpcHandlers: {
+          reverter_transferencia_pagamento_pix: () => ({
+            data: {
+              ok: false,
+              motivo: "txid_tentativa_encerrada",
+              erro: "Tentativa anterior encerrada.",
+            },
+            error: null,
+          }),
+        },
+      });
+
+      const resJanela = await processarWebhookAsaasRequest(
+        criarRequestWebhook({
+          id: "evt_late_janela_t1",
+          event: "TRANSFER_FAILED",
+          transfer: { id: "tr_tentativa_1", externalReference: "pag_001" },
+        }),
+        {
+          supabaseAdmin: mockJanela.supabaseAdmin,
+          obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+            id: "tr_tentativa_1",
+            status: "FAILED",
+            value: 350,
+            externalReference: "pag_001",
+          }),
+          webhookToken: VALID_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+
+      expect(resJanela.status).toBe(200);
+      expect(await resJanela.text()).toBe("revisao_manual");
+      expect(
+        mockJanela.rpcCalls.some((c) => c.fn === "marcar_pagamento_reconciliacao_pendente"),
+      ).toBe(false);
+      expect(
+        mockJanela.rpcCalls.some(
+          (c) =>
+            c.fn === "registrar_divergencia_financeira" &&
+            c.args._tipo_inconsistencia === "webhook_reversao_txid_tentativa_encerrada",
+        ),
+      ).toBe(true);
+
+      // 2) Reenvio repetido do mesmo evento da tentativa anterior → lease já encerrado retorna HTTP 200 sem efeitos
+      const mockRepetido = criarMockSupabaseAdmin({
+        rpcHandlers: {
+          adquirir_lease_webhook: () => ({
+            data: { acao: "ja_processado", status_atual: "revisao_manual" },
+            error: null,
+          }),
+        },
+      });
+      const obterTransferencia = vi.fn();
+
+      const resRep = await processarWebhookAsaasRequest(
+        criarRequestWebhook({
+          id: "evt_late_janela_t1",
+          event: "TRANSFER_FAILED",
+          transfer: { id: "tr_tentativa_1", externalReference: "pag_001" },
+        }),
+        {
+          supabaseAdmin: mockRepetido.supabaseAdmin,
+          obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: obterTransferencia,
+          webhookToken: VALID_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+
+      expect(resRep.status).toBe(200);
+      expect(obterTransferencia).not.toHaveBeenCalled();
+      expect(mockRepetido.rpcCalls).toHaveLength(1);
     });
   });
 });

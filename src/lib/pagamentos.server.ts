@@ -20,6 +20,7 @@ import {
   AsaasError,
   buscarTransferenciaConfirmadaNoAsaas,
   type ResultadoBuscaTransferenciaAsaas,
+  type StatusTransferenciaOficialAsaas,
   type TransferenciaAsaas,
 } from "@/lib/asaas.server";
 import type { StatusPagamento } from "@/lib/dominio";
@@ -37,6 +38,45 @@ export class ErroAuditoriaFinanceira extends Error {
   ) {
     super(message);
     this.name = "ErroAuditoriaFinanceira";
+  }
+}
+
+/**
+ * Erro operacional explícito disparado quando a marcação de `reconciliacao_pendente` falha
+ * após um erro primário. Preserva ambos os erros (original + secundário) via AggregateError,
+ * jamais ocultando a falha nem liberando a reserva financeira.
+ */
+export class ErroReconciliacaoPendente extends AggregateError {
+  readonly pagamentoId: string;
+  readonly txid: string | null;
+  readonly erroOriginal: unknown;
+  readonly erroReconciliacao: unknown;
+  readonly reservaPreservada = true;
+
+  constructor(params: {
+    pagamentoId: string;
+    txid: string | null;
+    erroOriginal: unknown;
+    erroReconciliacao: unknown;
+  }) {
+    const msgOriginal =
+      params.erroOriginal instanceof Error
+        ? params.erroOriginal.message
+        : String(params.erroOriginal);
+    const msgReconciliacao =
+      params.erroReconciliacao instanceof Error
+        ? params.erroReconciliacao.message
+        : String(params.erroReconciliacao);
+
+    super(
+      [params.erroOriginal, params.erroReconciliacao],
+      `Falha crítica ao confirmar reconciliacao_pendente para o pagamento ${params.pagamentoId}: erro original (${msgOriginal}) | erro de reconciliação (${msgReconciliacao}). Reserva financeira mantida protegida.`,
+    );
+    this.name = "ErroReconciliacaoPendente";
+    this.pagamentoId = params.pagamentoId;
+    this.txid = params.txid;
+    this.erroOriginal = params.erroOriginal;
+    this.erroReconciliacao = params.erroReconciliacao;
   }
 }
 
@@ -113,7 +153,7 @@ async function exigirCadastroFiscalValidado(supabase: any, empresaId: string) {
     throw new Error("Pix bloqueado: complete e aguarde a validação fiscal da agência.");
 }
 
-const STATUS_PROCESSANDO_ASAAS = new Set([
+const STATUS_PROCESSANDO_ASAAS = new Set<StatusTransferenciaOficialAsaas>([
   "PENDING",
   "BANK_PROCESSING",
   "IN_PROCESSING",
@@ -124,21 +164,24 @@ function classificarStatusTransferenciaAsaas(transferencia: TransferenciaAsaas):
   | {
       categoria: "ativa_ou_concluida";
       statusFinal: "executado" | "processando" | "aguardando_aprovacao";
-      statusOficial: string;
+      statusOficial: Exclude<
+        StatusTransferenciaOficialAsaas,
+        "FAILED" | "CANCELLED" | "REVERSED" | "REFUNDED" | "UNKNOWN"
+      >;
       executadoEm: string | null;
       erroMsg: string | null;
     }
   | {
       categoria: "falha_ou_cancelada";
       statusFinal: "falhou";
-      statusOficial: string;
+      statusOficial: "FAILED" | "CANCELLED";
       executadoEm: null;
       erroMsg: string;
     }
   | {
       categoria: "estornada";
       statusFinal: "estornado";
-      statusOficial: string;
+      statusOficial: "REVERSED" | "REFUNDED";
       executadoEm: null;
       erroMsg: string;
     }
@@ -171,11 +214,11 @@ function classificarStatusTransferenciaAsaas(transferencia: TransferenciaAsaas):
     };
   }
 
-  if (STATUS_PROCESSANDO_ASAAS.has(statusAsaas)) {
+  if (STATUS_PROCESSANDO_ASAAS.has(statusAsaas as StatusTransferenciaOficialAsaas)) {
     return {
       categoria: "ativa_ou_concluida",
       statusFinal: "processando",
-      statusOficial: statusAsaas,
+      statusOficial: statusAsaas as "PENDING" | "BANK_PROCESSING" | "IN_PROCESSING" | "SCHEDULED",
       executadoEm: null,
       erroMsg: null,
     };
@@ -284,11 +327,24 @@ async function marcarReconciliacaoPendenteSeguro(
   motivo: string,
   txid?: string | null,
 ): Promise<{ ok: true; conflitoTxid: false } | { ok: false; conflitoTxid: true; erro: string }> {
-  const { data, error } = await supabaseAdmin.rpc("marcar_pagamento_reconciliacao_pendente", {
-    _pagamento_id: pagamentoId,
-    _motivo: motivo,
-    _txid: txid ?? null,
-  });
+  let resposta: { data: any; error: any };
+  try {
+    resposta = await supabaseAdmin.rpc("marcar_pagamento_reconciliacao_pendente", {
+      _pagamento_id: pagamentoId,
+      _motivo: motivo,
+      _txid: txid ?? null,
+    });
+  } catch (err) {
+    console.error(
+      `[pagamentos] Exceção crítica em marcar_pagamento_reconciliacao_pendente (${pagamentoId}):`,
+      err,
+    );
+    throw new Error(
+      `Falha crítica ao marcar pagamento ${pagamentoId} em reconciliacao_pendente: ${err instanceof Error ? err.message : "erro desconhecido"}`,
+    );
+  }
+
+  const { data, error } = resposta ?? { data: null, error: { message: "Resposta vazia da RPC" } };
 
   if (error) {
     console.error(
@@ -303,7 +359,9 @@ async function marcarReconciliacaoPendenteSeguro(
   if (
     data &&
     typeof data === "object" &&
-    (data.conflito_txid === true || data.motivo === "txid_divergente")
+    (data.conflito_txid === true ||
+      data.motivo === "txid_divergente" ||
+      data.motivo === "txid_tentativa_encerrada")
   ) {
     const erro =
       typeof data.erro === "string"
@@ -805,7 +863,7 @@ export async function enviarPix(
 
     const descricaoDebito = `Pix para ${freelancer?.nome ?? "freelancer"}`;
 
-    // 2. Etapa 1 & 4: Consolidação contábil unificada exclusivamente via service_role após GET oficial
+    // 2. Etapa 1 & 4 + P2: Consolidação contábil unificada exclusivamente via service_role com status oficial real
     const { data: resEfetivacao, error: errEfetivacao } = await supabaseAdmin.rpc(
       "efetivar_pagamento_pix_db",
       {
@@ -818,6 +876,7 @@ export async function enviarPix(
         _chave_pix: chavePix,
         _descricao_debito: descricaoDebito,
         _valor_confirmado_centavos: valorConfirmadoCentavos,
+        _status_oficial_asaas: classificado.statusOficial,
       },
     );
 
@@ -846,12 +905,18 @@ export async function enviarPix(
 
       if (rejeicaoConfirmadaAntesDoEnvio) {
         // Etapa 3: falha definitivamente confirmada pelo Asaas antes de criar transferência → libera reserva
-        const { error: errLibera } = await supabaseAdmin.rpc("liberar_reserva_pagamento_pix", {
-          _pagamento_id: pagamento.id,
-          _status_final: "falhou",
-          _motivo: mensagem,
-        });
-        if (errLibera) {
+        const { data: resLibera, error: errLibera } = await supabaseAdmin.rpc(
+          "liberar_reserva_pagamento_pix",
+          {
+            _pagamento_id: pagamento.id,
+            _status_final: "falhou",
+            _motivo: mensagem,
+          },
+        );
+        const liberacaoConfirmada =
+          !errLibera && resLibera && typeof resLibera === "object" && resLibera.ok === true;
+
+        if (!liberacaoConfirmada) {
           try {
             await marcarReconciliacaoPendenteSeguro(
               supabaseAdmin,
@@ -860,14 +925,16 @@ export async function enviarPix(
               null,
             );
           } catch (errSecundario) {
-            console.error(
-              "[pagamentos] Falha secundária ao marcar reconciliação após erro de liberação:",
-              errSecundario,
-            );
+            throw new ErroReconciliacaoPendente({
+              pagamentoId: pagamento.id,
+              txid: null,
+              erroOriginal: e,
+              erroReconciliacao: errSecundario,
+            });
           }
         }
       } else {
-        // Etapa 3 & P0/P1: resultado desconhecido, falha de auditoria ou falha pós-criação → mantém reserva ATIVA e exige reconciliação
+        // Etapa 3 & P0/P1/P2: resultado desconhecido, falha de auditoria ou falha pós-criação → mantém reserva ATIVA e exige reconciliação
         const motivoReconciliacao = transferenciaCriadaId
           ? `Transferência criada no Asaas (${transferenciaCriadaId}), mas a validação/persistência local falhou: ${mensagem}`
           : `Resultado desconhecido na comunicação com o Asaas; reserva mantida e reconciliação obrigatória: ${mensagem}`;
@@ -880,10 +947,13 @@ export async function enviarPix(
             transferenciaCriadaId,
           );
         } catch (errSecundario) {
-          console.error(
-            "[pagamentos] Falha secundária ao marcar reconciliação pendente (reserva mantida protegida):",
-            errSecundario,
-          );
+          // P2: nunca ocultar falha ao confirmar transição para reconciliacao_pendente; reserva permanece protegida
+          throw new ErroReconciliacaoPendente({
+            pagamentoId: pagamento.id,
+            txid: transferenciaCriadaId,
+            erroOriginal: e,
+            erroReconciliacao: errSecundario,
+          });
         }
       }
     }
@@ -1093,7 +1163,7 @@ export async function reconciliarPagamentoPix(
       acaoAuditoria: "reconciliacao_status_oficial_invalido_alerta",
     });
 
-    await marcarReconciliacaoPendenteSeguro(
+    const resRecDesc = await marcarReconciliacaoPendenteSeguro(
       supabaseAdmin,
       pagamento.id,
       classificado.erroMsg,
@@ -1103,8 +1173,10 @@ export async function reconciliarPagamentoPix(
     return {
       ok: true,
       status: "reconciliacao_pendente",
-      txid: relevante.id ?? txidPersistido,
-      mensagem: `Reconciliação mantida pendente: ${classificado.erroMsg}`,
+      txid: resRecDesc.conflitoTxid ? txidPersistido : (relevante.id ?? txidPersistido),
+      mensagem: resRecDesc.conflitoTxid
+        ? `Reconciliação mantida pendente: ${resRecDesc.erro}`
+        : `Reconciliação mantida pendente: ${classificado.erroMsg}`,
     };
   }
 
@@ -1119,6 +1191,7 @@ export async function reconciliarPagamentoPix(
       _chave_pix: freelancer?.chave_pix ?? null,
       _descricao_debito: `Pix para ${freelancer?.nome ?? "freelancer"}`,
       _valor_confirmado_centavos: resultadoBusca.valorCentavos,
+      _status_oficial_asaas: classificado.statusOficial,
     });
     if (errEfet || !resEfet?.ok) {
       throw new Error(errEfet?.message ?? resEfet?.erro ?? "Falha ao efetivar reconciliação.");

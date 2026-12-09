@@ -965,17 +965,24 @@ export async function executarConfirmacaoFaturaPlano(
     throw new Error("Fatura com valor total inválido para liquidação.");
   }
 
-  // 2A. Fluxo separado e auditado de conciliação manual (EXCLUSIVO admin_master da plataforma)
-  if (ehAdminMasterPlataforma && data.conciliacaoManual !== false) {
-    const justificativaBruta = data.justificativa;
-    if (justificativaBruta !== undefined && justificativaBruta.trim().length < 5) {
+  // 2A. Fluxo separado e auditado de conciliação manual (EXCLUSIVO admin_master + solicitação explícita)
+  if (data.conciliacaoManual === true) {
+    if (!ehAdminMasterPlataforma) {
+      throw new Error(
+        "Acesso negado: conciliação manual de fatura é exclusiva de administrador da plataforma.",
+      );
+    }
+
+    const justificativaFinal =
+      typeof data.justificativa === "string" ? data.justificativa.trim() : "";
+    if (justificativaFinal.length < 5) {
       throw new Error(
         "Justificativa obrigatória com ao menos 5 caracteres para conciliação manual.",
       );
     }
-    const justificativaFinal =
-      justificativaBruta?.trim() ||
-      "Conciliação manual executada por administrador da plataforma via painel.";
+    if (justificativaFinal.length > 500) {
+      throw new Error("Justificativa para conciliação manual deve ter no máximo 500 caracteres.");
+    }
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const { data: resManual, error: errManual } = await (admin.rpc as any)(
@@ -1196,7 +1203,32 @@ export const confirmarPagamentoFaturaPlano = createServerFn({ method: "POST" })
         faturaId: z.string().uuid(),
         metodo: z.enum(["pix", "cartao"]),
         conciliacaoManual: z.boolean().optional(),
-        justificativa: z.string().max(500).optional(),
+        justificativa: z.string().optional(),
+      })
+      .superRefine((val, ctx) => {
+        if (val.conciliacaoManual === true) {
+          const limpa = (val.justificativa ?? "").trim();
+          if (limpa.length < 5) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ["justificativa"],
+              message:
+                "Justificativa obrigatória com ao menos 5 caracteres para conciliação manual.",
+            });
+          } else if (limpa.length > 500) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ["justificativa"],
+              message: "Justificativa para conciliação manual deve ter no máximo 500 caracteres.",
+            });
+          }
+        } else if (val.justificativa !== undefined && val.justificativa.trim().length > 500) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["justificativa"],
+            message: "Justificativa deve ter no máximo 500 caracteres.",
+          });
+        }
       })
       .parse(input),
   )

@@ -447,7 +447,7 @@ describe("Parte 2 (P1): Endurecimento da confirmação de faturas SaaS", () => {
     });
   });
 
-  it("11. tentativa de conciliação manual por usuário comum de organização é bloqueada imediatamente", async () => {
+  it("11. tentativa de conciliação manual por usuário comum ou admin de organização é bloqueada imediatamente", async () => {
     const { supabaseAdmin, rpcCalls } = criarMockAdmin();
 
     await expect(
@@ -466,5 +466,131 @@ describe("Parte 2 (P1): Endurecimento da confirmação de faturas SaaS", () => {
     ).rejects.toThrow(/Acesso negado.*exclusiva de administrador da plataforma/i);
 
     expect(rpcCalls).toHaveLength(0);
+  });
+
+  it("12. admin_master SEM flag conciliacaoManual usa caminho Asaas (nunca conciliação manual involuntária)", async () => {
+    const { supabaseAdmin, rpcCalls } = criarMockAdmin();
+    const obterCobrancaAsaas = vi.fn().mockResolvedValue({
+      id: "pay_saas_001",
+      status: "RECEIVED",
+      value: 499.0,
+      externalReference: FATURA_ID,
+    } satisfies CobrancaOficialAsaas);
+
+    const res = await executarConfirmacaoFaturaPlano(
+      {
+        data: { faturaId: FATURA_ID, metodo: "pix" },
+        context: criarContextoAdminMaster(),
+      },
+      { supabaseAdmin, obterCobrancaAsaas },
+    );
+
+    expect(res).toEqual({ ok: true, status: "pago", modo: "asaas" });
+    expect(obterCobrancaAsaas).toHaveBeenCalledWith("pay_saas_001");
+    expect(rpcCalls.some((c) => c.fn === "conciliar_fatura_plataforma_manual")).toBe(false);
+    expect(rpcCalls.some((c) => c.fn === "liquidar_fatura_plataforma_asaas")).toBe(true);
+  });
+
+  it("13. admin_master com conciliacaoManual: false usa caminho Asaas e bloqueia se cobrança ainda estiver PENDING (sem fallback manual)", async () => {
+    const { supabaseAdmin, rpcCalls } = criarMockAdmin();
+    const obterCobrancaAsaas = vi.fn().mockResolvedValue({
+      id: "pay_saas_001",
+      status: "PENDING",
+      value: 499.0,
+      externalReference: FATURA_ID,
+    } satisfies CobrancaOficialAsaas);
+
+    await expect(
+      executarConfirmacaoFaturaPlano(
+        {
+          data: {
+            faturaId: FATURA_ID,
+            metodo: "pix",
+            conciliacaoManual: false,
+          },
+          context: criarContextoAdminMaster(),
+        },
+        { supabaseAdmin, obterCobrancaAsaas },
+      ),
+    ).rejects.toThrow(/ainda não confirmado pelo Asaas/i);
+
+    expect(rpcCalls.some((c) => c.fn === "conciliar_fatura_plataforma_manual")).toBe(false);
+    expect(rpcCalls.some((c) => c.fn === "liquidar_fatura_plataforma_asaas")).toBe(false);
+  });
+
+  it("14. admin_master com conciliacaoManual: true exige justificativa real (bloqueia ausente, vazia, espaços, <5 e >500 caracteres)", async () => {
+    const casosInvalidos: Array<{ justificativa?: string; erroEsperado: RegExp }> = [
+      { erroEsperado: /Justificativa obrigatória/i },
+      { justificativa: "", erroEsperado: /Justificativa obrigatória/i },
+      { justificativa: "        ", erroEsperado: /Justificativa obrigatória/i },
+      { justificativa: " ok ", erroEsperado: /Justificativa obrigatória/i },
+      { justificativa: "x".repeat(501), erroEsperado: /no máximo 500 caracteres/i },
+    ];
+
+    for (const caso of casosInvalidos) {
+      const { supabaseAdmin, rpcCalls } = criarMockAdmin();
+      const payload: {
+        faturaId: string;
+        metodo: "pix";
+        conciliacaoManual: boolean;
+        justificativa?: string;
+      } = {
+        faturaId: FATURA_ID,
+        metodo: "pix",
+        conciliacaoManual: true,
+      };
+      if (caso.justificativa !== undefined) {
+        payload.justificativa = caso.justificativa;
+      }
+
+      await expect(
+        executarConfirmacaoFaturaPlano(
+          { data: payload, context: criarContextoAdminMaster() },
+          { supabaseAdmin },
+        ),
+      ).rejects.toThrow(caso.erroEsperado);
+
+      expect(rpcCalls).toHaveLength(0);
+    }
+  });
+
+  it("15. falha na RPC conciliar_fatura_plataforma_manual propaga erro sem liquidar nem acionar fallback Asaas", async () => {
+    const { supabaseAdmin, rpcCalls } = criarMockAdmin({
+      rpcHandlers: {
+        conciliar_fatura_plataforma_manual: () => ({
+          data: { ok: false, motivo: "valor_divergente", erro: "Valor diverge do total." },
+          error: null,
+        }),
+      },
+    });
+    const obterCobrancaAsaas = vi.fn();
+
+    await expect(
+      executarConfirmacaoFaturaPlano(
+        {
+          data: {
+            faturaId: FATURA_ID,
+            metodo: "pix",
+            conciliacaoManual: true,
+            justificativa: "  Comprovante bancário #7744 validado pelo master  ",
+          },
+          context: criarContextoAdminMaster(),
+        },
+        { supabaseAdmin, obterCobrancaAsaas },
+      ),
+    ).rejects.toThrow(/Valor diverge do total/i);
+
+    expect(obterCobrancaAsaas).not.toHaveBeenCalled();
+    expect(rpcCalls.some((c) => c.fn === "liquidar_fatura_plataforma_asaas")).toBe(false);
+    expect(rpcCalls).toContainEqual({
+      fn: "conciliar_fatura_plataforma_manual",
+      args: {
+        _fatura_id: FATURA_ID,
+        _ator_id: USER_MASTER,
+        _justificativa: "Comprovante bancário #7744 validado pelo master",
+        _valor: 499,
+        _metodo: "pix",
+      },
+    });
   });
 });
