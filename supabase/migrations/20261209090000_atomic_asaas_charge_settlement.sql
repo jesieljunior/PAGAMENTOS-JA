@@ -603,7 +603,7 @@ RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
-AS $
+AS $$
 DECLARE
   v_pagamento RECORD;
   v_empresa_real uuid;
