@@ -1001,3 +1001,8 @@ BEGIN
 END;
 $$;
 
+REVOKE ALL ON FUNCTION public.iniciar_processamento_pagamento_pix(uuid)
+  FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.iniciar_processamento_pagamento_pix(uuid)
+  TO authenticated, service_role;
+
