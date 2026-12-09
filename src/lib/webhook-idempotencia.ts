@@ -64,7 +64,10 @@ export function validarTokenWebhookAsaas(
 
   const esperadoBytes = Buffer.from(esperado, "utf8");
   const recebidoBytes = Buffer.from(recebido, "utf8");
-  return esperadoBytes.length === recebidoBytes.length && timingSafeEqual(esperadoBytes, recebidoBytes);
+  return (
+    esperadoBytes.length === recebidoBytes.length &&
+    timingSafeEqual(esperadoBytes, recebidoBytes)
+  );
 }
 
 /** Extrai o pagamento de uma referência de tentativa; aceita o formato legado UUID. */
