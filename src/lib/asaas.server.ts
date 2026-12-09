@@ -271,6 +271,13 @@ export function normalizarChavePix(chave: string): {
 
 export type TransferenciaAsaas = { id: string; status: string; failReason?: string };
 
+/** Consulta pontual do estado atual da transferência para conciliar eventos fora de ordem. */
+export async function obterTransferenciaAsaas(transferenciaId: string) {
+  return chamar<TransferenciaAsaas>(
+    `/transfers/${encodeURIComponent(transferenciaId)}`,
+  );
+}
+
 export async function transferirPix(dados: {
   valor: number;
   chavePix: string;
