@@ -203,6 +203,25 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
           "Resposta da transferência no Asaas não corresponde à tentativa enviada. Pagamento mantido em processamento para reconciliação.",
         );
       }
+
+      // Persistir o ID remoto antes da RPC contábil permite reconciliar manualmente
+      // se a transferência existir no Asaas, mas a gravação do débito falhar.
+      const { error: erroAssociarTransferencia } = await supabaseAdmin
+        .from("pagamentos")
+        .update({
+          parceiro_transferencia_id: transferencia.id,
+          txid_parceiro: transferencia.id,
+        })
+        .eq("id", pagamento.id)
+        .eq("referencia_transferencia_ativa", referenciaTransferencia)
+        .neq("status", "executado")
+        .neq("status", "estornado");
+
+      if (erroAssociarTransferencia) {
+        throw new Error(
+          `Transferência criada, mas o ID remoto não pôde ser persistido: ${erroAssociarTransferencia.message}`,
+        );
+      }
     } catch (erroParceiro) {
       falhaAsaasConhecida =
         erroParceiro instanceof AsaasError &&
