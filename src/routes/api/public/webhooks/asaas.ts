@@ -45,7 +45,11 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
 
         let corpo: EventoAsaas;
         try {
-          corpo = (await request.json()) as EventoAsaas;
+          const payload: unknown = await request.json();
+          if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+            return new Response("Bad Request", { status: 400 });
+          }
+          corpo = payload as EventoAsaas;
         } catch {
           return new Response("Bad Request", { status: 400 });
         }
