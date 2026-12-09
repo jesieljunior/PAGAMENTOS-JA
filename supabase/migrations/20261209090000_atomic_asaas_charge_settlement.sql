@@ -762,6 +762,7 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_pagamento RECORD;
+  v_mov_debito RECORD;
   v_status_enum public.status_pagamento;
   v_empresa_real uuid;
 BEGIN
@@ -876,11 +877,20 @@ BEGIN
       atualizado_em = now()
   WHERE id = _pagamento_id;
 
-  -- Insere débito contábil garantido usando SEMPRE a empresa real
-  IF NOT EXISTS (
-    SELECT 1 FROM public.movimentos_saldo
-    WHERE pagamento_id = _pagamento_id AND tipo = 'debito'
-  ) THEN
+  -- Um débito por pagamento. Reentregas validam o movimento existente;
+  -- nunca aceitam silenciosamente valor ou empresa divergentes.
+  SELECT id, valor, empresa_id
+    INTO v_mov_debito
+  FROM public.movimentos_saldo
+  WHERE pagamento_id = _pagamento_id AND tipo = 'debito'
+  FOR UPDATE;
+
+  IF FOUND THEN
+    IF v_mov_debito.empresa_id IS DISTINCT FROM v_empresa_real
+       OR round(v_mov_debito.valor, 2) <> round(v_pagamento.valor, 2) THEN
+      RAISE EXCEPTION 'Débito existente diverge da empresa ou do valor do pagamento; requer reconciliação.';
+    END IF;
+  ELSE
     INSERT INTO public.movimentos_saldo (
       empresa_id,
       tipo,
