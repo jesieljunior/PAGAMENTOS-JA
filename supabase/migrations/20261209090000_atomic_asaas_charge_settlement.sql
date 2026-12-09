@@ -146,15 +146,16 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'erro', 'Cobrança não encontrada.');
   END IF;
 
-  IF v_cobranca.parceiro_cobranca_id IS DISTINCT FROM _parceiro_id THEN
-    RAISE EXCEPTION 'Referência do Asaas não corresponde à cobrança local.';
+  IF v_cobranca.parceiro_cobranca_id IS NOT NULL
+     AND v_cobranca.parceiro_cobranca_id IS DISTINCT FROM _parceiro_id THEN
+    RAISE EXCEPTION 'Cobrança já vinculada a outro pagamento do Asaas; requer reconciliação.';
   END IF;
 
   IF round(_valor, 2) <> round(v_cobranca.valor, 2) THEN
     RAISE EXCEPTION 'Valor recebido (%) diverge do valor da cobrança (%).', _valor, v_cobranca.valor;
   END IF;
 
-  IF v_cobranca.status NOT IN ('aguardando_pagamento', 'vencido', 'pago') THEN
+  IF v_cobranca.status NOT IN ('rascunho', 'aguardando_pagamento', 'vencido', 'pago') THEN
     RAISE EXCEPTION 'Status local não permite liquidação: %', v_cobranca.status;
   END IF;
 
@@ -221,6 +222,10 @@ BEGIN
   END IF;
 
   IF v_cobranca.status = 'pago' THEN
+    IF v_cobranca.parceiro_cobranca_id IS DISTINCT FROM _parceiro_id THEN
+      RAISE EXCEPTION 'Cobrança consta paga sem vínculo com esta cobrança do Asaas; requer reconciliação.';
+    END IF;
+
     -- Não aceitar "já pago" como sucesso se o razão contábil não estiver íntegro.
     SELECT id, valor INTO v_movimento
     FROM public.movimentos_saldo
@@ -296,6 +301,7 @@ BEGIN
 
   UPDATE public.cobrancas
   SET status = 'pago',
+      parceiro_cobranca_id = _parceiro_id,
       pago_em = coalesce(pago_em, now()),
       atualizado_em = now()
   WHERE id = _cobranca_id;
