@@ -260,7 +260,7 @@ RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
-AS $
+AS $$
 DECLARE
   v_fatura RECORD;
   v_assinatura_id uuid;
@@ -476,7 +476,7 @@ RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
-AS $
+AS $$
 DECLARE
   v_pagamento RECORD;
   v_status_enum public.status_pagamento;
