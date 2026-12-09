@@ -546,7 +546,33 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
 
               const statusAtual = transferenciaAtual.status.toUpperCase();
 
-              if (statusAtual === "DONE") {
+              if (
+                evento === "TRANSFER_REVERSED" &&
+                !["REVERSED", "FAILED", "CANCELLED"].includes(statusAtual)
+              ) {
+                throw new Error(
+                  `Evento de reversão não corresponde a um estado terminal confirmado pelo Asaas: ${statusAtual}.`,
+                );
+              }
+
+              if (statusAtual === "REVERSED") {
+                const { data: resultado, error } = await rpcAdmin(
+                  "reverter_transferencia_pagamento_pix",
+                  {
+                    _pagamento_id: pagamentoId,
+                    _status_final: "estornado",
+                    _motivo: corpo.transfer.failReason || "Estorno confirmado pelo Asaas.",
+                    _descricao_credito: "Estorno de Pix confirmado pelo Asaas",
+                    _transfer_id: transferenciaAtual.id,
+                    _referencia_tentativa: referenciaExterna,
+                  },
+                );
+                if (error || !resultado || !resultado.ok) {
+                  throw new Error(
+                    error?.message ?? "Não foi possível registrar o estorno confirmado pelo Asaas.",
+                  );
+                }
+              } else if (statusAtual === "DONE") {
                 // A mesma RPC usada no envio garante o débito no razão.
                 // Se o envio original criou a transferência mas falhou ao gravar
                 // o débito, o webhook repara essa lacuna sem duplicar movimento.
