@@ -107,16 +107,17 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
         descricao: "Recarga de saldo Já",
         referenciaExterna: registro.id,
       });
-
-      const pix = data.forma === "pix" ? await obterPixQrCode(cobranca.id) : null;
       const link = cobranca.invoiceUrl ?? cobranca.bankSlipUrl ?? null;
+      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
+      // Persistir o ID remoto e o link antes de buscar o QR Code. Se a consulta
+      // do QR falhar, a recarga continua vinculada e não deve ser recriada.
       const dadosCobranca = {
         status: "aguardando_pagamento" as const,
         provedor_pagamento: "asaas",
         parceiro_cobranca_id: cobranca.id,
         link_pagamento: link,
-        pix_copia_cola: pix?.payload ?? null,
+        pix_copia_cola: null,
         erro: null,
       };
       const { error: erroAtualizarCobranca } = await supabase
@@ -125,7 +126,6 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
         .eq("id", registro.id);
 
       if (erroAtualizarCobranca) {
-        const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
         const { error: erroAtualizarAdmin } = await supabaseAdmin
           .from("cobrancas")
           .update(dadosCobranca)
@@ -138,6 +138,30 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
           );
           throw new Error(
             `Cobrança criada no Asaas (${cobranca.id}), mas o vínculo local falhou. Não crie outra recarga; solicite reconciliação.`,
+          );
+        }
+      }
+
+      let pix: Awaited<ReturnType<typeof obterPixQrCode>> | null = null;
+      if (data.forma === "pix") {
+        try {
+          pix = await obterPixQrCode(cobranca.id);
+        } catch (erroQr) {
+          const mensagemQr =
+            erroQr instanceof Error ? erroQr.message : "Falha ao consultar QR Code Pix.";
+          throw new Error(
+            `Recarga criada e vinculada no Asaas, mas o QR Code não foi obtido: ${mensagemQr}. Não crie outra recarga; tente atualizar a cobrança existente.`,
+          );
+        }
+
+        const { error: erroSalvarPix } = await supabaseAdmin
+          .from("cobrancas")
+          .update({ pix_copia_cola: pix.payload })
+          .eq("id", registro.id);
+        if (erroSalvarPix) {
+          console.error(
+            "[saldo] QR Code obtido, mas não foi possível persistir o payload:",
+            erroSalvarPix,
           );
         }
       }
