@@ -160,7 +160,7 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
       const { data: cobrancaLocalAtual, error: erroBuscarCobrancaLocal } = await supabaseAdmin
         .from("cobrancas")
-        .select("id, status, parceiro_cobranca_id")
+        .select("id, status, parceiro_cobranca_id, link_pagamento")
         .eq("id", registro.id)
         .maybeSingle();
 
@@ -188,8 +188,7 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
         status: statusPersistido,
         provedor_pagamento: "asaas",
         parceiro_cobranca_id: cobrancaId,
-        link_pagamento: link,
-        pix_copia_cola: null,
+        link_pagamento: link ?? cobrancaLocalAtual.link_pagamento,
         ...(cobrancaLocalAtual.status === "rascunho" ||
         cobrancaLocalAtual.status === "aguardando_pagamento"
           ? { erro: null }
