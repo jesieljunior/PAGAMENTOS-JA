@@ -476,7 +476,8 @@ BEGIN
       RAISE EXCEPTION 'Fatura já liquidada com outra cobrança do Asaas; requer reconciliação.';
     END IF;
 
-    -- Idempotência só é sucesso se a assinatura também estiver ativa.
+    -- Confirma o vínculo histórico sem reativar nem exigir que a assinatura
+    -- continue ativa: ela pode ter sido cancelada após a quitação desta fatura.
     IF v_fatura.assinatura_id IS NOT NULL THEN
       SELECT id
       INTO v_assinatura_id
@@ -484,11 +485,10 @@ BEGIN
       WHERE id = v_fatura.assinatura_id
         AND empresa_id = v_fatura.empresa_id
         AND plano_id = v_fatura.plano_id
-        AND status = 'ativa'
       FOR UPDATE;
 
       IF NOT FOUND THEN
-        RAISE EXCEPTION 'Fatura paga sem assinatura ativa correspondente; requer reconciliação.';
+        RAISE EXCEPTION 'Fatura paga sem assinatura correspondente; requer reconciliação.';
       END IF;
     ELSE
       SELECT count(*), (array_agg(id))[1]
