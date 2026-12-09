@@ -2,6 +2,38 @@
 -- Toda a operação ocorre em uma transação PostgreSQL: cobrança, funding,
 -- taxa e movimento contábil. A linha da cobrança serializa callbacks concorrentes.
 
+-- Alinha a tabela de idempotência ao contrato já usado pelo endpoint. A
+-- migration histórica criava somente status processado/falha e não continha
+-- campos de provedor, tentativas ou erro.
+ALTER TABLE public.webhook_eventos
+  ADD COLUMN IF NOT EXISTS provedor text,
+  ADD COLUMN IF NOT EXISTS tentativas integer,
+  ADD COLUMN IF NOT EXISTS erro text;
+
+UPDATE public.webhook_eventos
+SET provedor = 'asaas'
+WHERE provedor IS NULL;
+
+UPDATE public.webhook_eventos
+SET tentativas = 0
+WHERE tentativas IS NULL;
+
+ALTER TABLE public.webhook_eventos
+  ALTER COLUMN provedor SET DEFAULT 'asaas',
+  ALTER COLUMN provedor SET NOT NULL,
+  ALTER COLUMN tentativas SET DEFAULT 0,
+  ALTER COLUMN tentativas SET NOT NULL;
+
+ALTER TABLE public.webhook_eventos
+  DROP CONSTRAINT IF EXISTS webhook_eventos_status_check;
+
+ALTER TABLE public.webhook_eventos
+  ADD CONSTRAINT webhook_eventos_status_check
+  CHECK (status IN ('processando', 'processado', 'falhou', 'falha'));
+
+CREATE INDEX IF NOT EXISTS idx_webhook_eventos_provedor_status_criado
+  ON public.webhook_eventos (provedor, status, criado_em DESC);
+
 DO $$
 BEGIN
   IF EXISTS (
