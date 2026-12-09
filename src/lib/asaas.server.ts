@@ -528,6 +528,15 @@ export async function buscarTransferenciaConfirmadaNoAsaas(
         };
       }
 
+      if (transferencia.id.trim() !== txid) {
+        return {
+          status: "ambigua",
+          consultaCompleta: true,
+          candidatas: [transferencia],
+          motivo: `ID da transferência retornado pela API do Asaas (${transferencia.id}) diverge do ID consultado (${txid}).`,
+        };
+      }
+
       const validacao = validarCorrespondenciaTransferencia(transferencia, parametros);
       if (!validacao.ok) {
         return {
@@ -545,6 +554,13 @@ export async function buscarTransferenciaConfirmadaNoAsaas(
         consultaCompleta: true,
       };
     } catch (err) {
+      if (err instanceof AsaasError && err.status === 404) {
+        return {
+          status: "incompleta",
+          consultaCompleta: false,
+          motivo: `Transferência com ID persistido ${txid} não foi localizada no Asaas (404); requer revisão manual.`,
+        };
+      }
       return {
         status: "incompleta",
         consultaCompleta: false,

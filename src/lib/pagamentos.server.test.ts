@@ -9,6 +9,7 @@ import {
 } from "./asaas.server.ts";
 import {
   enviarPix,
+  monitorarReservasProlongadas,
   reconciliarPagamentoPix,
   validarTransicaoPagamento,
 } from "./pagamentos.server.ts";
@@ -65,6 +66,12 @@ function criarMockSupabasePair(opcoes: {
         };
       }
       if (fn === "efetivar_pagamento_pix_db") return { data: { ok: true }, error: null };
+      if (fn === "registrar_txid_pagamento_pix") {
+        return { data: { ok: true, txid: args._txid, persistido: true }, error: null };
+      }
+      if (fn === "registrar_divergencia_financeira") {
+        return { data: { ok: true, inconsistencia_id: "inc_1" }, error: null };
+      }
       if (fn === "marcar_pagamento_reconciliacao_pendente")
         return { data: { ok: true, status: "reconciliacao_pendente" }, error: null };
       if (fn === "liberar_reserva_pagamento_pix")
@@ -326,8 +333,8 @@ describe("Pagamentos Pix & Reconciliação Documentada Asaas (Etapas 2, 3, 4 e 5
       expect(adminRpcCalls.some((c) => c.fn === "liberar_reserva_pagamento_pix")).toBe(false);
     });
 
-    it("persiste txid imediatamente após POST /transfers e preserva em reconciliacao_pendente se efetivação falhar", async () => {
-      const { supabaseUser, supabaseAdmin, adminRpcCalls, adminUpdates } = criarMockSupabasePair({
+    it("persiste txid imediatamente via RPC confirmada após POST /transfers e preserva em reconciliacao_pendente se efetivação falhar", async () => {
+      const { supabaseUser, supabaseAdmin, adminRpcCalls } = criarMockSupabasePair({
         pagamento: criarPagamentoFixture(),
         rpcHandlers: {
           efetivar_pagamento_pix_db: () => ({
@@ -351,12 +358,16 @@ describe("Pagamentos Pix & Reconciliação Documentada Asaas (Etapas 2, 3, 4 e 5
       ).rejects.toThrow(/connection lost/);
 
       expect(
-        adminUpdates.some(
-          (u) => u.table === "pagamentos" && u.data?.txid_parceiro === "tr_asaas_777",
+        adminRpcCalls.some(
+          (c) =>
+            c.fn === "registrar_txid_pagamento_pix" &&
+            c.args._pagamento_id === "pag_001" &&
+            c.args._txid === "tr_asaas_777",
         ),
       ).toBe(true);
       const recCall = adminRpcCalls.find((c) => c.fn === "marcar_pagamento_reconciliacao_pendente");
       expect(recCall?.args._txid).toBe("tr_asaas_777");
+      expect(adminRpcCalls.some((c) => c.fn === "liberar_reserva_pagamento_pix")).toBe(false);
     });
 
     it("em retentativa, reutiliza transferência encontrada sem disparar segundo Pix e passa valor em centavos", async () => {
@@ -558,6 +569,265 @@ describe("Pagamentos Pix & Reconciliação Documentada Asaas (Etapas 2, 3, 4 e 5
       expect(() =>
         validarAmbienteCredencialAsaas("$aact_prod_chave_real", "producao", "production"),
       ).not.toThrow();
+    });
+  });
+
+  describe("Rodada Final P1: Persistência confirmada de txid, 404/ID divergente, estados completos de reconciliação e reservas antigas", () => {
+    it("Cenário 4 (consulta direta): buscarTransferenciaConfirmadaNoAsaas rejeita ID retornado divergente do ID consultado", async () => {
+      const res = await buscarTransferenciaConfirmadaNoAsaas(
+        {
+          pagamentoId: "pag_001",
+          valorEsperadoCentavos: 35000,
+          transferenciaId: "tr_esperado",
+        },
+        {
+          obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+            id: "tr_OUTRO_ID",
+            status: "DONE",
+            value: 350,
+            externalReference: "pag_001",
+          }),
+        },
+      );
+
+      expect(res.status).toBe("ambigua");
+      if (res.status === "ambigua") {
+        expect(res.motivo).toMatch(/diverge do ID consultado/i);
+      }
+    });
+
+    it("Cenário 24: 404 para txid já persistido retorna incompleta (NUNCA inexistente) e reconciliação mantém reserva com auditoria", async () => {
+      const resBusca = await buscarTransferenciaConfirmadaNoAsaas(
+        {
+          pagamentoId: "pag_001",
+          valorEsperadoCentavos: 35000,
+          transferenciaId: "tr_persistido_404",
+        },
+        {
+          obterTransferenciaAsaas: vi
+            .fn()
+            .mockRejectedValue(new AsaasError("Transfer not found", 404)),
+        },
+      );
+      expect(resBusca.status).toBe("incompleta");
+      expect(resBusca.consultaCompleta).toBe(false);
+
+      const { supabaseUser, supabaseAdmin, adminRpcCalls } = criarMockSupabasePair({
+        pagamento: criarPagamentoFixture({
+          status: "reconciliacao_pendente",
+          txid_parceiro: "tr_persistido_404",
+        }),
+      });
+
+      const resRec = await reconciliarPagamentoPix(supabaseUser, "pag_001", "emp_001", {
+        supabaseAdmin,
+        buscarTransferenciaConfirmada: vi.fn().mockResolvedValue(resBusca),
+      });
+
+      expect(resRec.status).toBe("reconciliacao_pendente");
+      expect(adminRpcCalls.some((c) => c.fn === "liberar_reserva_pagamento_pix")).toBe(false);
+      expect(
+        adminRpcCalls.some(
+          (c) =>
+            c.fn === "registrar_divergencia_financeira" &&
+            c.args._tipo_inconsistencia === "reconciliacao_txid_persistido_indisponivel",
+        ),
+      ).toBe(true);
+    });
+
+    it("Cenário 21: falha na persistência confirmada do txid aborta sem criar novo Pix, registra auditoria e mantém reserva ativa", async () => {
+      const transferirPix = vi.fn().mockResolvedValue({
+        id: "tr_criado_sem_persist",
+        status: "DONE",
+        value: 350,
+        externalReference: "pag_001",
+      } satisfies TransferenciaAsaas);
+
+      const { supabaseUser, supabaseAdmin, adminRpcCalls } = criarMockSupabasePair({
+        pagamento: criarPagamentoFixture(),
+        rpcHandlers: {
+          registrar_txid_pagamento_pix: () => ({
+            data: null,
+            error: { message: "write timeout on pagamentos" },
+          }),
+        },
+      });
+
+      await expect(
+        enviarPix(supabaseUser, "pag_001", "emp_001", {
+          supabaseAdmin,
+          exigirRecursoPlano: vi.fn().mockResolvedValue(undefined),
+          transferirPix,
+        }),
+      ).rejects.toThrow(/não foi possível confirmar a persistência local do txid/i);
+
+      expect(transferirPix).toHaveBeenCalledTimes(1);
+      expect(adminRpcCalls.some((c) => c.fn === "efetivar_pagamento_pix_db")).toBe(false);
+      expect(adminRpcCalls.some((c) => c.fn === "liberar_reserva_pagamento_pix")).toBe(false);
+      expect(
+        adminRpcCalls.some(
+          (c) =>
+            c.fn === "registrar_divergencia_financeira" &&
+            c.args._tipo_inconsistencia === "falha_persistencia_txid_pix",
+        ),
+      ).toBe(true);
+      expect(
+        adminRpcCalls.some(
+          (c) =>
+            c.fn === "marcar_pagamento_reconciliacao_pendente" &&
+            c.args._txid === "tr_criado_sem_persist",
+        ),
+      ).toBe(true);
+    });
+
+    it("Cenários 23 e 25: reconciliação trata PENDING, AWAITING_CRITICAL_ACTION_AUTHORIZATION, FAILED e divergência de identidade/valor", async () => {
+      // PENDING / BANK_PROCESSING -> chama efetivar_pagamento_pix_db com 'processando' (reserva preservada)
+      const mockProc = criarMockSupabasePair({
+        pagamento: criarPagamentoFixture({ status: "reconciliacao_pendente" }),
+      });
+      const resProc = await reconciliarPagamentoPix(mockProc.supabaseUser, "pag_001", "emp_001", {
+        supabaseAdmin: mockProc.supabaseAdmin,
+        buscarTransferenciaConfirmada: vi.fn().mockResolvedValue({
+          status: "encontrada",
+          consultaCompleta: true,
+          valorCentavos: 35000,
+          transferencia: {
+            id: "tr_bank_proc",
+            status: "BANK_PROCESSING",
+            value: 350,
+            externalReference: "pag_001",
+          },
+        }),
+      });
+      expect(resProc.status).toBe("processando");
+      expect(
+        mockProc.adminRpcCalls.some(
+          (c) => c.fn === "efetivar_pagamento_pix_db" && c.args._status_final === "processando",
+        ),
+      ).toBe(true);
+      expect(mockProc.adminRpcCalls.some((c) => c.fn === "liberar_reserva_pagamento_pix")).toBe(
+        false,
+      );
+
+      // AWAITING_CRITICAL_ACTION_AUTHORIZATION -> 'aguardando_aprovacao' (reserva preservada)
+      const mock2fa = criarMockSupabasePair({
+        pagamento: criarPagamentoFixture({ status: "reconciliacao_pendente" }),
+      });
+      const res2fa = await reconciliarPagamentoPix(mock2fa.supabaseUser, "pag_001", "emp_001", {
+        supabaseAdmin: mock2fa.supabaseAdmin,
+        buscarTransferenciaConfirmada: vi.fn().mockResolvedValue({
+          status: "encontrada",
+          consultaCompleta: true,
+          valorCentavos: 35000,
+          transferencia: {
+            id: "tr_2fa",
+            status: "AWAITING_CRITICAL_ACTION_AUTHORIZATION",
+            value: 350,
+            externalReference: "pag_001",
+          },
+        }),
+      });
+      expect(res2fa.status).toBe("aguardando_aprovacao");
+      expect(
+        mock2fa.adminRpcCalls.some(
+          (c) =>
+            c.fn === "efetivar_pagamento_pix_db" && c.args._status_final === "aguardando_aprovacao",
+        ),
+      ).toBe(true);
+
+      // FAILED -> reverter_transferencia_pagamento_pix com 7 args (status_final='falhou', status_oficial='FAILED')
+      const mockFail = criarMockSupabasePair({
+        pagamento: criarPagamentoFixture({ status: "reconciliacao_pendente" }),
+      });
+      const resFail = await reconciliarPagamentoPix(mockFail.supabaseUser, "pag_001", "emp_001", {
+        supabaseAdmin: mockFail.supabaseAdmin,
+        buscarTransferenciaConfirmada: vi.fn().mockResolvedValue({
+          status: "encontrada",
+          consultaCompleta: true,
+          valorCentavos: 35000,
+          transferencia: {
+            id: "tr_fail_9",
+            status: "FAILED",
+            value: 350,
+            externalReference: "pag_001",
+            failReason: "Conta bloqueada",
+          },
+        }),
+      });
+      expect(resFail.status).toBe("falhou");
+      expect(
+        mockFail.adminRpcCalls.some(
+          (c) =>
+            c.fn === "reverter_transferencia_pagamento_pix" &&
+            c.args._status_final === "falhou" &&
+            c.args._txid_confirmado === "tr_fail_9" &&
+            c.args._referencia_externa === "pag_001" &&
+            c.args._status_oficial_asaas === "FAILED",
+        ),
+      ).toBe(true);
+
+      // Ambiguidade/divergência -> registra auditoria persistente e mantém reconciliacao_pendente
+      const mockAmb = criarMockSupabasePair({
+        pagamento: criarPagamentoFixture({ status: "reconciliacao_pendente" }),
+      });
+      const resAmb = await reconciliarPagamentoPix(mockAmb.supabaseUser, "pag_001", "emp_001", {
+        supabaseAdmin: mockAmb.supabaseAdmin,
+        buscarTransferenciaConfirmada: vi.fn().mockResolvedValue({
+          status: "ambigua",
+          consultaCompleta: true,
+          candidatas: [
+            { id: "tr_div", status: "DONE", value: 300, externalReference: "pag_OUTRO" },
+          ],
+          motivo: "Referência externa divergente",
+        }),
+      });
+      expect(resAmb.status).toBe("reconciliacao_pendente");
+      expect(
+        mockAmb.adminRpcCalls.some(
+          (c) =>
+            c.fn === "registrar_divergencia_financeira" &&
+            c.args._tipo_inconsistencia === "reconciliacao_identidade_divergente",
+        ),
+      ).toBe(true);
+    });
+
+    it("Cenário 26: monitorarReservasProlongadas emite alertas sem liberar nenhuma reserva automaticamente", async () => {
+      const { supabaseAdmin, adminRpcCalls } = criarMockSupabasePair({
+        pagamento: criarPagamentoFixture(),
+        rpcHandlers: {
+          monitorar_reservas_saldo_antigas: () => ({
+            data: {
+              ok: true,
+              limite_minutos: 30,
+              alertas_registrados: 1,
+              reservas_liberadas: 0,
+              reservas: [
+                {
+                  reserva_id: "res_old_1",
+                  pagamento_id: "pag_001",
+                  empresa_id: "emp_001",
+                  valor_centavos: 35000,
+                  status_pagamento: "reconciliacao_pendente",
+                  txid_parceiro: null,
+                  idade_segundos: 3600,
+                },
+              ],
+            },
+            error: null,
+          }),
+        },
+      });
+
+      const res = await monitorarReservasProlongadas(supabaseAdmin, 30);
+      expect(res.ok).toBe(true);
+      expect(res.alertasRegistrados).toBe(1);
+      expect(res.reservasLiberadas).toBe(0);
+      expect(res.reservas).toHaveLength(1);
+      expect(
+        adminRpcCalls.some(
+          (c) => c.fn === "monitorar_reservas_saldo_antigas" && c.args._limite_minutos === 30,
+        ),
+      ).toBe(true);
     });
   });
 });

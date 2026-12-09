@@ -193,15 +193,78 @@ export const sincronizarCobranca = createServerFn({ method: "POST" })
 
     const { obterCobrancaAsaas } = await import("./asaas.server");
     const remota = await obterCobrancaAsaas(cobranca.parceiro_cobranca_id);
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+
+    if (!remota?.id || remota.id.trim() !== cobranca.parceiro_cobranca_id.trim()) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await (supabaseAdmin.rpc as any)("registrar_divergencia_financeira", {
+        _tipo_inconsistencia: "cobranca_id_remoto_divergente",
+        _recurso_tipo: "cobranca",
+        _recurso_id: cobranca.id,
+        _detalhes: {
+          origem: "sincronizarCobranca",
+          parceiro_id_consultado: cobranca.parceiro_cobranca_id,
+          parceiro_id_retornado: remota?.id ?? null,
+        },
+        _empresa_id: cobranca.empresa_id,
+        _acao_auditoria: "cobranca_id_remoto_divergente_alerta",
+      });
+      throw new Error("ID da cobrança retornado pelo Asaas diverge da cobrança consultada.");
+    }
+
     const pago = ["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"].includes(remota.status);
     if (!pago) return { status: remota.status };
+
+    const referenciaRemota = (remota.externalReference ?? "").trim();
+    if (!referenciaRemota || referenciaRemota !== cobranca.id) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await (supabaseAdmin.rpc as any)("registrar_divergencia_financeira", {
+        _tipo_inconsistencia: referenciaRemota
+          ? "cobranca_referencia_divergente"
+          : "cobranca_referencia_ausente",
+        _recurso_tipo: "cobranca",
+        _recurso_id: cobranca.id,
+        _detalhes: {
+          origem: "sincronizarCobranca",
+          parceiro_cobranca_id: cobranca.parceiro_cobranca_id,
+          referencia_esperada: cobranca.id,
+          referencia_recebida: remota.externalReference ?? null,
+        },
+        _empresa_id: cobranca.empresa_id,
+        _acao_auditoria: referenciaRemota
+          ? "cobranca_referencia_divergente_alerta"
+          : "cobranca_referencia_ausente_alerta",
+      });
+      throw new Error(
+        referenciaRemota
+          ? "Referência externa da cobrança no Asaas diverge da cobrança interna."
+          : "Cobrança no Asaas sem referência externa obrigatória; liquidação bloqueada para revisão.",
+      );
+    }
 
     if (typeof remota.value !== "number" || !Number.isFinite(remota.value) || remota.value <= 0) {
       throw new Error("Não foi possível confirmar o valor pago na API do Asaas.");
     }
 
     const valorConfirmadoCentavos = parseParaCentavos(remota.value);
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const valorEsperadoCentavos = parseParaCentavos(cobranca.valor);
+    if (valorConfirmadoCentavos !== valorEsperadoCentavos) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await (supabaseAdmin.rpc as any)("registrar_divergencia_financeira", {
+        _tipo_inconsistencia: "cobranca_valor_divergente",
+        _recurso_tipo: "cobranca",
+        _recurso_id: cobranca.id,
+        _detalhes: {
+          origem: "sincronizarCobranca",
+          parceiro_cobranca_id: cobranca.parceiro_cobranca_id,
+          valor_esperado_centavos: valorEsperadoCentavos,
+          valor_confirmado_centavos: valorConfirmadoCentavos,
+        },
+        _empresa_id: cobranca.empresa_id,
+        _acao_auditoria: "cobranca_valor_divergente_alerta",
+      });
+      throw new Error("Valor pago confirmado no Asaas diverge do valor da cobrança cadastrada.");
+    }
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const { data: resLiquidacao, error: errLiquidacao } = await (supabaseAdmin.rpc as any)(
@@ -209,7 +272,7 @@ export const sincronizarCobranca = createServerFn({ method: "POST" })
       {
         _parceiro_cobranca_id: cobranca.parceiro_cobranca_id,
         _valor_confirmado: centavosParaReais(valorConfirmadoCentavos),
-        _referencia_externa: remota.externalReference ?? null,
+        _referencia_externa: referenciaRemota,
       },
     );
 

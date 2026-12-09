@@ -1,12 +1,13 @@
 /**
  * Processador endurecido do webhook oficial do Asaas (server-only).
- * Mitiga ACH-01 a ACH-10 e Pós-ACH Etapas 1, 2, 4 e 5:
+ * Mitiga ACH-01 a ACH-10, Pós-ACH Etapas 1–5 e Rodada Final (P0/P1):
  * - Autenticação timing-safe no cabeçalho `asaas-access-token` (ACH-06)
  * - Lease atômico por token exclusivo via RPC `adquirir_lease_webhook` / `concluir_lease_webhook` (ACH-07, ACH-10)
- * - Confirmação obrigatória fail-closed na API oficial do Asaas para faturas SaaS, funding e transferências Pix
- * - Consolidação contábil unificada de `TRANSFER_DONE` via `efetivar_pagamento_pix_db` (Etapa 4)
- * - Precisão monetária em centavos inteiros (Etapa 5)
- * - Remoção total de fallbacks não transacionais e verificação explícita de todos os erros de banco
+ * - Identidade estrita em transferências e cobranças: ID oficial === ID consultado,
+ *   `externalReference` obrigatória não vazia === registro interno, status compatível e valor exato em centavos
+ * - Tratamento persistente e idempotente de divergências (`registrar_divergencia_financeira` +
+ *   `marcar_pagamento_reconciliacao_pendente` + lease `revisao_manual`), sem loops silenciosos
+ * - Consolidação contábil unificada (`efetivar_pagamento_pix_db`) e estorno verificado (`reverter_transferencia_pagamento_pix`)
  */
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -20,17 +21,18 @@ import { gerarChaveWebhookAsaas, type EventoAsaasWebhook } from "@/lib/webhook-i
 const PAGAS = new Set(["PAYMENT_RECEIVED", "PAYMENT_CONFIRMED", "PAYMENT_RECEIVED_IN_CASH"]);
 const STATUS_COBRANCA_PAGA_ASAAS = new Set(["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"]);
 const STATUS_TRANSFERENCIA_CONCLUIDA_ASAAS = new Set(["DONE", "CONFIRMED"]);
-const STATUS_TRANSFERENCIA_REVERTIDA_ASAAS = new Set([
-  "FAILED",
-  "CANCELLED",
-  "REVERSED",
-  "REFUNDED",
-]);
+const STATUS_TRANSFERENCIA_FALHA_ASAAS = new Set(["FAILED", "CANCELLED"]);
+const STATUS_TRANSFERENCIA_ESTORNO_ASAAS = new Set(["REVERSED", "REFUNDED"]);
 const MOTIVOS_REJEICAO_AUDITADA = new Set([
   "nao_encontrada",
   "valor_divergente",
+  "valor_confirmado_obrigatorio",
+  "valor_confirmado_invalido",
+  "referencia_ausente",
   "referencia_divergente",
+  "txid_ausente",
   "txid_divergente",
+  "status_oficial_incompativel",
   "cobranca_cancelada",
   "taxa_superior_cobranca",
 ]);
@@ -104,8 +106,78 @@ async function registrarAlertaAuditoria(
     detalhes: dados.detalhes,
   });
   if (error) {
-    console.error(`[webhook asaas] Falha ao gravar alerta de auditoria (${dados.acao}):`, error);
+    throw new Error(
+      `[webhook asaas] Falha ao gravar alerta de auditoria (${dados.acao}): ${error.message ?? "erro"}`,
+    );
   }
+}
+
+/**
+ * Persiste divergência financeira de forma durável e idempotente (`auditoria_inconsistencias_financeiras`
+ * + `logs_auditoria`) e, quando houver pagamento interno identificável, mantém-no protegido em
+ * `reconciliacao_pendente` sem liberar a reserva financeira.
+ */
+async function registrarDivergenciaPersistente(
+  supabaseAdmin: any,
+  dados: {
+    tipoInconsistencia: string;
+    recursoTipo: string;
+    recursoId: string;
+    detalhes: Record<string, unknown>;
+    empresaId?: string | null;
+    acaoAuditoria?: string | null;
+    pagamentoIdParaProteger?: string | null;
+    motivoProtecao?: string;
+    txidParaPreservar?: string | null;
+  },
+): Promise<void> {
+  const { error: errDiv } = await supabaseAdmin.rpc("registrar_divergencia_financeira", {
+    _tipo_inconsistencia: dados.tipoInconsistencia,
+    _recurso_tipo: dados.recursoTipo,
+    _recurso_id: dados.recursoId,
+    _detalhes: dados.detalhes,
+    _empresa_id: dados.empresaId ?? null,
+    _acao_auditoria: dados.acaoAuditoria ?? null,
+  });
+  exigirSemErro(errDiv, `registrar_divergencia_financeira(${dados.tipoInconsistencia})`);
+
+  if (dados.pagamentoIdParaProteger) {
+    const { error: errRec } = await supabaseAdmin.rpc("marcar_pagamento_reconciliacao_pendente", {
+      _pagamento_id: dados.pagamentoIdParaProteger,
+      _motivo:
+        dados.motivoProtecao ??
+        `Divergência detectada no webhook Asaas (${dados.tipoInconsistencia}); requer revisão manual.`,
+      _txid: dados.txidParaPreservar ?? null,
+    });
+    exigirSemErro(errRec, "marcar_pagamento_reconciliacao_pendente (divergência webhook)");
+  }
+}
+
+async function localizarPagamentoPorTxidOuRef(
+  supabaseAdmin: any,
+  opcoes: { txid?: string | null; referencia?: string | null },
+): Promise<{ id: string; valor: number; status: string; txid_parceiro: string | null } | null> {
+  const ref = opcoes.referencia?.trim();
+  if (ref) {
+    const { data, error } = await supabaseAdmin
+      .from("pagamentos")
+      .select("id, valor, status, txid_parceiro")
+      .eq("id", ref)
+      .maybeSingle();
+    if (!error && data) return data;
+  }
+
+  const txid = opcoes.txid?.trim();
+  if (txid) {
+    const { data, error } = await supabaseAdmin
+      .from("pagamentos")
+      .select("id, valor, status, txid_parceiro")
+      .eq("txid_parceiro", txid)
+      .maybeSingle();
+    if (!error && data) return data;
+  }
+
+  return null;
 }
 
 export async function processarWebhookAsaasRequest(
@@ -175,6 +247,9 @@ export async function processarWebhookAsaasRequest(
     return new Response("Erro ao adquirir lease do evento", { status: 500 });
   }
 
+  // Controle persistente de eventos encaminhados para revisão manual (evita loops infinitos e liquidação indevida)
+  let motivoRevisaoManual: string | null = null;
+
   // Cache por requisição da consulta oficial ao Asaas para evitar chamadas duplicadas
   let cobrancaOficialCache: CobrancaOficialAsaas | null | undefined;
   const consultarCobrancaOficial = async (parceiroId: string): Promise<CobrancaOficialAsaas> => {
@@ -193,7 +268,7 @@ export async function processarWebhookAsaasRequest(
     // 2. Confirmação de fatura SaaS da plataforma (ACH-01, ACH-04)
     if (PAGAS.has(evento) && (corpo.payment?.id || corpo.payment?.externalReference)) {
       const faturaIdRef = corpo.payment.externalReference;
-      const parceiroId = corpo.payment.id;
+      const parceiroId = corpo.payment.id?.trim();
 
       let faturaPlataforma: {
         id: string;
@@ -232,9 +307,6 @@ export async function processarWebhookAsaasRequest(
           parceiroId &&
           faturaPlataforma.referencia_provedor !== parceiroId
         ) {
-          console.warn(
-            `[webhook asaas] ALERTA: Cobrança duplicada detectada para a fatura ${faturaPlataforma.id}. Original: ${faturaPlataforma.referencia_provedor}, Nova: ${parceiroId}`,
-          );
           await registrarAlertaAuditoria(supabaseAdmin, {
             empresaId: faturaPlataforma.empresa_id,
             acao: "fatura_plataforma_pagamento_duplicado_alerta",
@@ -259,39 +331,54 @@ export async function processarWebhookAsaasRequest(
         const cobrancaOficial = await consultarCobrancaOficial(parceiroId);
 
         let cobrancaConfirmada = true;
-        if (!STATUS_COBRANCA_PAGA_ASAAS.has(cobrancaOficial.status)) {
-          console.warn(
-            `[webhook asaas] Cobrança ${parceiroId} não está em estado pago no Asaas (${cobrancaOficial.status}).`,
-          );
-          cobrancaConfirmada = false;
-        }
-        if (
-          cobrancaOficial.externalReference &&
-          cobrancaOficial.externalReference !== faturaPlataforma.id
-        ) {
-          console.error(
-            `[webhook asaas] Discrepância de referência externa na fatura ${faturaPlataforma.id}: ${cobrancaOficial.externalReference}`,
-          );
-          await registrarAlertaAuditoria(supabaseAdmin, {
-            empresaId: faturaPlataforma.empresa_id,
-            acao: "fatura_plataforma_referencia_divergente_alerta",
+        if (cobrancaOficial.id.trim() !== parceiroId) {
+          const motivo = `ID da cobrança retornado pelo Asaas (${cobrancaOficial.id}) diverge do consultado (${parceiroId}).`;
+          await registrarDivergenciaPersistente(supabaseAdmin, {
+            tipoInconsistencia: "fatura_plataforma_id_divergente",
             recursoTipo: "fatura_plataforma",
             recursoId: faturaPlataforma.id,
+            empresaId: faturaPlataforma.empresa_id,
             detalhes: {
-              parceiro_id: parceiroId,
-              referencia_esperada: faturaPlataforma.id,
-              referencia_recebida: cobrancaOficial.externalReference,
+              parceiro_id_consultado: parceiroId,
+              parceiro_id_retornado: cobrancaOficial.id,
+              evento,
             },
           });
+          motivoRevisaoManual = motivo;
           cobrancaConfirmada = false;
+        } else if (!STATUS_COBRANCA_PAGA_ASAAS.has(cobrancaOficial.status)) {
+          cobrancaConfirmada = false;
+        } else {
+          const refOficialFatura = (cobrancaOficial.externalReference ?? "").trim();
+          if (!refOficialFatura || refOficialFatura !== faturaPlataforma.id) {
+            const motivo = `Referência externa da fatura ${faturaPlataforma.id} ausente ou divergente (${refOficialFatura || "ausente"}).`;
+            await registrarAlertaAuditoria(supabaseAdmin, {
+              empresaId: faturaPlataforma.empresa_id,
+              acao: "fatura_plataforma_referencia_divergente_alerta",
+              recursoTipo: "fatura_plataforma",
+              recursoId: faturaPlataforma.id,
+              detalhes: {
+                parceiro_id: parceiroId,
+                referencia_esperada: faturaPlataforma.id,
+                referencia_recebida: cobrancaOficial.externalReference ?? null,
+              },
+            });
+            motivoRevisaoManual = motivo;
+            cobrancaConfirmada = false;
+          }
         }
-        if (typeof cobrancaOficial.value !== "number" || !Number.isFinite(cobrancaOficial.value)) {
-          throw new Error(`Cobrança ${parceiroId} sem valor numérico confirmado na API Asaas.`);
-        }
-
-        const valorOficialCentavos = parseParaCentavos(cobrancaOficial.value);
 
         if (cobrancaConfirmada) {
+          if (
+            typeof cobrancaOficial.value !== "number" ||
+            !Number.isFinite(cobrancaOficial.value) ||
+            cobrancaOficial.value <= 0
+          ) {
+            throw new Error(`Cobrança ${parceiroId} sem valor numérico confirmado na API Asaas.`);
+          }
+
+          const valorOficialCentavos = parseParaCentavos(cobrancaOficial.value);
+
           const { data: resRpc, error: errRpc } = await supabaseAdmin.rpc(
             "liquidar_fatura_plataforma_asaas",
             {
@@ -316,6 +403,7 @@ export async function processarWebhookAsaasRequest(
                   erro: msg,
                 },
               });
+              motivoRevisaoManual = msg;
             } else {
               throw new Error(msg);
             }
@@ -329,12 +417,12 @@ export async function processarWebhookAsaasRequest(
       }
     }
 
-    // 2.1 Confirmação atômica de cobrança de funding/cliente (ACH-02, ACH-03, ACH-08)
+    // 2.1 Confirmação atômica de cobrança de funding/cliente (ACH-02, ACH-03, ACH-08 e P0 Referência Obrigatória)
     if (PAGAS.has(evento) && corpo.payment?.id) {
-      const parceiroId = corpo.payment.id;
+      const parceiroId = corpo.payment.id.trim();
       const { data: cobrancaExistente, error: errBuscaCobranca } = await supabaseAdmin
         .from("cobrancas")
-        .select("id, status")
+        .select("id, empresa_id, status, valor, parceiro_cobranca_id")
         .eq("parceiro_cobranca_id", parceiroId)
         .maybeSingle();
       exigirSemErro(errBuscaCobranca, "consultar cobranca por parceiro_cobranca_id");
@@ -342,43 +430,101 @@ export async function processarWebhookAsaasRequest(
       if (cobrancaExistente) {
         const cobrancaOficial = await consultarCobrancaOficial(parceiroId);
 
-        if (STATUS_COBRANCA_PAGA_ASAAS.has(cobrancaOficial.status)) {
-          if (
-            typeof cobrancaOficial.value !== "number" ||
-            !Number.isFinite(cobrancaOficial.value)
-          ) {
-            throw new Error(`Cobrança de funding ${parceiroId} sem valor oficial no Asaas.`);
-          }
-
-          const valorOficialCentavos = parseParaCentavos(cobrancaOficial.value);
-
-          const { data: resFunding, error: errFunding } = await supabaseAdmin.rpc(
-            "liquidar_cobranca_funding_asaas",
-            {
-              _parceiro_cobranca_id: parceiroId,
-              _valor_confirmado: centavosParaReais(valorOficialCentavos),
-              _referencia_externa: cobrancaOficial.externalReference ?? null,
+        if (cobrancaOficial.id.trim() !== parceiroId) {
+          const motivo = `ID remoto da cobrança (${cobrancaOficial.id}) diverge do ID consultado (${parceiroId}).`;
+          await registrarDivergenciaPersistente(supabaseAdmin, {
+            tipoInconsistencia: "cobranca_id_remoto_divergente",
+            recursoTipo: "cobranca",
+            recursoId: cobrancaExistente.id,
+            empresaId: cobrancaExistente.empresa_id ?? null,
+            detalhes: {
+              parceiro_id_consultado: parceiroId,
+              parceiro_id_retornado: cobrancaOficial.id,
+              evento,
             },
-          );
-
-          exigirSemErro(errFunding, "liquidar_cobranca_funding_asaas");
-
-          const resultado = resFunding as { ok?: boolean; motivo?: string; erro?: string } | null;
-          if (!resultado?.ok) {
-            if (resultado?.motivo && MOTIVOS_REJEICAO_AUDITADA.has(resultado.motivo)) {
-              console.warn(
-                `[webhook asaas] Liquidação de funding bloqueada com auditoria (${resultado.motivo}): ${resultado.erro ?? ""}`,
-              );
-            } else {
-              throw new Error(
-                resultado?.erro ?? "Falha na liquidação transacional de cobrança de funding.",
-              );
-            }
-          }
-        } else {
+          });
+          motivoRevisaoManual = motivo;
+        } else if (!STATUS_COBRANCA_PAGA_ASAAS.has(cobrancaOficial.status)) {
           console.warn(
             `[webhook asaas] Cobrança de funding ${parceiroId} ainda não está paga no Asaas (${cobrancaOficial.status}).`,
           );
+        } else {
+          const refOficial = (cobrancaOficial.externalReference ?? "").trim();
+
+          if (!refOficial) {
+            const motivo = `Cobrança de funding ${parceiroId} sem externalReference na API oficial do Asaas.`;
+            await registrarDivergenciaPersistente(supabaseAdmin, {
+              tipoInconsistencia: "cobranca_referencia_ausente",
+              recursoTipo: "cobranca",
+              recursoId: cobrancaExistente.id,
+              empresaId: cobrancaExistente.empresa_id ?? null,
+              detalhes: {
+                parceiro_cobranca_id: parceiroId,
+                referencia_esperada: cobrancaExistente.id,
+                referencia_recebida: cobrancaOficial.externalReference ?? null,
+                evento,
+              },
+            });
+            motivoRevisaoManual = motivo;
+          } else if (refOficial !== cobrancaExistente.id) {
+            const motivo = `externalReference da cobrança ${parceiroId} (${refOficial}) diverge da cobrança interna (${cobrancaExistente.id}).`;
+            await registrarDivergenciaPersistente(supabaseAdmin, {
+              tipoInconsistencia: "cobranca_referencia_divergente",
+              recursoTipo: "cobranca",
+              recursoId: cobrancaExistente.id,
+              empresaId: cobrancaExistente.empresa_id ?? null,
+              detalhes: {
+                parceiro_cobranca_id: parceiroId,
+                referencia_esperada: cobrancaExistente.id,
+                referencia_recebida: refOficial,
+                evento,
+              },
+            });
+            motivoRevisaoManual = motivo;
+          } else if (
+            typeof cobrancaOficial.value !== "number" ||
+            !Number.isFinite(cobrancaOficial.value) ||
+            cobrancaOficial.value <= 0
+          ) {
+            const motivo = `Cobrança de funding ${parceiroId} retornou valor oficial inválido/ausente na API Asaas.`;
+            await registrarDivergenciaPersistente(supabaseAdmin, {
+              tipoInconsistencia: "cobranca_valor_invalido_api",
+              recursoTipo: "cobranca",
+              recursoId: cobrancaExistente.id,
+              empresaId: cobrancaExistente.empresa_id ?? null,
+              detalhes: {
+                parceiro_cobranca_id: parceiroId,
+                valor_recebido: cobrancaOficial.value ?? null,
+                evento,
+              },
+            });
+            motivoRevisaoManual = motivo;
+          } else {
+            const valorOficialCentavos = parseParaCentavos(cobrancaOficial.value);
+
+            const { data: resFunding, error: errFunding } = await supabaseAdmin.rpc(
+              "liquidar_cobranca_funding_asaas",
+              {
+                _parceiro_cobranca_id: parceiroId,
+                _valor_confirmado: centavosParaReais(valorOficialCentavos),
+                _referencia_externa: refOficial,
+              },
+            );
+
+            exigirSemErro(errFunding, "liquidar_cobranca_funding_asaas");
+
+            const resultado = resFunding as { ok?: boolean; motivo?: string; erro?: string } | null;
+            if (!resultado?.ok) {
+              if (resultado?.motivo && MOTIVOS_REJEICAO_AUDITADA.has(resultado.motivo)) {
+                motivoRevisaoManual =
+                  resultado.erro ?? `Liquidação de funding bloqueada (${resultado.motivo}).`;
+              } else {
+                throw new Error(
+                  resultado?.erro ?? "Falha na liquidação transacional de cobrança de funding.",
+                );
+              }
+            }
+          }
         }
       }
     }
@@ -404,167 +550,479 @@ export async function processarWebhookAsaasRequest(
       exigirSemErro(errVencFatura, "atualizar vencimento de fatura_plataforma");
     }
 
-    // 3. Etapa 4 — Transferências Pix aos Freelancers: Consolidação contábil UNIFICADA (fail-closed)
-    if (
-      (evento === "TRANSFER_DONE" || evento === "TRANSFER_CONFIRMED") &&
-      corpo.transfer?.externalReference
-    ) {
-      const pagamentoId = corpo.transfer.externalReference;
-      const transferId = corpo.transfer.id;
+    // 3. P0 & Etapa 4 — Transferências Pix aos Freelancers: Confirmação com identidade exata (fail-closed)
+    if (evento === "TRANSFER_DONE" || evento === "TRANSFER_CONFIRMED") {
+      const transferId = (corpo.transfer?.id ?? "").trim();
+      const refWebhook = (corpo.transfer?.externalReference ?? "").trim();
+
       if (!transferId) {
-        throw new Error(
-          `Evento ${evento} para pagamento ${pagamentoId} sem identificador da transferência no Asaas.`,
-        );
-      }
-
-      // Consulta obrigatória na API oficial do Asaas para validar status, referência e valor em centavos
-      const transferenciaOficial = await obterTransferenciaAsaas(transferId);
-      if (!transferenciaOficial || !transferenciaOficial.id) {
-        throw new Error(
-          `API do Asaas retornou resposta inválida para transferência ${transferId}.`,
-        );
-      }
-
-      const statusOficial = (transferenciaOficial.status ?? "").toUpperCase();
-      if (!STATUS_TRANSFERENCIA_CONCLUIDA_ASAAS.has(statusOficial)) {
-        console.warn(
-          `[webhook asaas] Transferência ${transferId} não está concluída no Asaas (${statusOficial}).`,
-        );
+        const motivo = `Evento ${evento} recebido sem identificador da transferência no Asaas.`;
+        await registrarDivergenciaPersistente(supabaseAdmin, {
+          tipoInconsistencia: "transferencia_webhook_sem_id",
+          recursoTipo: refWebhook ? "pagamento" : "webhook_evento",
+          recursoId: refWebhook || chaveIdempotencia,
+          detalhes: { evento, chave_idempotencia: chaveIdempotencia, transfer: corpo.transfer },
+          pagamentoIdParaProteger: refWebhook || null,
+          motivoProtecao: motivo,
+        });
+        motivoRevisaoManual = motivo;
       } else {
-        const refOficial = (transferenciaOficial.externalReference ?? "").trim();
-        if (refOficial && refOficial !== pagamentoId) {
-          console.error(
-            `[webhook asaas] Divergência de externalReference na transferência ${transferId}: ${refOficial} !== ${pagamentoId}`,
-          );
+        // Consulta obrigatória GET /transfers/{id} na API oficial do Asaas
+        const transferenciaOficial = await obterTransferenciaAsaas(transferId);
+
+        const idOficial = (transferenciaOficial?.id ?? "").trim();
+        const refOficial = (transferenciaOficial?.externalReference ?? "").trim();
+        const statusOficial = (transferenciaOficial?.status ?? "").trim().toUpperCase();
+
+        if (!transferenciaOficial || !idOficial) {
+          const motivo = `API oficial do Asaas retornou resposta incompleta para transferência ${transferId}.`;
+          const pagAlvo = await localizarPagamentoPorTxidOuRef(supabaseAdmin, {
+            txid: transferId,
+            referencia: refWebhook,
+          });
+          await registrarDivergenciaPersistente(supabaseAdmin, {
+            tipoInconsistencia: "transferencia_resposta_incompleta_api",
+            recursoTipo: pagAlvo ? "pagamento" : "transferencia",
+            recursoId: pagAlvo?.id ?? transferId,
+            detalhes: {
+              evento,
+              transfer_id_consultado: transferId,
+              resposta: transferenciaOficial,
+            },
+            pagamentoIdParaProteger: pagAlvo?.id ?? null,
+            motivoProtecao: motivo,
+            txidParaPreservar: transferId,
+          });
+          motivoRevisaoManual = motivo;
+        } else if (idOficial !== transferId) {
+          const motivo = `ID da transferência retornado pela API (${idOficial}) diverge do ID consultado (${transferId}).`;
+          const pagAlvo = await localizarPagamentoPorTxidOuRef(supabaseAdmin, {
+            txid: transferId,
+            referencia: refWebhook || refOficial,
+          });
+          await registrarDivergenciaPersistente(supabaseAdmin, {
+            tipoInconsistencia: "transferencia_id_divergente",
+            recursoTipo: pagAlvo ? "pagamento" : "transferencia",
+            recursoId: pagAlvo?.id ?? transferId,
+            detalhes: {
+              evento,
+              transfer_id_consultado: transferId,
+              transfer_id_retornado: idOficial,
+              referencia_webhook: refWebhook || null,
+              referencia_oficial: refOficial || null,
+            },
+            pagamentoIdParaProteger: pagAlvo?.id ?? null,
+            motivoProtecao: motivo,
+          });
+          motivoRevisaoManual = motivo;
+        } else if (!refOficial) {
+          // P0: NUNCA aceitar externalReference nula ou vazia!
+          const motivo = `Transferência ${transferId} retornada pelo Asaas sem externalReference obrigatória.`;
+          const pagAlvo = await localizarPagamentoPorTxidOuRef(supabaseAdmin, {
+            txid: transferId,
+            referencia: refWebhook,
+          });
+          await registrarDivergenciaPersistente(supabaseAdmin, {
+            tipoInconsistencia: "transferencia_referencia_ausente",
+            recursoTipo: pagAlvo ? "pagamento" : "transferencia",
+            recursoId: pagAlvo?.id ?? transferId,
+            detalhes: {
+              evento,
+              transfer_id: transferId,
+              referencia_webhook: refWebhook || null,
+              referencia_oficial: transferenciaOficial.externalReference ?? null,
+            },
+            pagamentoIdParaProteger: pagAlvo?.id ?? null,
+            motivoProtecao: motivo,
+            txidParaPreservar: transferId,
+          });
+          motivoRevisaoManual = motivo;
+        } else if (refWebhook && refOficial !== refWebhook) {
+          const motivo = `Referência externa oficial (${refOficial}) diverge da referência recebida no webhook (${refWebhook}).`;
+          const pagAlvo = await localizarPagamentoPorTxidOuRef(supabaseAdmin, {
+            txid: transferId,
+            referencia: refWebhook,
+          });
+          await registrarDivergenciaPersistente(supabaseAdmin, {
+            tipoInconsistencia: "transferencia_referencia_divergente",
+            recursoTipo: pagAlvo ? "pagamento" : "transferencia",
+            recursoId: pagAlvo?.id ?? transferId,
+            detalhes: {
+              evento,
+              transfer_id: transferId,
+              referencia_webhook: refWebhook,
+              referencia_oficial: refOficial,
+            },
+            pagamentoIdParaProteger: pagAlvo?.id ?? null,
+            motivoProtecao: motivo,
+          });
+          motivoRevisaoManual = motivo;
+        } else if (!STATUS_TRANSFERENCIA_CONCLUIDA_ASAAS.has(statusOficial)) {
+          const motivo = `Transferência ${transferId} não está concluída na API oficial do Asaas (status=${statusOficial || "ausente"}).`;
+          await registrarDivergenciaPersistente(supabaseAdmin, {
+            tipoInconsistencia: "transferencia_status_nao_concluido",
+            recursoTipo: "pagamento",
+            recursoId: refOficial,
+            detalhes: {
+              evento,
+              transfer_id: transferId,
+              status_oficial: statusOficial || null,
+            },
+          });
+          motivoRevisaoManual = motivo;
+        } else if (
+          typeof transferenciaOficial.value !== "number" ||
+          !Number.isFinite(transferenciaOficial.value) ||
+          transferenciaOficial.value <= 0
+        ) {
+          const motivo = `Transferência ${transferId} sem valor numérico válido na API oficial do Asaas.`;
+          await registrarDivergenciaPersistente(supabaseAdmin, {
+            tipoInconsistencia: "transferencia_valor_ausente_api",
+            recursoTipo: "pagamento",
+            recursoId: refOficial,
+            detalhes: {
+              evento,
+              transfer_id: transferId,
+              valor_recebido: transferenciaOficial.value ?? null,
+            },
+            pagamentoIdParaProteger: refOficial,
+            motivoProtecao: motivo,
+            txidParaPreservar: transferId,
+          });
+          motivoRevisaoManual = motivo;
         } else {
-          if (
-            typeof transferenciaOficial.value !== "number" ||
-            !Number.isFinite(transferenciaOficial.value)
-          ) {
-            throw new Error(
-              `Transferência ${transferId} sem valor numérico confirmado na API Asaas.`,
-            );
+          let valorConfirmadoCentavos: number | null = null;
+          try {
+            valorConfirmadoCentavos = parseParaCentavos(transferenciaOficial.value);
+          } catch {
+            const motivo = `Valor da transferência ${transferId} possui precisão monetária inválida (${transferenciaOficial.value}).`;
+            await registrarDivergenciaPersistente(supabaseAdmin, {
+              tipoInconsistencia: "transferencia_valor_precisao_invalida",
+              recursoTipo: "pagamento",
+              recursoId: refOficial,
+              detalhes: {
+                evento,
+                transfer_id: transferId,
+                valor_recebido: transferenciaOficial.value,
+              },
+              pagamentoIdParaProteger: refOficial,
+              motivoProtecao: motivo,
+              txidParaPreservar: transferId,
+            });
+            motivoRevisaoManual = motivo;
           }
 
-          const valorConfirmadoCentavos = parseParaCentavos(transferenciaOficial.value);
+          if (valorConfirmadoCentavos !== null) {
+            // Consolidação contábil unificada via RPC service_role com valor confirmado obrigatório
+            const { data: resCons, error: errCons } = await supabaseAdmin.rpc(
+              "efetivar_pagamento_pix_db",
+              {
+                _pagamento_id: refOficial,
+                _empresa_id: null,
+                _status_final: "executado",
+                _txid: idOficial,
+                _executado_em: new Date().toISOString(),
+                _erro: null,
+                _chave_pix: null,
+                _descricao_debito: "Pix confirmado via Asaas",
+                _valor_confirmado_centavos: valorConfirmadoCentavos,
+              },
+            );
+            exigirSemErro(errCons, "efetivar_pagamento_pix_db (webhook TRANSFER_DONE)");
 
-          // Usa exatamente a MESMA operação transacional de consolidação que o fluxo síncrono
-          const { data: resCons, error: errCons } = await supabaseAdmin.rpc(
-            "efetivar_pagamento_pix_db",
-            {
-              _pagamento_id: pagamentoId,
-              _empresa_id: null,
-              _status_final: "executado",
-              _txid: transferenciaOficial.id,
-              _executado_em: new Date().toISOString(),
-              _erro: null,
-              _chave_pix: null,
-              _descricao_debito: "Pix confirmado via Asaas",
-              _valor_confirmado_centavos: valorConfirmadoCentavos,
-            },
-          );
-          exigirSemErro(errCons, "efetivar_pagamento_pix_db (webhook TRANSFER_DONE)");
-
-          const resultado = resCons as { ok?: boolean; motivo?: string; erro?: string } | null;
-          if (!resultado?.ok) {
-            if (resultado?.motivo && MOTIVOS_REJEICAO_AUDITADA.has(resultado.motivo)) {
-              console.warn(
-                `[webhook asaas] Consolidação de transferência bloqueada com auditoria (${resultado.motivo}): ${resultado.erro ?? ""}`,
-              );
-            } else {
-              throw new Error(
-                resultado?.erro ?? "Falha ao consolidar transferência Pix via RPC transacional.",
-              );
+            const resultado = resCons as { ok?: boolean; motivo?: string; erro?: string } | null;
+            if (!resultado?.ok) {
+              if (resultado?.motivo && MOTIVOS_REJEICAO_AUDITADA.has(resultado.motivo)) {
+                const motivo =
+                  resultado.erro ??
+                  `Consolidação de transferência bloqueada (${resultado.motivo}).`;
+                if (resultado.motivo !== "nao_encontrada") {
+                  await registrarDivergenciaPersistente(supabaseAdmin, {
+                    tipoInconsistencia: `webhook_transfer_done_${resultado.motivo}`,
+                    recursoTipo: "pagamento",
+                    recursoId: refOficial,
+                    detalhes: {
+                      evento,
+                      transfer_id: idOficial,
+                      valor_confirmado_centavos: valorConfirmadoCentavos,
+                      motivo: resultado.motivo,
+                      erro: resultado.erro ?? null,
+                    },
+                    pagamentoIdParaProteger: refOficial,
+                    motivoProtecao: motivo,
+                    txidParaPreservar: resultado.motivo === "txid_divergente" ? null : idOficial,
+                  });
+                } else {
+                  await registrarDivergenciaPersistente(supabaseAdmin, {
+                    tipoInconsistencia: "transferencia_pagamento_inexistente",
+                    recursoTipo: "transferencia",
+                    recursoId: idOficial,
+                    detalhes: {
+                      evento,
+                      transfer_id: idOficial,
+                      referencia_oficial: refOficial,
+                      valor_confirmado_centavos: valorConfirmadoCentavos,
+                    },
+                  });
+                }
+                motivoRevisaoManual = motivo;
+              } else {
+                throw new Error(
+                  resultado?.erro ?? "Falha ao consolidar transferência Pix via RPC transacional.",
+                );
+              }
             }
           }
         }
       }
     }
 
-    // 4. Etapa 4 — Transferências Pix aos Freelancers: Falhas, cancelamentos e estornos (fail-closed)
+    // 4. P0 & Etapa 4 — Transferências Pix: Falhas, cancelamentos e estornos com identidade obrigatória
     if (
-      (evento === "TRANSFER_FAILED" ||
-        evento === "TRANSFER_CANCELLED" ||
-        evento === "TRANSFER_REVERSED") &&
-      corpo.transfer?.externalReference
+      evento === "TRANSFER_FAILED" ||
+      evento === "TRANSFER_CANCELLED" ||
+      evento === "TRANSFER_REVERSED"
     ) {
-      const pagamentoId = corpo.transfer.externalReference;
-      const transferId = corpo.transfer.id;
-      let statusFinal: "estornado" | "falhou" =
-        evento === "TRANSFER_REVERSED" ? "estornado" : "falhou";
-      let motivo =
-        corpo.transfer.failReason ||
-        (evento === "TRANSFER_REVERSED"
-          ? "Transferência estornada pelo banco recebedor."
-          : "Transferência cancelada/recusada pelo banco.");
+      const transferId = (corpo.transfer?.id ?? "").trim();
+      const refWebhook = (corpo.transfer?.externalReference ?? "").trim();
+      const ehEventoEstorno = evento === "TRANSFER_REVERSED";
 
-      let reversaoConfirmada = true;
-      if (transferId) {
+      if (!transferId) {
+        const motivo = `Evento ${evento} recebido sem identificador da transferência no Asaas; reversão bloqueada.`;
+        await registrarDivergenciaPersistente(supabaseAdmin, {
+          tipoInconsistencia: "reversao_webhook_sem_id",
+          recursoTipo: refWebhook ? "pagamento" : "webhook_evento",
+          recursoId: refWebhook || chaveIdempotencia,
+          detalhes: { evento, chave_idempotencia: chaveIdempotencia, transfer: corpo.transfer },
+          pagamentoIdParaProteger: refWebhook || null,
+          motivoProtecao: motivo,
+        });
+        motivoRevisaoManual = motivo;
+      } else {
+        // Consulta OBRIGATÓRIA GET /transfers/{id} antes de qualquer estorno ou liberação de reserva
         const transferenciaOficial = await obterTransferenciaAsaas(transferId);
-        if (!transferenciaOficial || !transferenciaOficial.id) {
-          throw new Error(
-            `API do Asaas retornou resposta inválida para transferência ${transferId}.`,
-          );
-        }
-        const statusOficial = (transferenciaOficial.status ?? "").toUpperCase();
-        const refOficial = (transferenciaOficial.externalReference ?? "").trim();
 
-        if (!STATUS_TRANSFERENCIA_REVERTIDA_ASAAS.has(statusOficial)) {
-          console.warn(
-            `[webhook asaas] Transferência ${transferId} não está em estado revertido/falho no Asaas (${statusOficial}).`,
-          );
-          reversaoConfirmada = false;
-        } else if (refOficial && refOficial !== pagamentoId) {
-          console.error(
-            `[webhook asaas] Divergência de externalReference na reversão ${transferId}: ${refOficial} !== ${pagamentoId}`,
-          );
-          reversaoConfirmada = false;
+        const idOficial = (transferenciaOficial?.id ?? "").trim();
+        const refOficial = (transferenciaOficial?.externalReference ?? "").trim();
+        const statusOficial = (transferenciaOficial?.status ?? "").trim().toUpperCase();
+
+        const statusCompativel = ehEventoEstorno
+          ? STATUS_TRANSFERENCIA_ESTORNO_ASAAS.has(statusOficial)
+          : STATUS_TRANSFERENCIA_FALHA_ASAAS.has(statusOficial);
+
+        if (!transferenciaOficial || !idOficial) {
+          const motivo = `API oficial do Asaas retornou resposta incompleta na reversão ${transferId}.`;
+          const pagAlvo = await localizarPagamentoPorTxidOuRef(supabaseAdmin, {
+            txid: transferId,
+            referencia: refWebhook,
+          });
+          await registrarDivergenciaPersistente(supabaseAdmin, {
+            tipoInconsistencia: "reversao_resposta_incompleta_api",
+            recursoTipo: pagAlvo ? "pagamento" : "transferencia",
+            recursoId: pagAlvo?.id ?? transferId,
+            detalhes: { evento, transfer_id: transferId, resposta: transferenciaOficial },
+            pagamentoIdParaProteger: pagAlvo?.id ?? null,
+            motivoProtecao: motivo,
+            txidParaPreservar: transferId,
+          });
+          motivoRevisaoManual = motivo;
+        } else if (idOficial !== transferId) {
+          const motivo = `ID da transferência retornado na reversão (${idOficial}) diverge do consultado (${transferId}).`;
+          const pagAlvo = await localizarPagamentoPorTxidOuRef(supabaseAdmin, {
+            txid: transferId,
+            referencia: refWebhook || refOficial,
+          });
+          await registrarDivergenciaPersistente(supabaseAdmin, {
+            tipoInconsistencia: "reversao_id_divergente",
+            recursoTipo: pagAlvo ? "pagamento" : "transferencia",
+            recursoId: pagAlvo?.id ?? transferId,
+            detalhes: {
+              evento,
+              transfer_id_consultado: transferId,
+              transfer_id_retornado: idOficial,
+              referencia_webhook: refWebhook || null,
+              referencia_oficial: refOficial || null,
+            },
+            pagamentoIdParaProteger: pagAlvo?.id ?? null,
+            motivoProtecao: motivo,
+          });
+          motivoRevisaoManual = motivo;
+        } else if (!refOficial) {
+          const motivo = `Transferência ${transferId} em ${evento} sem externalReference obrigatória na API do Asaas.`;
+          const pagAlvo = await localizarPagamentoPorTxidOuRef(supabaseAdmin, {
+            txid: transferId,
+            referencia: refWebhook,
+          });
+          await registrarDivergenciaPersistente(supabaseAdmin, {
+            tipoInconsistencia: "reversao_referencia_ausente",
+            recursoTipo: pagAlvo ? "pagamento" : "transferencia",
+            recursoId: pagAlvo?.id ?? transferId,
+            detalhes: {
+              evento,
+              transfer_id: transferId,
+              referencia_webhook: refWebhook || null,
+              referencia_oficial: transferenciaOficial.externalReference ?? null,
+            },
+            pagamentoIdParaProteger: pagAlvo?.id ?? null,
+            motivoProtecao: motivo,
+            txidParaPreservar: transferId,
+          });
+          motivoRevisaoManual = motivo;
+        } else if (refWebhook && refOficial !== refWebhook) {
+          const motivo = `Referência externa oficial (${refOficial}) diverge da referência do webhook (${refWebhook}) em ${evento}.`;
+          const pagAlvo = await localizarPagamentoPorTxidOuRef(supabaseAdmin, {
+            txid: transferId,
+            referencia: refWebhook,
+          });
+          await registrarDivergenciaPersistente(supabaseAdmin, {
+            tipoInconsistencia: "reversao_referencia_divergente",
+            recursoTipo: pagAlvo ? "pagamento" : "transferencia",
+            recursoId: pagAlvo?.id ?? transferId,
+            detalhes: {
+              evento,
+              transfer_id: transferId,
+              referencia_webhook: refWebhook,
+              referencia_oficial: refOficial,
+            },
+            pagamentoIdParaProteger: pagAlvo?.id ?? null,
+            motivoProtecao: motivo,
+          });
+          motivoRevisaoManual = motivo;
+        } else if (!statusCompativel) {
+          const motivo = `Status oficial no Asaas (${statusOficial || "ausente"}) incompatível com o evento ${evento} para transferência ${transferId}.`;
+          await registrarDivergenciaPersistente(supabaseAdmin, {
+            tipoInconsistencia: "reversao_status_incompativel",
+            recursoTipo: "pagamento",
+            recursoId: refOficial,
+            detalhes: {
+              evento,
+              transfer_id: transferId,
+              status_oficial: statusOficial || null,
+            },
+            pagamentoIdParaProteger: refOficial,
+            motivoProtecao: motivo,
+          });
+          motivoRevisaoManual = motivo;
+        } else if (
+          typeof transferenciaOficial.value !== "number" ||
+          !Number.isFinite(transferenciaOficial.value) ||
+          transferenciaOficial.value <= 0
+        ) {
+          const motivo = `Transferência ${transferId} em ${evento} sem valor numérico confirmado na API do Asaas.`;
+          await registrarDivergenciaPersistente(supabaseAdmin, {
+            tipoInconsistencia: "reversao_valor_ausente_api",
+            recursoTipo: "pagamento",
+            recursoId: refOficial,
+            detalhes: {
+              evento,
+              transfer_id: transferId,
+              valor_recebido: transferenciaOficial.value ?? null,
+            },
+            pagamentoIdParaProteger: refOficial,
+            motivoProtecao: motivo,
+            txidParaPreservar: transferId,
+          });
+          motivoRevisaoManual = motivo;
         } else {
-          statusFinal =
-            statusOficial === "REVERSED" || statusOficial === "REFUNDED" ? "estornado" : "falhou";
-          motivo = transferenciaOficial.failReason || motivo;
-        }
-      }
+          // Valida precisão monetária em centavos inteiros e confere contra o pagamento quando consultável
+          let valorValido = true;
+          try {
+            const valorCentavosOficial = parseParaCentavos(transferenciaOficial.value);
+            const pagInterno = await localizarPagamentoPorTxidOuRef(supabaseAdmin, {
+              referencia: refOficial,
+            });
+            if (pagInterno && typeof pagInterno.valor === "number") {
+              const valorCentavosInterno = parseParaCentavos(pagInterno.valor);
+              if (valorCentavosOficial !== valorCentavosInterno) {
+                const motivo = `Valor da transferência ${transferId} (${centavosParaReais(valorCentavosOficial).toFixed(2)}) diverge do pagamento ${refOficial} (${centavosParaReais(valorCentavosInterno).toFixed(2)}) em ${evento}.`;
+                await registrarDivergenciaPersistente(supabaseAdmin, {
+                  tipoInconsistencia: "reversao_valor_divergente",
+                  recursoTipo: "pagamento",
+                  recursoId: refOficial,
+                  detalhes: {
+                    evento,
+                    transfer_id: transferId,
+                    valor_esperado_centavos: valorCentavosInterno,
+                    valor_confirmado_centavos: valorCentavosOficial,
+                  },
+                  pagamentoIdParaProteger: refOficial,
+                  motivoProtecao: motivo,
+                });
+                motivoRevisaoManual = motivo;
+                valorValido = false;
+              }
+            }
+          } catch {
+            const motivo = `Valor da transferência ${transferId} possui precisão inválida em ${evento}.`;
+            await registrarDivergenciaPersistente(supabaseAdmin, {
+              tipoInconsistencia: "reversao_valor_precisao_invalida",
+              recursoTipo: "pagamento",
+              recursoId: refOficial,
+              detalhes: { evento, transfer_id: transferId, valor: transferenciaOficial.value },
+              pagamentoIdParaProteger: refOficial,
+              motivoProtecao: motivo,
+            });
+            motivoRevisaoManual = motivo;
+            valorValido = false;
+          }
 
-      if (reversaoConfirmada) {
-        const descricaoCredito = `Estorno de Pix (${statusFinal === "estornado" ? "estornado" : "recusado"})`;
+          if (valorValido) {
+            const statusFinal: "estornado" | "falhou" = ehEventoEstorno ? "estornado" : "falhou";
+            const motivo =
+              transferenciaOficial.failReason ||
+              corpo.transfer?.failReason ||
+              (statusFinal === "estornado"
+                ? "Transferência estornada pelo banco recebedor."
+                : "Transferência cancelada/recusada pelo banco.");
+            const descricaoCredito = `Estorno de Pix (${statusFinal === "estornado" ? "estornado" : "recusado"})`;
 
-        const { data: resRpc, error: errRpc } = await supabaseAdmin.rpc(
-          "reverter_transferencia_pagamento_pix",
-          {
-            _pagamento_id: pagamentoId,
-            _status_final: statusFinal,
-            _motivo: motivo,
-            _descricao_credito: descricaoCredito,
-          },
-        );
+            const { data: resRpc, error: errRpc } = await supabaseAdmin.rpc(
+              "reverter_transferencia_pagamento_pix",
+              {
+                _pagamento_id: refOficial,
+                _status_final: statusFinal,
+                _motivo: motivo,
+                _descricao_credito: descricaoCredito,
+                _txid_confirmado: idOficial,
+                _referencia_externa: refOficial,
+                _status_oficial_asaas: statusOficial,
+              },
+            );
 
-        exigirSemErro(errRpc, "reverter_transferencia_pagamento_pix");
-        if (!resRpc || typeof resRpc !== "object" || !(resRpc as { ok?: boolean }).ok) {
-          throw new Error(
-            (resRpc as { erro?: string } | null)?.erro ??
-              "Falha ao reverter transferência Pix via RPC transacional.",
-          );
+            exigirSemErro(errRpc, "reverter_transferencia_pagamento_pix");
+            const resultado = resRpc as { ok?: boolean; motivo?: string; erro?: string } | null;
+            if (!resultado?.ok) {
+              if (resultado?.motivo && MOTIVOS_REJEICAO_AUDITADA.has(resultado.motivo)) {
+                motivoRevisaoManual =
+                  resultado.erro ?? `Reversão bloqueada com auditoria (${resultado.motivo}).`;
+              } else {
+                throw new Error(
+                  resultado?.erro ?? "Falha ao reverter transferência Pix via RPC transacional.",
+                );
+              }
+            }
+          }
         }
       }
     }
 
-    // 5. Conclui o lease verificando posse do token (ACH-07, ACH-10)
+    // 5. Conclui o lease verificando posse do token ('revisao_manual' para divergências auditadas, 'processado' para sucesso)
+    const statusLeaseFinal = motivoRevisaoManual ? "revisao_manual" : "processado";
     const { data: resConclusao, error: errConclusao } = await supabaseAdmin.rpc(
       "concluir_lease_webhook",
       {
         _chave_idempotencia: chaveIdempotencia,
         _lease_token: leaseToken,
-        _status: "processado",
-        _erro: null,
+        _status: statusLeaseFinal,
+        _erro: motivoRevisaoManual,
       },
     );
-    exigirSemErro(errConclusao, "concluir_lease_webhook(processado)");
+    exigirSemErro(errConclusao, `concluir_lease_webhook(${statusLeaseFinal})`);
     if (!resConclusao || !(resConclusao as { ok?: boolean }).ok) {
       throw new Error("Lease do webhook foi perdido antes da conclusão.");
     }
 
-    return new Response("ok", { status: 200 });
+    return new Response(motivoRevisaoManual ? "revisao_manual" : "ok", { status: 200 });
   } catch (procErr) {
     const msgErro = procErr instanceof Error ? procErr.message : "Erro no processamento do webhook";
     console.error("[webhook asaas] Erro ao processar evento:", procErr);

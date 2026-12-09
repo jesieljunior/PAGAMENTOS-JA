@@ -1,6 +1,6 @@
-# Guia de Homologação Financeira, Auditoria e Segurança (ACH-01 a ACH-11 + Pós-Auditoria)
+# Guia de Homologação Financeira, Auditoria e Segurança (ACH-01 a ACH-11 + Rodada Final)
 
-Este documento consolida o procedimento obrigatório de homologação em ambiente real de staging (Supabase PostgreSQL + Asaas Sandbox), o inventário de permissões de banco de dados (RPCs, RLS e privilégios SQL), os roteiros de teste de concorrência/manipulação direta, os critérios de reconciliação/liberação de reservas, a recuperação auditável de inconsistências históricas e o plano de rollback seguro.
+Este documento consolida o procedimento obrigatório de homologação em ambiente real de staging (Supabase PostgreSQL + Asaas Sandbox), o inventário exato de migrations e assinaturas SQL, o inventário de permissões de banco de dados (RPCs, RLS e privilégios SQL), os roteiros de teste de concorrência/manipulação direta, os critérios de aprovação de identidade financeira, o tratamento de divergências e reservas, a recuperação auditável de inconsistências históricas e o plano de rollback seguro.
 
 > **Regra de ouro:** nunca aplique migrations diretamente em produção sem cumprir integralmente os passos de homologação abaixo. Nunca apague linhas de `movimentos_saldo`, `pagamentos`, `cobrancas`, `fundings`, `faturas_plataforma` ou `reservas_saldo`.
 
@@ -10,9 +10,10 @@ Este documento consolida o procedimento obrigatório de homologação em ambient
 
 | Ordem | Arquivo | Escopo |
 | --- | --- | --- |
-| 1 | `supabase/migrations/20261105130000_webhook_events_and_atomic_billing.sql` | Base de `webhook_eventos`, `liquidar_fatura_plataforma_asaas` e `efetivar_pagamento_pix_db` |
-| 2 | `supabase/migrations/20261209120000_financial_hardening_ach01_ach11.sql` | Enum `reconciliacao_pendente`, leases de webhook, triggers de máquina de estados, RPCs iniciais ACH-01..ACH-11 |
-| 3 | `supabase/migrations/20261209150000_financial_rbac_reservations_and_reconciliation.sql` | Diagnóstico não destrutivo de duplicidades, `reservas_saldo`, serialização por agência, restrição `service_role` em RPCs de liquidação/reversão/reconciliação, revogação de DML direto em tabelas financeiras e consolidação unificada |
+| 1 | `supabase/migrations/20261105130000_harden_saas_invoice_settlement.sql` | Liquidação atômica exclusiva de `service_role` para `liquidar_fatura_plataforma_asaas(uuid, text, numeric)` |
+| 2 | `supabase/migrations/20261209120000_financial_hardening_ach01_ach11.sql` | Enum `reconciliacao_pendente`, leases de webhook, triggers de máquina de estados e base ACH-01..ACH-11 |
+| 3 | `supabase/migrations/20261209150000_financial_rbac_reservations_and_reconciliation.sql` | Diagnóstico não destrutivo de duplicidades, `reservas_saldo`, serialização por agência, restrição `service_role` em RPCs financeiras e revogação de DML direto nas 6 tabelas financeiras |
+| 4 | `supabase/migrations/20261209180000_financial_identity_and_reconciliation_hardening.sql` | Status `revisao_manual` em `webhook_eventos`, `registrar_divergencia_financeira`, `_referencia_externa` obrigatória em `liquidar_cobranca_funding_asaas(text, numeric, text)`, `_valor_confirmado_centavos` obrigatório em `efetivar_pagamento_pix_db`, `registrar_txid_pagamento_pix`, `reverter_transferencia_pagamento_pix` com identidade oficial obrigatória e `monitorar_reservas_saldo_antigas` |
 
 ### Aplicação em homologação (NUNCA em produção sem homologação aprovada)
 
@@ -55,54 +56,81 @@ WHERE NOT tgisinternal
 
 ---
 
-## 2. Matriz de Rastreabilidade Completa (ACH-01 a ACH-11 + Pós-Auditoria)
+## 2. Critérios Obrigatórios de Identidade, Confirmação e Revisão Manual (Rodada Final)
 
-| ID / Etapa | Risco Mitigado | Arquivos de Código | Funções / RPCs | Migration | Cobertura de Testes |
-| --- | --- | --- | --- | --- | --- |
-| **ACH-01** | Liquidação não transacional / duplicada de fatura SaaS ou Pix | `src/lib/webhook-asaas.server.ts`, `src/lib/cobranca.functions.ts`, `src/lib/pagamentos.server.ts` | `liquidar_fatura_plataforma_asaas`, `efetivar_pagamento_pix_db` | `20261105130000`, `20261209120000`, `20261209150000` | `webhook-asaas.server.test.ts`, `financial-postgres.integration.test.ts` |
-| **ACH-02** | Crédito duplicado de funding por corrida de webhook/sync | `src/lib/webhook-asaas.server.ts`, `src/lib/financeiro.functions.ts` | `liquidar_cobranca_funding_asaas` + `idx_movimentos_cobranca_credito` | `20261209120000`, `20261209150000` | `financial-postgres.integration.test.ts` (Cenário 9), `webhook-asaas.server.test.ts` |
-| **ACH-03** | Confiança em payload/valor do webhook ou do cliente | `src/lib/webhook-asaas.server.ts`, `src/lib/financeiro.functions.ts`, `src/lib/cobranca.functions.ts` | `obterCobrancaAsaas`, `obterTransferenciaAsaas`, validação exata em centavos | `20261209120000`, `20261209150000` | `webhook-asaas.server.test.ts`, `financial-postgres.integration.test.ts` (Cenário 19) |
-| **ACH-04** | Fallback parcial sem transação em falha de RPC | `src/lib/webhook-asaas.server.ts`, `src/lib/cobranca.functions.ts` | Remoção integral de fallback manual em faturas SaaS e cobranças | `20261209120000` | `webhook-asaas.server.test.ts` |
-| **ACH-05** | Regressão de estado terminal por evento fora de ordem | `src/lib/webhook-asaas.server.ts`, `src/lib/pagamentos.server.ts` | `tg_validar_transicao_pagamento`, `tg_validar_transicao_cobranca`, `tg_validar_transicao_fatura_plataforma` | `20261209120000`, `20261209150000` | `financial-postgres.integration.test.ts` (Cenário 18), `pagamentos.server.test.ts`, `webhook-asaas.server.test.ts` |
-| **ACH-06** | Bypass de assinatura de webhook ou reutilização de `ASAAS_API_KEY` | `src/lib/webhook-asaas.server.ts` | `validarTokenWebhookAsaas` (timing-safe, bloqueia igualdade com `ASAAS_API_KEY`) | — | `webhook-asaas.server.test.ts` |
-| **ACH-07** | Corrida de idempotência / perda de lease de webhook | `src/lib/webhook-asaas.server.ts`, `src/lib/webhook-idempotencia.ts` | `adquirir_lease_webhook`, `concluir_lease_webhook` (`service_role`) | `20261209120000`, `20261209150000` | `financial-postgres.integration.test.ts` (Cenário 9), `webhook-asaas.server.test.ts`, `webhook-idempotencia.test.ts` |
-| **ACH-08** | Aprovação de cobrança ainda `PENDING` / não paga no gateway | `src/lib/webhook-asaas.server.ts`, `src/lib/financeiro.functions.ts` | Consulta ativa na API oficial Asaas antes de acionar `service_role` | `20261209150000` | `webhook-asaas.server.test.ts` |
-| **ACH-09** | Estorno duplicado ou parcial de transferência Pix | `src/lib/webhook-asaas.server.ts`, `src/lib/pagamentos.server.ts` | `reverter_transferencia_pagamento_pix` + `idx_movimentos_saldo_pagamento_estorno_unique` | `20261209120000`, `20261209150000` | `financial-postgres.integration.test.ts` (Cenário 17), `webhook-asaas.server.test.ts` |
-| **ACH-10** | Engolir erros de persistência retornando HTTP 200 ao Asaas | `src/lib/webhook-asaas.server.ts` | `exigirSemErro`, propagação de HTTP 500 com liberação do lease para retry | `20261209120000` | `webhook-asaas.server.test.ts` |
-| **ACH-11** | Envio duplicado de Pix ou reabertura cega após erro incerto | `src/lib/pagamentos.server.ts`, `src/lib/asaas.server.ts` | `reconciliacao_pendente`, `marcar_pagamento_reconciliacao_pendente`, `buscarTransferenciaConfirmadaNoAsaas` | `20261209120000`, `20261209150000` | `pagamentos.server.test.ts`, `financial-postgres.integration.test.ts` |
-| **Etapa 1** | Chamada direta de RPCs de liquidação ou DML direto por `authenticated`/`anon` | `src/lib/financeiro.functions.ts`, `src/lib/saldo.functions.ts`, `src/lib/pagamentos.server.ts` | `REVOKE ALL` / `GRANT EXECUTE` explícitos + remoção de políticas de escrita ampla e revogação de `INSERT/UPDATE/DELETE` | `20261209150000` | `financial-postgres.integration.test.ts` (Cenários 1–6, 20) |
-| **Etapa 2** | Reconciliação baseada em query não documentada (`?externalReference=`) ou `idempotencyKey` não documentado | `src/lib/asaas.server.ts`, `src/lib/pagamentos.server.ts` | `listarTransferenciasAsaasPaginado`, `validarCorrespondenciaTransferencia`, `buscarTransferenciaConfirmadaNoAsaas`, persistência imediata de `txid` | — | `pagamentos.server.test.ts` (Cenários 12–16) |
-| **Etapa 3** | Gasto duplo entre **pagamentos distintos** da mesma agência | `src/lib/pagamentos.server.ts` | Tabela `public.reservas_saldo`, lock determinístico por agência (`pg_advisory_xact_lock` + `empresas FOR UPDATE`), `saldo_empresa` descontando reservas ativas | `20261209150000` | `financial-postgres.integration.test.ts` (Cenários 7, 8, 11, 16) |
-| **Etapa 4** | Corrida `TRANSFER_DONE` (webhook) vs consolidação síncrona deixando `executado` sem débito | `src/lib/webhook-asaas.server.ts`, `src/lib/pagamentos.server.ts` | Caminho único `efetivar_pagamento_pix_db` (9 parâmetros com `_valor_confirmado_centavos`), trigger exigindo `txid_parceiro` para `executado` | `20261209150000` | `financial-postgres.integration.test.ts` (Cenário 10), `webhook-asaas.server.test.ts` |
-| **Etapa 5** | Imprecisão de ponto flutuante em valores monetários | `src/lib/moeda.ts`, `src/lib/pagamentos.server.ts`, `src/lib/asaas.server.ts`, `src/lib/webhook-asaas.server.ts`, `src/lib/financeiro.functions.ts`, `src/lib/saldo.functions.ts` | `parseParaCentavos`, `centavosParaReais`, validação `ROUND(_valor, 2) = _valor` no PostgreSQL | `20261209150000` | `moeda.test.ts`, `pagamentos.server.test.ts`, `financial-postgres.integration.test.ts` (Cenário 19) |
-| **Etapa 6** | Migration quebrando ou apagando histórico em duplicidades pré-existentes | — | `public.auditoria_inconsistencias_financeiras` + verificação prévia antes de `idx_movimentos_cobranca_credito` | `20261209150000` | `financial-postgres.integration.test.ts` (Etapa 6) |
+Nenhuma operação financeira (crédito de funding, consolidação de Pix, falha ou estorno) pode ser aprovada em homologação ou produção caso viole qualquer um dos critérios abaixo:
+
+1. **Referência externa obrigatória (Funding e Transferências):**
+   - `externalReference` nula, vazia ou divergente do ID interno (`cobrancas.id` ou `pagamentos.id`) é **rejeitada** no backend e nas RPCs PostgreSQL (`liquidar_cobranca_funding_asaas` e `reverter_transferencia_pagamento_pix`).
+   - Em cobranças de funding, tanto o webhook quanto `sincronizarCobranca` exigem igualdade exata entre `remota.id` e `cobrancas.parceiro_cobranca_id`, e entre `remota.externalReference` e `cobrancas.id`.
+2. **Correspondência exata do ID da transferência:**
+   - Todo evento `TRANSFER_DONE`, `TRANSFER_CONFIRMED`, `TRANSFER_FAILED`, `TRANSFER_CANCELLED` e `TRANSFER_REVERSED` exige ID da transferência no webhook e consulta obrigatória `GET /v3/transfers/{id}` na API oficial do Asaas.
+   - O `id` retornado pela API deve ser **exatamente igual** ao ID consultado; qualquer divergência bloqueia a operação.
+3. **Valor confirmado obrigatório em centavos inteiros:**
+   - Em `efetivar_pagamento_pix_db`, quando `_status_final = 'executado'`, `_valor_confirmado_centavos` é obrigatório (sem `DEFAULT NULL`), inteiro positivo dentro do limite seguro e exatamente igual ao valor do pagamento em centavos. O valor cadastrado no banco jamais substitui o valor confirmado pelo provedor.
+4. **Rejeição de respostas incompletas da API:**
+   - Respostas sem `id`, sem `externalReference`, sem `value` numérico válido ou com paginação interrompida (`hasMore = true` ao atingir teto) jamais liquidam pagamento, geram crédito ou liberam reserva.
+5. **Tratamento persistente e idempotente de divergências:**
+   - Divergências nunca ficam restritas a `console.warn`/`console.error`. São gravadas de forma idempotente via `public.registrar_divergencia_financeira` em `public.auditoria_inconsistencias_financeiras` e `public.logs_auditoria`.
+   - Eventos de webhook divergentes encerram o lease com `status = 'revisao_manual'` em `public.webhook_eventos` (impedindo retries infinitos silenciosos e impedindo liquidação indevida), mantendo o pagamento protegido em `reconciliacao_pendente` sem liberar a reserva.
+6. **Proteção de reservas financeiras e monitoramento sem liberação automática:**
+   - Transferências em processamento (`PENDING`, `BANK_PROCESSING`) ou aguardando aprovação 2FA (`AWAITING_CRITICAL_ACTION_AUTHORIZATION`) mantêm a reserva **ativa** (`reservas_saldo.status = 'ativa'`); o débito contábil e a consolidação da reserva ocorrem atomicamente somente na conclusão (`executado`).
+   - Falhas ao persistir `txid_parceiro` via `registrar_txid_pagamento_pix` não são ocultadas, não disparam novo Pix e preservam a reserva ativa sob reconciliação.
+   - Reservas ativas prolongadas são sinalizadas via `public.monitorar_reservas_saldo_antigas` (`monitorarReservasProlongadas`), gerando alertas auditáveis **sem jamais liberar saldo automaticamente por tempo de espera**.
+7. **Processo de revisão manual:**
+   - Somente após auditoria humana contra o extrato oficial do Asaas (conferindo ID, `externalReference`, status definitivo e valor exato) o operador deve acionar **Verificar no Asaas** (`reconciliarPagamentoPix`) ou executar o procedimento da Seção 8 (sem `DELETE`).
 
 ---
 
-## 3. Inventário de Permissões das RPCs Financeiras
+## 3. Matriz de Rastreabilidade Completa (ACH-01 a ACH-11 + Pós-Auditoria + Rodada Final)
 
-Todas as funções abaixo possuem `REVOKE ALL ON FUNCTION ... FROM PUBLIC, anon, authenticated` explícito na migration `20261209150000_financial_rbac_reservations_and_reconciliation.sql` e validação interna de role (`auth.role()`) / identidade (`auth.uid()`):
+| ID / Etapa | Risco Mitigado | Arquivos de Código | Funções / RPCs | Migration | Cobertura de Testes |
+| --- | --- | --- | --- | --- | --- |
+| **ACH-01** | Liquidação não transacional / duplicada de fatura SaaS ou Pix | `src/lib/webhook-asaas.server.ts`, `src/lib/cobranca.functions.ts`, `src/lib/pagamentos.server.ts` | `liquidar_fatura_plataforma_asaas`, `efetivar_pagamento_pix_db` | `20261105130000`, `20261209120000`, `20261209150000`, `20261209180000` | `webhook-asaas.server.test.ts`, `financial-postgres.integration.test.ts` |
+| **ACH-02** | Crédito duplicado de funding por corrida de webhook/sync | `src/lib/webhook-asaas.server.ts`, `src/lib/financeiro.functions.ts` | `liquidar_cobranca_funding_asaas(text, numeric, text)` + `idx_movimentos_cobranca_credito` | `20261209120000`, `20261209150000`, `20261209180000` | `financial-postgres.integration.test.ts`, `webhook-asaas.server.test.ts` |
+| **ACH-03 / P0** | Confiança em payload, `externalReference` ausente/divergente ou ID remoto divergente | `src/lib/webhook-asaas.server.ts`, `src/lib/financeiro.functions.ts`, `src/lib/asaas.server.ts` | Validação exata de `id`, `externalReference` obrigatória, status e centavos + `registrar_divergencia_financeira` | `20261209180000` | `webhook-asaas.server.test.ts`, `financial-postgres.integration.test.ts`, `pagamentos.server.test.ts` |
+| **ACH-04** | Fallback parcial sem transação em falha de RPC | `src/lib/webhook-asaas.server.ts`, `src/lib/cobranca.functions.ts` | Remoção integral de fallback manual em faturas SaaS e cobranças | `20261209120000` | `webhook-asaas.server.test.ts` |
+| **ACH-05** | Regressão de estado terminal por evento fora de ordem | `src/lib/webhook-asaas.server.ts`, `src/lib/pagamentos.server.ts` | `tg_validar_transicao_pagamento`, `tg_validar_transicao_cobranca`, `tg_validar_transicao_fatura_plataforma` | `20261209120000`, `20261209150000` | `financial-postgres.integration.test.ts`, `pagamentos.server.test.ts`, `webhook-asaas.server.test.ts` |
+| **ACH-06** | Bypass de assinatura de webhook ou reutilização de `ASAAS_API_KEY` | `src/lib/webhook-asaas.server.ts` | `validarTokenWebhookAsaas` (timing-safe, bloqueia igualdade com `ASAAS_API_KEY`) | — | `webhook-asaas.server.test.ts` |
+| **ACH-07** | Corrida de idempotência / perda de lease / loops em divergências | `src/lib/webhook-asaas.server.ts`, `src/lib/webhook-idempotencia.ts` | `adquirir_lease_webhook`, `concluir_lease_webhook` (`revisao_manual`, `service_role`) | `20261209120000`, `20261209180000` | `financial-postgres.integration.test.ts`, `webhook-asaas.server.test.ts`, `webhook-idempotencia.test.ts` |
+| **ACH-08** | Aprovação de cobrança ainda `PENDING` / não paga no gateway | `src/lib/webhook-asaas.server.ts`, `src/lib/financeiro.functions.ts` | Consulta ativa na API oficial Asaas antes de acionar `service_role` | `20261209150000`, `20261209180000` | `webhook-asaas.server.test.ts` |
+| **ACH-09 / P1** | Estorno duplicado, falha tratada como estorno ou estorno com identidade divergente | `src/lib/webhook-asaas.server.ts`, `src/lib/pagamentos.server.ts` | `reverter_transferencia_pagamento_pix(uuid, text, text, text, text, text, text)` + `idx_movimentos_saldo_pagamento_estorno_unique` | `20261209120000`, `20261209150000`, `20261209180000` | `financial-postgres.integration.test.ts`, `webhook-asaas.server.test.ts`, `pagamentos.server.test.ts` |
+| **ACH-10** | Engolir erros de persistência retornando HTTP 200 ao Asaas | `src/lib/webhook-asaas.server.ts` | `exigirSemErro`, propagação de HTTP 500 em falhas transitórias | `20261209120000` | `webhook-asaas.server.test.ts` |
+| **ACH-11 / P1** | Envio duplicado de Pix, falha silenciosa ao persistir txid ou liberação indevida de reserva | `src/lib/pagamentos.server.ts`, `src/lib/asaas.server.ts` | `registrar_txid_pagamento_pix`, `marcar_pagamento_reconciliacao_pendente`, `buscarTransferenciaConfirmadaNoAsaas`, `monitorar_reservas_saldo_antigas` | `20261209120000`, `20261209150000`, `20261209180000` | `pagamentos.server.test.ts`, `financial-postgres.integration.test.ts` |
+| **Etapa 1** | Chamada direta de RPCs de liquidação ou DML direto por `authenticated`/`anon` | `src/lib/financeiro.functions.ts`, `src/lib/saldo.functions.ts`, `src/lib/pagamentos.server.ts` | `REVOKE ALL` / `GRANT EXECUTE` explícitos + remoção de políticas amplas e `REVOKE` de DML | `20261209150000`, `20261209180000` | `financial-postgres.integration.test.ts` |
+| **Etapa 3 / P1** | Gasto duplo entre pagamentos distintos e liberação prematura de reserva | `src/lib/pagamentos.server.ts` | `public.reservas_saldo`, lock determinístico por agência, reserva preservada em `processando`/`aguardando_aprovacao` | `20261209150000`, `20261209180000` | `financial-postgres.integration.test.ts`, `pagamentos.server.test.ts` |
+| **Etapa 4 / P1** | Consolidação sem valor confirmado ou corrida webhook vs síncrono | `src/lib/webhook-asaas.server.ts`, `src/lib/pagamentos.server.ts` | `efetivar_pagamento_pix_db` (sem `DEFAULT NULL` em `_valor_confirmado_centavos`, obrigatório para `executado`) | `20261209150000`, `20261209180000` | `financial-postgres.integration.test.ts`, `webhook-asaas.server.test.ts` |
 
-| Função PostgreSQL | Roles com `EXECUTE` | Validação Interna de Segurança | Finalidade |
+---
+
+## 4. Inventário Exato de Permissões das RPCs Financeiras
+
+Todas as funções abaixo possuem `REVOKE ALL ON FUNCTION ... FROM PUBLIC, anon, authenticated` explícito nas migrations `20261209150000` e `20261209180000` e verificação interna de role (`auth.role()`) / identidade (`auth.uid()`):
+
+| Função PostgreSQL (Assinatura Exata) | Roles com `EXECUTE` | Validação Interna de Segurança | Finalidade |
 | --- | --- | --- | --- |
-| `public.liquidar_cobranca_funding_asaas(text, numeric, uuid)` | **Somente `service_role`** | Exige `auth.role() = 'service_role'`; valida 2 casas decimais e correspondência exata em centavos | Liquidar cobrança de funding confirmada no Asaas e creditar `movimentos_saldo` |
-| `public.liquidar_fatura_plataforma_asaas(uuid, text, numeric)` | **Somente `service_role`** | Exige `auth.role() = 'service_role'` | Liquidar fatura SaaS (Billing V2) e ativar/renovar assinatura |
-| `public.efetivar_pagamento_pix_db(uuid, uuid, text, text, timestamptz, text, text, text, bigint)` | **Somente `service_role`** | Exige `auth.role() = 'service_role'`; valida centavos confirmados vs `pagamentos.valor`, reserva e débito único | Caminho único de consolidação de Pix (chamado pelo fluxo síncrono, reconciliação e webhook `TRANSFER_DONE`) |
-| `public.reverter_transferencia_pagamento_pix(uuid, text, text, text)` | **Somente `service_role`** | Exige `auth.role() = 'service_role'`; libera reserva ativa e grava estorno único se houver débito prévio | Reverter/estornar transferência Pix falha/cancelada/estornada no Asaas |
-| `public.marcar_pagamento_reconciliacao_pendente(uuid, text, text)` | **Somente `service_role`** | Exige `auth.role() = 'service_role'`; mantém reserva ativa e preserva `txid_parceiro` | Colocar pagamento em `reconciliacao_pendente` em timeout/5xx ou divergência |
-| `public.liberar_reserva_pagamento_pix(uuid, text, text)` | **Somente `service_role`** | Exige `auth.role() = 'service_role'`; só libera para `'falhou'` ou `'pendente'` se não houver débito no razão | Liberar reserva após rejeição 4xx confirmada ou ausência comprovada por varredura completa no Asaas |
-| `public.adquirir_lease_webhook(text, text, text, jsonb, integer, integer)` | **Somente `service_role`** | Exige `auth.role() = 'service_role'` | Controle de concorrência e idempotência por lease de webhooks |
-| `public.concluir_lease_webhook(text, uuid, text, text)` | **Somente `service_role`** | Exige `auth.role() = 'service_role'` | Conclusão/falha do lease validando posse do `lease_token` |
-| `public.iniciar_processamento_pagamento_pix(uuid)` | **`authenticated`, `service_role`** | Rejeita `anon` e `auth.uid() IS NULL` (quando não é `service_role`); valida vínculo ativo + `pode_executar_financeiro`; adquire lock por agência + cria reserva atômica em `reservas_saldo` | Autorizar início do Pix e reservar saldo atomicamente antes da chamada ao Asaas |
-| `public.saldo_empresa(uuid)` | **`authenticated`, `service_role`** | Para `authenticated`, exige `auth.uid() IS NOT NULL` e `usuario_acessa_empresa(_empresa_id)`; para `service_role`, permite leitura direta. Desconta `reservas_saldo` com `status = 'ativa'` | Retornar saldo **disponível** (contábil menos reservas ativas) |
-| `public.saldo_contabil_empresa(uuid)` | **`authenticated`, `service_role`** | Mesma regra de tenant/role de `saldo_empresa` | Retornar saldo **contábil** bruto (`movimentos_saldo`) para auditoria/conciliação |
+| `public.liquidar_cobranca_funding_asaas(text, numeric, text)` | **Somente `service_role`** | Exige `auth.role() = 'service_role'`, `_referencia_externa` não nula/vazia === `cobrancas.id`, `parceiro_cobranca_id` exato e centavos exatos | Liquidar cobrança de funding confirmada no Asaas e creditar `movimentos_saldo` |
+| `public.liquidar_fatura_plataforma_asaas(uuid, text, numeric)` | **Somente `service_role`** | Exige `auth.role() = 'service_role'` e valor exato da fatura | Liquidar fatura SaaS (Billing V2) e ativar/renovar assinatura |
+| `public.efetivar_pagamento_pix_db(uuid, uuid, text, text, timestamptz, text, text, text, bigint)` | **Somente `service_role`** | Exige `auth.role() = 'service_role'`; para `executado`, `_valor_confirmado_centavos` é obrigatório (> 0, <= limite, igual ao pagamento); preserva reserva em estados intermediários | Consolidação unificada de Pix (síncrono, reconciliação e webhook `TRANSFER_DONE`/`TRANSFER_CONFIRMED`) |
+| `public.registrar_txid_pagamento_pix(uuid, text)` | **Somente `service_role`** | Exige `auth.role() = 'service_role'`; bloqueia sobrescrita de `txid` conflitante com auditoria persistente | Persistir `txid_parceiro` imediatamente após resposta do Asaas com confirmação do banco |
+| `public.reverter_transferencia_pagamento_pix(uuid, text, text, text, text, text, text)` | **Somente `service_role`** | Exige `auth.role() = 'service_role'`, `_txid_confirmado`, `_referencia_externa === _pagamento_id`, compatibilidade estrita `estornado` ↔ `REVERSED`/`REFUNDED` e `falhou` ↔ `FAILED`/`CANCELLED` | Reverter/estornar transferência Pix com estorno único igual ao débito original |
+| `public.marcar_pagamento_reconciliacao_pendente(uuid, text, text)` | **Somente `service_role`** | Exige `auth.role() = 'service_role'`; mantém reserva ativa e preserva `txid_parceiro` | Proteger pagamento em `reconciliacao_pendente` em timeout/5xx ou divergência |
+| `public.liberar_reserva_pagamento_pix(uuid, text, text)` | **Somente `service_role`** | Exige `auth.role() = 'service_role'`; só libera para `'falhou'` ou `'pendente'` se não houver débito (e sem `txid` para `'pendente'`) | Liberar reserva após rejeição 4xx confirmada ou ausência comprovada por varredura completa no Asaas |
+| `public.registrar_divergencia_financeira(text, text, text, jsonb, uuid, text)` | **Somente `service_role`** | Exige `auth.role() = 'service_role'` | Gravar divergência idempotente em `auditoria_inconsistencias_financeiras` e `logs_auditoria` |
+| `public.monitorar_reservas_saldo_antigas(integer)` | **Somente `service_role`** | Exige `auth.role() = 'service_role'`; jamais altera status de reserva | Detectar reservas ativas prolongadas e emitir alertas auditáveis |
+| `public.adquirir_lease_webhook(text, text, jsonb, integer, integer, text)` | **Somente `service_role`** | Exige `auth.role() = 'service_role'`; trata `processado` e `revisao_manual` como encerrados | Controle de concorrência e idempotência por lease de webhooks |
+| `public.concluir_lease_webhook(text, uuid, text, text)` | **Somente `service_role`** | Exige `auth.role() = 'service_role'`; aceita `processado`, `falhou`, `revisao_manual` | Conclusão/falha/revisão manual do lease validando posse do `lease_token` |
+| `public.iniciar_processamento_pagamento_pix(uuid)` | **`authenticated`, `service_role`** | Rejeita `anon` e `auth.uid() IS NULL` (exceto `service_role`); valida vínculo ativo + capacidade financeira; lock por agência + reserva atômica | Autorizar início do Pix e reservar saldo atomicamente antes da chamada ao Asaas |
+| `public.saldo_empresa(uuid)` | **`authenticated`, `service_role`** | Isolamento por tenant para `authenticated`; desconta `reservas_saldo` ativas | Retornar saldo **disponível** (contábil menos reservas ativas) |
+| `public.saldo_contabil_empresa(uuid)` | **`authenticated`, `service_role`** | Mesma regra de tenant/role de `saldo_empresa` | Retornar saldo **contábil** bruto (`movimentos_saldo`) |
 
-### Verificação SQL de permissões de funções em staging
+### Verificação SQL de permissões e overloads de funções em staging
 
 ```sql
 SELECT
   p.proname AS funcao,
   pg_get_function_identity_arguments(p.oid) AS assinatura,
+  has_function_privilege('public', p.oid, 'EXECUTE') AS public_exec,
   has_function_privilege('anon', p.oid, 'EXECUTE') AS anon_exec,
   has_function_privilege('authenticated', p.oid, 'EXECUTE') AS auth_exec,
   has_function_privilege('service_role', p.oid, 'EXECUTE') AS service_exec
@@ -113,35 +141,41 @@ WHERE n.nspname = 'public'
     'liquidar_cobranca_funding_asaas',
     'liquidar_fatura_plataforma_asaas',
     'efetivar_pagamento_pix_db',
+    'registrar_txid_pagamento_pix',
     'reverter_transferencia_pagamento_pix',
     'marcar_pagamento_reconciliacao_pendente',
     'liberar_reserva_pagamento_pix',
+    'registrar_divergencia_financeira',
+    'monitorar_reservas_saldo_antigas',
     'adquirir_lease_webhook',
     'concluir_lease_webhook',
     'iniciar_processamento_pagamento_pix',
     'saldo_empresa',
     'saldo_contabil_empresa'
   )
-ORDER BY p.proname;
+ORDER BY p.proname, assinatura;
 ```
 
-**Critério esperado:** `anon_exec = false` em 100% das linhas; `auth_exec = false` em todas as 8 funções de liquidação/reversão/reconciliação/webhook; `auth_exec = true` apenas em `iniciar_processamento_pagamento_pix`, `saldo_empresa` e `saldo_contabil_empresa`.
+**Critério esperado:**
+- Exatamente **1 assinatura** por função (nenhum overload antigo de 4 args em `reverter_transferencia_pagamento_pix` ou 8 args em `efetivar_pagamento_pix_db`).
+- `public_exec = false` e `anon_exec = false` em 100% das linhas.
+- `auth_exec = false` em todas as **11** funções restritas a `service_role`; `auth_exec = true` apenas em `iniciar_processamento_pagamento_pix`, `saldo_empresa` e `saldo_contabil_empresa`.
 
 ---
 
-## 4. Inventário de RLS e Privilégios SQL (`GRANT` / `REVOKE`) por Tabela
+## 5. Inventário de RLS e Privilégios SQL (`GRANT` / `REVOKE`) por Tabela
 
 | Tabela | RLS Ativa | `anon` | `authenticated` | `service_role` | Políticas Ativas para `authenticated` |
 | --- | --- | --- | --- | --- | --- |
-| `public.movimentos_saldo` | Sim | Nenhum | `SELECT` apenas | Completo | `movimentos_financeiro_leitura` (somente leitura por empresa/permissão; `movimentos_financeiro_escrita` removida) |
-| `public.pagamentos` | Sim | Nenhum | `SELECT` apenas | Completo | `pagamentos_leitura_empresa` (escrita ampla `pagamentos_financeiro_escrita*` removida) |
-| `public.cobrancas` | Sim | Nenhum | `SELECT` apenas | Completo | `cobrancas_leitura_empresa` (escrita ampla `cobrancas_financeiro_escrita` removida) |
-| `public.fundings` | Sim | Nenhum | `SELECT` apenas | Completo | `fundings_leitura_empresa` (escrita ampla `fundings_financeiro_escrita*` removida) |
-| `public.taxas_plataforma` | Sim | Nenhum | `SELECT` apenas | Completo | `taxas_leitura_empresa` (escrita ampla `taxas_financeiro_escrita` removida) |
-| `public.faturas_plataforma` | Sim | Nenhum | `SELECT` apenas | Completo | `faturas_plataforma_leitura_empresa` (nenhuma política de escrita para `authenticated`) |
-| `public.reservas_saldo` | Sim | Nenhum | `SELECT` apenas | Completo | `reservas_saldo_leitura_empresa` (somente leitura por tenant) |
+| `public.movimentos_saldo` | Sim | Nenhum | `SELECT` apenas | Completo | `movimentos_leitura` (somente leitura por empresa/equipe; escrita direta revogada) |
+| `public.pagamentos` | Sim | Nenhum | `SELECT` apenas | Completo | `pagamentos_leitura` (escrita direta revogada) |
+| `public.cobrancas` | Sim | Nenhum | `SELECT` apenas | Completo | `cobrancas_leitura` (escrita direta revogada) |
+| `public.fundings` | Sim | Nenhum | `SELECT` apenas | Completo | `fundings_leitura` (escrita direta revogada) |
+| `public.taxas_plataforma` | Sim | Nenhum | `SELECT` apenas | Completo | `taxas_leitura` (escrita direta revogada) |
+| `public.faturas_plataforma` | Sim | Nenhum | `SELECT` apenas | Completo | `faturas_leitura` (escrita direta revogada) |
+| `public.reservas_saldo` | Sim | Nenhum | `SELECT` apenas | Completo | `reservas_saldo_leitura` (somente leitura por empresa/equipe) |
 | `public.webhook_eventos` | Sim | Nenhum | Nenhum | Completo | Nenhuma (acesso exclusivo `service_role`) |
-| `public.auditoria_inconsistencias_financeiras` | Sim | Nenhum | `SELECT` apenas (somente `admin_master`) | Completo | `auditoria_inconsistencias_master_leitura` (leitura exclusiva de plataforma master; escrita apenas `service_role`) |
+| `public.auditoria_inconsistencias_financeiras` | Sim | Nenhum | `SELECT` apenas (`admin_master`) | Completo | `auditoria_inconsistencias_master_leitura` (escrita exclusiva `service_role`) |
 
 ### Verificação SQL de privilégios e políticas em staging
 
@@ -175,7 +209,7 @@ ORDER BY tablename, policyname;
 
 ---
 
-## 5. Variáveis de Ambiente Obrigatórias (QA-032 & ACH-06)
+## 6. Variáveis de Ambiente Obrigatórias (QA-032 & ACH-06)
 
 - `ASAAS_API_KEY`: chave exclusiva do ambiente (`hmlg`/`sandbox` em homologação; bloqueada se `ASAAS_AMBIENTE=producao`). **Nunca** com prefixo `VITE_`.
 - `ASAAS_WEBHOOK_TOKEN`: segredo independente de alta entropia, **obrigatoriamente diferente** de `ASAAS_API_KEY`.
@@ -184,14 +218,13 @@ ORDER BY tablename, policyname;
 
 ---
 
-## 6. Roteiros de Testes Reais em Homologação (Staging + Asaas Sandbox)
+## 7. Roteiros de Testes Reais em Homologação (Staging + Asaas Sandbox)
 
-### 6.1 Teste de Concorrência por Agência — Pagamentos Distintos (Etapa 3)
+### 7.1 Concorrência por Agência — Pagamentos Distintos (Etapa 3)
 
-**Cenário:** Empresa de homologação possui saldo disponível exato de **R$ 100,00** e dois pagamentos distintos pendentes (`PAG_A = R$ 70,00` e `PAG_B = R$ 70,00`).
+Com saldo disponível de **R$ 100,00** e dois pagamentos distintos pendentes (`PAG_A = R$ 70,00`, `PAG_B = R$ 70,00`):
 
 ```bash
-# Dispara ambos simultaneamente com sessão de usuário financeiro da empresa
 curl -s -X POST "https://<STAGING_URL>/api/..." -H "Cookie: $COOKIE_AUTH" \
   -H "Content-Type: application/json" -d "{\"pagamentoId\":\"$PAG_A\"}" &
 curl -s -X POST "https://<STAGING_URL>/api/..." -H "Cookie: $COOKIE_AUTH" \
@@ -199,29 +232,20 @@ curl -s -X POST "https://<STAGING_URL>/api/..." -H "Cookie: $COOKIE_AUTH" \
 wait
 ```
 
-**Critério de aprovação:**
-- Exatamente **1** pagamento é reservado e enviado ao Asaas.
-- O segundo falha imediatamente com `Saldo insuficiente (disponível após reservas ativas)`.
-- `SELECT public.saldo_empresa('<EMPRESA_ID>')` permanece `30.00` (nunca negativo).
-- Existe exatamente **1** linha em `reservas_saldo` (`status = 'consolidada'`) e **1** débito em `movimentos_saldo`.
+**Critério:** exatamente 1 reserva criada, o segundo falha por saldo insuficiente e `saldo_empresa` permanece `30.00` (enquanto `processando`, a reserva fica `ativa`; após `TRANSFER_DONE`, a reserva vira `consolidada` com 1 débito em `movimentos_saldo`).
 
-### 6.2 Corrida de 20 Disparos Paralelos para o Mesmo Pagamento (ACH-01 / ACH-11)
+### 7.2 Corrida de 20 Disparos Paralelos para o Mesmo Pagamento e 20 Webhooks Simultâneos
 
 ```bash
+# 20 disparos paralelos de Pix
 seq 1 20 | xargs -I{} -P 20 curl -s -o /dev/null -w "%{http_code}\n" \
   -X POST "https://<STAGING_URL>/api/..." \
   -H "Cookie: $COOKIE_AUTH" \
   -H "Content-Type: application/json" \
   -d "{\"pagamentoId\":\"$PAGAMENTO_ID\"}"
-```
 
-**Critério de aprovação:** exatamente 1 transferência criada no Asaas, 1 reserva e 1 linha `tipo = 'debito'` em `movimentos_saldo`.
-
-### 6.3 Corrida de 20 Webhooks Simultâneos para a Mesma Cobrança (ACH-02 / ACH-07)
-
-```bash
+# 20 webhooks simultâneos de cobrança paga
 PAYLOAD='{"id":"evt_race_test_001","event":"PAYMENT_RECEIVED","payment":{"id":"pay_sandbox_123","value":100.00}}'
-
 seq 1 20 | xargs -I{} -P 20 curl -s -o /dev/null -w "%{http_code}\n" \
   -X POST "https://<STAGING_URL>/api/public/webhooks/asaas" \
   -H "Content-Type: application/json" \
@@ -229,89 +253,52 @@ seq 1 20 | xargs -I{} -P 20 curl -s -o /dev/null -w "%{http_code}\n" \
   -d "$PAYLOAD"
 ```
 
-**Critério de aprovação:** 1 único lease adquirido com `acao = 'processar'` e exatamente 1 crédito em `movimentos_saldo` para `cobranca_id`.
+**Critério:** exatamente 1 transferência/débito e 1 crédito único em `movimentos_saldo`.
 
-### 6.4 Teste de Manipulação Direta via Supabase REST/RPC (Etapa 1)
+### 7.3 Manipulação Direta via Supabase REST/RPC (Etapa 1)
 
-Use o JWT real de um usuário **autenticado com permissão `financeiro`** (obtido via login normal) e a chave pública `ANON_KEY` diretamente contra a API PostgREST do Supabase de staging:
+Com JWT real de usuário **autenticado com permissão financeira** contra o PostgREST de staging:
 
 ```bash
-# 1. Tentar forjar crédito chamando liquidar_cobranca_funding_asaas diretamente
+# 1. Tentar liquidar funding diretamente
 curl -i -X POST "$SUPABASE_URL/rest/v1/rpc/liquidar_cobranca_funding_asaas" \
-  -H "apikey: $SUPABASE_ANON_KEY" \
-  -H "Authorization: Bearer $USER_FINANCEIRO_JWT" \
+  -H "apikey: $SUPABASE_ANON_KEY" -H "Authorization: Bearer $USER_FINANCEIRO_JWT" \
   -H "Content-Type: application/json" \
-  -d '{"_parceiro_id":"pay_forjado","_valor_recebido":99999.00}'
+  -d '{"_parceiro_cobranca_id":"pay_forjado","_valor_confirmado":99999.00,"_referencia_externa":"00000000-0000-0000-0000-000000000001"}'
 
-# 2. Tentar forjar consolidação Pix
+# 2. Tentar consolidar Pix diretamente
 curl -i -X POST "$SUPABASE_URL/rest/v1/rpc/efetivar_pagamento_pix_db" \
-  -H "apikey: $SUPABASE_ANON_KEY" \
-  -H "Authorization: Bearer $USER_FINANCEIRO_JWT" \
+  -H "apikey: $SUPABASE_ANON_KEY" -H "Authorization: Bearer $USER_FINANCEIRO_JWT" \
   -H "Content-Type: application/json" \
-  -d "{\"_pagamento_id\":\"$PAG_ID\",\"_empresa_id\":\"$EMPRESA_ID\",\"_status_final\":\"executado\",\"_txid_parceiro\":\"tr_fake\",\"_executado_em\":\"2026-12-09T12:00:00Z\",\"_comprovante_url\":null,\"_chave_pix\":\"a@b.com\",\"_descricao_movimento\":\"forjado\",\"_valor_confirmado_centavos\":1000}"
+  -d "{\"_pagamento_id\":\"$PAG_ID\",\"_empresa_id\":\"$EMPRESA_ID\",\"_status_final\":\"executado\",\"_txid\":\"tr_fake\",\"_executado_em\":\"2026-12-09T12:00:00Z\",\"_erro\":null,\"_chave_pix\":\"a@b.com\",\"_descricao_debito\":\"forjado\",\"_valor_confirmado_centavos\":1000}"
 
-# 3. Tentar forjar estorno
+# 3. Tentar forjar estorno diretamente
 curl -i -X POST "$SUPABASE_URL/rest/v1/rpc/reverter_transferencia_pagamento_pix" \
-  -H "apikey: $SUPABASE_ANON_KEY" \
-  -H "Authorization: Bearer $USER_FINANCEIRO_JWT" \
+  -H "apikey: $SUPABASE_ANON_KEY" -H "Authorization: Bearer $USER_FINANCEIRO_JWT" \
   -H "Content-Type: application/json" \
-  -d "{\"_pagamento_id\":\"$PAG_ID\",\"_status_final\":\"estornado\",\"_motivo\":\"forjado\",\"_descricao_estorno\":\"forjado\"}"
+  -d "{\"_pagamento_id\":\"$PAG_ID\",\"_status_final\":\"estornado\",\"_motivo\":\"forjado\",\"_descricao_credito\":\"forjado\",\"_txid_confirmado\":\"tr_fake\",\"_referencia_externa\":\"$PAG_ID\",\"_status_oficial_asaas\":\"REVERSED\"}"
 
 # 4. Tentar inserir crédito diretamente em movimentos_saldo
 curl -i -X POST "$SUPABASE_URL/rest/v1/movimentos_saldo" \
-  -H "apikey: $SUPABASE_ANON_KEY" \
-  -H "Authorization: Bearer $USER_FINANCEIRO_JWT" \
+  -H "apikey: $SUPABASE_ANON_KEY" -H "Authorization: Bearer $USER_FINANCEIRO_JWT" \
   -H "Content-Type: application/json" \
   -d "{\"empresa_id\":\"$EMPRESA_ID\",\"tipo\":\"credito\",\"valor\":50000,\"descricao\":\"injetado\"}"
 ```
 
-**Critério de aprovação:** todas as 4 chamadas retornam HTTP **401/403** (`permission denied for function/table`, código PostgreSQL `42501`), com 0 linhas inseridas ou alteradas. Repetir as 4 chamadas apenas com `ANON_KEY` (sem JWT): todas também devem retornar `42501`.
+**Critério:** todas retornam HTTP **401/403** (`42501 permission denied`), com 0 linhas afetadas.
 
-### 6.5 Teste de Corrida `TRANSFER_DONE` (Webhook) vs Consolidação Síncrona (Etapa 4)
+### 7.4 Validação de Identidade e Divergências no Asaas Sandbox (Rodada Final)
 
-1. Inicie um pagamento Pix real no Asaas Sandbox (persistindo `txid_parceiro` assim que `POST /v3/transfers` responder).
-2. Dispare simultaneamente o webhook `TRANSFER_DONE` para o mesmo `txid_parceiro` e a rotina de reconciliação (`Verificar no Asaas`).
-3. Verifique no banco:
-
-```sql
-SELECT p.id, p.status, p.txid_parceiro,
-       (SELECT count(*) FROM public.movimentos_saldo m WHERE m.pagamento_id = p.id AND m.tipo = 'debito') AS qtd_debitos,
-       (SELECT count(*) FROM public.reservas_saldo r WHERE r.pagamento_id = p.id AND r.status = 'consolidada') AS qtd_reservas_consolidadas,
-       (SELECT count(*) FROM public.reservas_saldo r WHERE r.pagamento_id = p.id AND r.status = 'ativa') AS qtd_reservas_ativas
-FROM public.pagamentos p
-WHERE p.id = '<PAGAMENTO_ID>';
-```
-
-**Critério de aprovação:** `status = 'executado'`, `txid_parceiro IS NOT NULL`, `qtd_debitos = 1`, `qtd_reservas_consolidadas = 1`, `qtd_reservas_ativas = 0`.
-
-### 6.6 Isolamento Multi-Tenant com RLS Real (2 Tenants)
-
-Com dois usuários autenticados de organizações distintas (`Empresa A` e `Empresa B`):
-1. Logado como **Empresa A**, tente ler `cobrancas`, `pagamentos`, `movimentos_saldo`, `reservas_saldo`, `fechamentos` e `faturas_plataforma` da **Empresa B** via PostgREST → deve retornar **0 linhas**.
-2. Tente invocar `sincronizarCobranca`, `executarPagamentoPix` e `reconciliarPagamentoPixFn` com IDs da **Empresa B** → todas rejeitadas antes de acionar `service_role`.
-3. Confirme que contas de plataforma (`contexto = 'plataforma'`) não herdam capacidades de tenant por vínculo legado.
-
----
-
-## 7. Critérios Objetivos para Liberação de Reservas e Reconciliações Pendentes
-
-Um pagamento em `reconciliacao_pendente` (com reserva `status = 'ativa'` em `public.reservas_saldo`) **NUNCA** deve ser reaberto para novo envio automaticamente. A liberação de reserva (`liberar_reserva_pagamento_pix`) só é permitida quando **TODAS** as condições abaixo forem satisfeitas:
-
-1. **Inexistência de débito no razão:** `SELECT count(*) FROM public.movimentos_saldo WHERE pagamento_id = <ID> AND tipo = 'debito'` é exatamente `0`.
-2. **Um dos dois cenários comprovados no Asaas:**
-   - **Cenário A (Rejeição 4xx síncrona antes da criação):** `POST /v3/transfers` retornou erro `4xx` claro (exceto `408`/`429`), nenhum `txid_parceiro` foi retornado e o erro não indica indeterminação.
-   - **Cenário B (Varredura paginada completa sem correspondência):** o pagamento não possui `txid_parceiro` gravado, e `buscarTransferenciaConfirmadaNoAsaas` percorreu **todas** as páginas até `hasMore = false` (sem atingir o teto de páginas e sem erro de rede), encontrando 0 transferências com `externalReference = pagamentoId`.
-3. **Quando MANTER `reconciliacao_pendente` e a reserva ativa:**
-   - Timeout, erro 5xx, `408`, `429` ou queda de rede na criação ou na consulta;
-   - Paginação incompleta (atingiu limite máximo de páginas com `hasMore = true`);
-   - Divergência de `externalReference`, valor (em centavos) ou destinatário Pix;
-   - Múltiplas transferências candidatas no Asaas para o mesmo `pagamentoId`.
+1. Enviar `TRANSFER_DONE` com `externalReference` ausente/vazia ou apontando para outro pagamento → confirmar que `pagamentos.status` entra/permanece em `reconciliacao_pendente`, 0 débitos criados, reserva mantida ativa, `webhook_eventos.status = 'revisao_manual'` e ocorrência registrada em `auditoria_inconsistencias_financeiras`.
+2. Reenviar o mesmo evento divergente → confirmar retorno idempotente sem loop infinito nem alteração de saldo.
+3. Executar `SELECT public.monitorar_reservas_saldo_antigas(30)` (como `service_role`) sobre reserva ativa antiga → confirmar geração de alerta em `auditoria_inconsistencias_financeiras` com `reservas_liberadas = 0`.
+4. Isolamento multi-tenant entre 2 organizações reais (`Empresa A` vs `Empresa B`): 0 linhas vazadas via RLS e rejeição em todas as server functions cross-tenant.
 
 ---
 
 ## 8. Procedimento Auditável de Recuperação de Inconsistências Históricas (Sem `DELETE`)
 
-Se `public.auditoria_inconsistencias_financeiras` contiver linhas com `resolvido = FALSE` após a aplicação da migration `20261209150000` (por exemplo, créditos duplicados de funding pré-existentes ou pagamento `executado` sem débito):
+Se `public.auditoria_inconsistencias_financeiras` contiver linhas com `resolvido = FALSE`:
 
 1. **NUNCA execute `DELETE` nem `UPDATE` destrutivo em `public.movimentos_saldo`.**
 2. **Inspecione as ocorrências registradas:**
@@ -321,33 +308,29 @@ Se `public.auditoria_inconsistencias_financeiras` contiver linhas com `resolvido
    WHERE resolvido = FALSE
    ORDER BY detectado_em ASC;
    ```
-3. **Valide contra o extrato oficial do Asaas** (`GET /v3/payments/{id}` ou `GET /v3/transfers/{id}`) qual é o valor real recebido/enviado.
-4. **Emita lançamento compensatório auditável** (somente via `service_role` e dentro de janela controlada):
-   - Para **crédito excedente duplicado**: inserir movimento compensatório `tipo = 'debito'` (sem `cobranca_id` duplicado) referenciando o ID da auditoria e o ticket operacional na `descricao`.
-   - Para **pagamento `executado` sem débito**: confirmar no Asaas se a transferência é `DONE` com valor exato e chamar `public.efetivar_pagamento_pix_db(...)` como `service_role` (que cria o débito ausente de forma idempotente).
-5. **Reconstrua o índice único pendente (se bloqueado por duplicidade histórica)** somente após saneamento por estorno/compensação e conferência contábil, marcando a linha de auditoria:
+3. **Valide contra o extrato oficial do Asaas** (`GET /v3/payments/{id}` ou `GET /v3/transfers/{id}`) conferindo ID exato, `externalReference`, status e valor em centavos.
+4. **Emita lançamento compensatório auditável** (somente via `service_role` em janela controlada):
+   - Crédito excedente duplicado → inserir movimento compensatório `tipo = 'debito'` referenciando o ID da auditoria.
+   - Pagamento `executado` sem débito → confirmar no Asaas e chamar `public.efetivar_pagamento_pix_db(...)` com `_valor_confirmado_centavos` oficial.
+5. **Encerre a pendência de auditoria:**
    ```sql
    UPDATE public.auditoria_inconsistencias_financeiras
    SET resolvido = TRUE,
        detalhes = detalhes || jsonb_build_object(
          'resolvido_em', now(),
-         'observacoes', 'Saneado via lançamento compensatório #<ID_MOVIMENTO> conferido com extrato Asaas'
+         'observacoes', 'Saneado após conferência com extrato oficial Asaas'
        )
    WHERE id = '<AUDITORIA_ID>';
    ```
 
 ---
 
-## 9. Plano de Rollback Seguro (`20261209150000`)
+## 9. Plano de Rollback Seguro (`20261209150000` e `20261209180000`)
 
-Caso seja necessário reverter comportamento de aplicação após deploy em staging/produção:
-
-1. **Nunca execute `DROP TABLE public.reservas_saldo` nem `DROP TABLE public.auditoria_inconsistencias_financeiras`** se já houver registros gravados — mantenha os dados intactos para auditoria.
-2. **Rollback de aplicação:** faça rollback do deploy da aplicação via novo commit de reversão (nunca `git push --force` nem reescrita de histórico git).
-3. **Rollback de assinatura RPC (somente se uma versão anterior do app ainda exigir 8 argumentos em `efetivar_pagamento_pix_db`):**
-   - Não reabra `GRANT EXECUTE` para `authenticated` em `liquidar_cobranca_funding_asaas`, `efetivar_pagamento_pix_db`, `reverter_transferencia_pagamento_pix` ou `marcar_pagamento_reconciliacao_pendente` (isso reintroduziria vulnerabilidade crítica de fraude).
-   - Em vez disso, mantenha os `REVOKE` ativos e corrija o chamador server-side com `service_role`.
-4. **Drenagem de reservas pendentes antes de manutenção:**
+1. **Nunca execute `DROP TABLE public.reservas_saldo` nem `DROP TABLE public.auditoria_inconsistencias_financeiras`.**
+2. **Rollback de aplicação:** realizar somente por commit de reversão (nunca `git push --force` nem reescrita de histórico).
+3. **Nunca reabrir `GRANT EXECUTE` para `authenticated` ou `anon`** nas RPCs de liquidação, estorno, persistência de txid, reconciliação ou lease de webhook.
+4. **Auditar reservas ativas antes de qualquer manutenção:**
    ```sql
    SELECT r.id, r.pagamento_id, r.empresa_id, r.valor, r.criado_em, p.status AS status_pagamento, p.txid_parceiro
    FROM public.reservas_saldo r
@@ -355,27 +338,28 @@ Caso seja necessário reverter comportamento de aplicação após deploy em stag
    WHERE r.status = 'ativa'
    ORDER BY r.criado_em ASC;
    ```
-   Concilie cada reserva ativa contra o Asaas antes de alterar o estado operacional da agência.
 
 ---
 
-## 10. Checklist de Liberação em Produção (18 Itens)
+## 10. Checklist de Liberação em Produção (20 Itens)
 
-- [ ] Migrations `20261105130000`, `20261209120000` e `20261209150000` aplicadas em staging sem erros.
+- [ ] Migrations `20261105130000`, `20261209120000`, `20261209150000` e `20261209180000` aplicadas em staging sem erros.
 - [ ] `public.auditoria_inconsistencias_financeiras` auditada com 0 pendências (`resolvido = FALSE`).
-- [ ] Consulta SQL da Seção 3 confirma `anon_exec = false` em todas as RPCs e `auth_exec = false` nas 8 RPCs exclusivas de `service_role`.
-- [ ] Consulta SQL da Seção 4 confirma zero privilégios `INSERT/UPDATE/DELETE` para `authenticated`/`anon` nas tabelas financeiras.
+- [ ] Consulta SQL da Seção 4 confirma zero overloads antigos, `public_exec = false`, `anon_exec = false` e `auth_exec = false` nas 11 RPCs exclusivas de `service_role`.
+- [ ] Consulta SQL da Seção 5 confirma zero privilégios `INSERT/UPDATE/DELETE` para `authenticated`/`anon` nas tabelas financeiras.
 - [ ] `ASAAS_WEBHOOK_TOKEN` configurado com alta entropia e diferente de `ASAAS_API_KEY`.
 - [ ] `ASAAS_AMBIENTE=producao` configurado e validado com credencial de produção.
-- [ ] `npx tsc --noEmit`, `npm run lint`, `npm run build` e `npm run scan:secrets` 100% aprovados.
-- [ ] `npx vitest run` 100% verde (incluindo `financial-postgres.integration.test.ts`, `pagamentos.server.test.ts`, `webhook-asaas.server.test.ts` e `moeda.test.ts`).
-- [ ] Teste 6.1 (concorrência de 2 pagamentos distintos excedendo saldo da agência) validado em staging sem saldo negativo.
-- [ ] Teste 6.2 (20 disparos paralelos no mesmo pagamento) validado com 1 débito único.
-- [ ] Teste 6.3 (20 webhooks simultâneos) validado com 1 crédito único.
-- [ ] Teste 6.4 (manipulação direta via PostgREST/RPC com JWT de usuário financeiro e anon) 100% bloqueado com `42501`.
-- [ ] Teste 6.5 (corrida `TRANSFER_DONE` vs consolidação síncrona) validado com 1 débito e 1 reserva consolidada.
-- [ ] Teste 6.6 (isolamento multi-tenant entre 2 empresas reais) validado via RLS e server functions.
-- [ ] Reconciliação (`Verificar no Asaas`) validada no Asaas Sandbox (consulta por ID, varredura paginada, manutenção de `reconciliacao_pendente` em caso incerto).
-- [ ] Divergência de valor e eventos fora de ordem validados no Asaas Sandbox.
+- [ ] `npm run typecheck`, `npm run lint`, `npm run build` e `npm run scan:secrets` 100% aprovados.
+- [ ] `npm run test` 100% verde (unitários + integração PostgreSQL real via PGlite rodando as migrations do repositório).
+- [ ] Teste 7.1 (concorrência de 2 pagamentos distintos excedendo saldo) validado em staging sem saldo negativo.
+- [ ] Teste 7.2 (20 disparos no mesmo pagamento e 20 webhooks simultâneos) validado com 1 débito e 1 crédito únicos.
+- [ ] Teste 7.3 (manipulação direta via PostgREST/RPC com JWT financeiro e anon) 100% bloqueado com `42501`.
+- [ ] Identidade obrigatória validada em `TRANSFER_DONE`/`TRANSFER_REVERSED`/`TRANSFER_FAILED` (`externalReference` obrigatória, ID retornado === consultado, valor exato).
+- [ ] Referência externa obrigatória validada em funding (webhook + `sincronizarCobranca` + RPC).
+- [ ] `efetivar_pagamento_pix_db` rejeita `executado` sem `_valor_confirmado_centavos` ou com diferença de 1 centavo.
+- [ ] Preservação de reserva validada para `processando`, `aguardando_aprovacao` e `reconciliacao_pendente`.
+- [ ] Falha ao persistir `txid` validada sem segundo disparo de Pix e com auditoria persistente.
+- [ ] Monitoramento `monitorar_reservas_saldo_antigas` validado gerando alerta sem liberação automática.
+- [ ] Isolamento multi-tenant entre 2 empresas reais verificado via RLS e server functions.
 - [ ] Separação Billing V2 verificada (faturas SaaS separadas de funding/Pix, zero taxa percentual legada).
 - [ ] Plano de rollback revisado (sem `DELETE` de histórico e sem reescrita de histórico git).

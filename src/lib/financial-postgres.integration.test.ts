@@ -22,6 +22,7 @@ const USER_OPS_A = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"; // Empresa A SEM fina
 const USER_FIN_B = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"; // Empresa B com financeiro.gerenciar
 
 const COBRANCA_A1 = "10000000-0000-4000-8000-000000000001";
+const COBRANCA_A2 = "10000000-0000-4000-8000-000000000002";
 const COBRANCA_B1 = "20000000-0000-4000-8000-000000000001";
 
 const PAG_A1 = "30000000-0000-4000-8000-000000000001";
@@ -29,6 +30,9 @@ const PAG_A2 = "30000000-0000-4000-8000-000000000002";
 const PAG_A3 = "30000000-0000-4000-8000-000000000003";
 const PAG_A4 = "30000000-0000-4000-8000-000000000004";
 const PAG_A5 = "30000000-0000-4000-8000-000000000005";
+const PAG_A6 = "30000000-0000-4000-8000-000000000006";
+const PAG_A7 = "30000000-0000-4000-8000-000000000007";
+const PAG_A8 = "30000000-0000-4000-8000-000000000008";
 const PAG_B1 = "40000000-0000-4000-8000-000000000001";
 
 const FATURA_A1 = "50000000-0000-4000-8000-000000000001";
@@ -279,10 +283,15 @@ async function criarBancoPostgresReal(): Promise<PGlite> {
     path.join(migrationsDir, "20261209150000_financial_rbac_reservations_and_reconciliation.sql"),
     "utf8",
   );
+  const migRodadaFinal = fs.readFileSync(
+    path.join(migrationsDir, "20261209180000_financial_identity_and_reconciliation_hardening.sql"),
+    "utf8",
+  );
 
   await db.exec(migSaas);
   await db.exec(migAch);
   await db.exec(migCorretiva);
+  await db.exec(migRodadaFinal);
 
   return db;
 }
@@ -292,13 +301,18 @@ interface RpcPayload {
   motivo?: string;
   erro?: string;
   acao?: string;
+  status_atual?: string;
+  lease_token?: string;
   valor_credito_centavos?: number;
   ja_paga?: boolean;
   credito_verificado?: boolean;
   debito_inserido?: boolean;
   debito_verificado?: boolean;
+  reserva_preservada?: boolean;
+  persistido?: boolean;
   status?: string;
   reservas_liberadas?: number;
+  alertas_registrados?: number;
   estornado?: boolean;
 }
 
@@ -366,10 +380,12 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
 
       INSERT INTO public.cobrancas (id, empresa_id, descricao, valor, status, parceiro_cobranca_id) VALUES
         ('${COBRANCA_A1}', '${EMPRESA_A}', 'Aporte Alfa', 100.00, 'aguardando_pagamento', 'pay_cob_a1'),
+        ('${COBRANCA_A2}', '${EMPRESA_A}', 'Aporte Alfa 2', 50.00, 'aguardando_pagamento', 'pay_cob_a2'),
         ('${COBRANCA_B1}', '${EMPRESA_B}', 'Aporte Beta', 200.00, 'aguardando_pagamento', 'pay_cob_b1');
 
       INSERT INTO public.fundings (empresa_id, cobranca_id, valor_total, status) VALUES
         ('${EMPRESA_A}', '${COBRANCA_A1}', 100.00, 'pending'),
+        ('${EMPRESA_A}', '${COBRANCA_A2}', 50.00, 'pending'),
         ('${EMPRESA_B}', '${COBRANCA_B1}', 200.00, 'pending');
 
       INSERT INTO public.fechamentos (id, empresa_id) VALUES
@@ -382,19 +398,25 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
         ('${PAG_A3}', '${fechA}', 20.00, 'pendente'),
         ('${PAG_A4}', '${fechA}', 10.00, 'pendente'),
         ('${PAG_A5}', '${fechA}', 10.00, 'pendente'),
+        ('${PAG_A6}', '${fechA}', 15.00, 'pendente'),
+        ('${PAG_A7}', '${fechA}', 12.00, 'pendente'),
+        ('${PAG_A8}', '${fechA}', 5.00, 'pendente'),
         ('${PAG_B1}', '${fechB}', 50.00, 'pendente');
     `);
   });
 
-  it("Cenário 1: usuário anon é rejeitado em TODAS as RPCs financeiras", async () => {
+  it("Cenário 1: usuário anon é rejeitado em TODAS as RPCs financeiras (incluindo novas RPCs da Rodada Final)", async () => {
     const chamadas = [
       `SELECT public.liquidar_cobranca_funding_asaas('pay_cob_a1', 100.00, '${COBRANCA_A1}')`,
       `SELECT public.liquidar_fatura_plataforma_asaas('${FATURA_A1}', 'pay_saas_a1', 499.00)`,
       `SELECT public.iniciar_processamento_pagamento_pix('${PAG_A1}')`,
       `SELECT public.efetivar_pagamento_pix_db('${PAG_A1}', '${EMPRESA_A}', 'executado', 'tr_1', now(), null, 'k', 'd', 7000)`,
-      `SELECT public.reverter_transferencia_pagamento_pix('${PAG_A1}', 'estornado', 'm', 'd')`,
+      `SELECT public.reverter_transferencia_pagamento_pix('${PAG_A1}', 'estornado', 'm', 'd', 'tr_1', '${PAG_A1}', 'REVERSED')`,
       `SELECT public.marcar_pagamento_reconciliacao_pendente('${PAG_A1}', 'm', null)`,
       `SELECT public.liberar_reserva_pagamento_pix('${PAG_A1}', 'falhou', 'm')`,
+      `SELECT public.registrar_txid_pagamento_pix('${PAG_A1}', 'tr_1')`,
+      `SELECT public.registrar_divergencia_financeira('teste', 'pagamento', '${PAG_A1}', '{}'::jsonb, '${EMPRESA_A}', null)`,
+      `SELECT public.monitorar_reservas_saldo_antigas(30)`,
       `SELECT public.adquirir_lease_webhook('k', 'EV', '{}'::jsonb, 300, 5, null)`,
       `SELECT public.concluir_lease_webhook('k', gen_random_uuid(), 'processado', null)`,
     ];
@@ -439,14 +461,17 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
     ).rejects.toThrow(/permission denied/i);
   });
 
-  it("Cenários 4 e 6: usuário financeiro (authenticated + admin) é rejeitado ao chamar RPCs de liquidação, estorno ou reconciliação diretamente", async () => {
+  it("Cenários 4 e 6: usuário financeiro (authenticated + admin) é rejeitado ao chamar RPCs de liquidação, estorno, txid ou monitoramento diretamente", async () => {
     const rpcsRestritas = [
       `SELECT public.liquidar_cobranca_funding_asaas('pay_cob_a1', 100.00, '${COBRANCA_A1}')`,
       `SELECT public.liquidar_fatura_plataforma_asaas('${FATURA_A1}', 'pay_saas_a1', 499.00)`,
       `SELECT public.efetivar_pagamento_pix_db('${PAG_A1}', '${EMPRESA_A}', 'executado', 'tr_fake', now(), null, 'k', 'd', 7000)`,
-      `SELECT public.reverter_transferencia_pagamento_pix('${PAG_A1}', 'estornado', 'forjado', 'estorno forjado')`,
+      `SELECT public.reverter_transferencia_pagamento_pix('${PAG_A1}', 'estornado', 'forjado', 'estorno forjado', 'tr_fake', '${PAG_A1}', 'REVERSED')`,
       `SELECT public.marcar_pagamento_reconciliacao_pendente('${PAG_A1}', 'forjado', null)`,
       `SELECT public.liberar_reserva_pagamento_pix('${PAG_A1}', 'pendente', 'forjado')`,
+      `SELECT public.registrar_txid_pagamento_pix('${PAG_A1}', 'tr_fake')`,
+      `SELECT public.registrar_divergencia_financeira('forjado', 'pagamento', '${PAG_A1}', '{}'::jsonb, '${EMPRESA_A}', null)`,
+      `SELECT public.monitorar_reservas_saldo_antigas(30)`,
       `SELECT public.adquirir_lease_webhook('k', 'PAYMENT_RECEIVED', '{}'::jsonb, 300, 5, null)`,
     ];
 
@@ -722,13 +747,13 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
       db.query(`UPDATE public.cobrancas SET status = 'vencido' WHERE id = $1`, [COBRANCA_A1]),
     ).rejects.toThrow(/Transição inválida de cobrança já paga/i);
 
-    // Estorno via service_role gera exatamente 1 crédito de devolução (mesmo chamado 2x)
+    // Estorno via service_role com identidade oficial e status REVERSED gera exatamente 1 crédito (mesmo chamado 2x)
     const est1 = await execComoRole(
       db,
       "service_role",
       null,
-      `SELECT public.reverter_transferencia_pagamento_pix($1, 'estornado', 'Conta encerrada', 'Estorno Pix') AS res`,
-      [PAG_A4],
+      `SELECT public.reverter_transferencia_pagamento_pix($1::uuid, 'estornado', 'Conta encerrada', 'Estorno Pix', 'tr_pix_10', $2::text, 'REVERSED') AS res`,
+      [PAG_A4, PAG_A4],
     );
     expect(firstRow(est1).res.ok).toBe(true);
     expect(firstRow(est1).res.estornado).toBe(true);
@@ -737,8 +762,8 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
       db,
       "service_role",
       null,
-      `SELECT public.reverter_transferencia_pagamento_pix($1, 'estornado', 'Conta encerrada', 'Estorno Pix') AS res`,
-      [PAG_A4],
+      `SELECT public.reverter_transferencia_pagamento_pix($1::uuid, 'estornado', 'Conta encerrada', 'Estorno Pix', 'tr_pix_10', $2::text, 'REVERSED') AS res`,
+      [PAG_A4, PAG_A4],
     );
     expect(firstRow(est2).res.ok).toBe(true);
     expect(firstRow(est2).res.estornado).toBe(false);
@@ -904,5 +929,358 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
     expect(inc.rows).toHaveLength(1);
     expect(firstRow(inc).tipo_inconsistencia).toBe("credito_duplicado_cobranca");
     expect(firstRow(inc).quantidade_registros).toBe(2);
+  });
+
+  it("Rodada Final P0 (Cenários 9, 10, 11, 13, 14 e 15): funding rejeita referência NULL/vazia/divergente e concorrência sync+webhook gera 1 único crédito", async () => {
+    // Cenário 9: referência externa NULL -> rejeitada + auditoria persistente
+    const resNull = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.liquidar_cobranca_funding_asaas('pay_cob_a2', 50.00, NULL) AS res`,
+    );
+    expect(firstRow(resNull).res.ok).toBe(false);
+    expect(firstRow(resNull).res.motivo).toBe("referencia_ausente");
+
+    // Cenário 10: referência externa vazia -> rejeitada
+    const resEmpty = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.liquidar_cobranca_funding_asaas('pay_cob_a2', 50.00, '   ') AS res`,
+    );
+    expect(firstRow(resEmpty).res.ok).toBe(false);
+    expect(firstRow(resEmpty).res.motivo).toBe("referencia_ausente");
+
+    // Cenário 11: referência de outra cobrança -> rejeitada
+    const resOutro = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.liquidar_cobranca_funding_asaas('pay_cob_a2', 50.00, $1) AS res`,
+      [COBRANCA_A1],
+    );
+    expect(firstRow(resOutro).res.ok).toBe(false);
+    expect(firstRow(resOutro).res.motivo).toBe("referencia_divergente");
+
+    // 0 créditos inseridos até aqui para COBRANCA_A2 e auditoria persistente gravada
+    const movAntes = await db.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM public.movimentos_saldo WHERE cobranca_id = $1`,
+      [COBRANCA_A2],
+    );
+    expect(firstRow(movAntes).total).toBe(0);
+
+    const audDiv = await db.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM public.auditoria_inconsistencias_financeiras WHERE recurso_id = $1 AND tipo_inconsistencia IN ('cobranca_referencia_ausente', 'cobranca_referencia_divergente')`,
+      [COBRANCA_A2],
+    );
+    expect(firstRow(audDiv).total).toBe(2);
+
+    // Cenários 14 e 15: 10 chamadas simultâneas (sync manual + webhook) com identidade exata -> exatamente 1 crédito
+    const conc = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        execComoRole(
+          db,
+          "service_role",
+          null,
+          `SELECT public.liquidar_cobranca_funding_asaas('pay_cob_a2', 50.00, $1) AS res`,
+          [COBRANCA_A2],
+        ),
+      ),
+    );
+    expect(conc.every((r) => firstRow(r).res.ok === true)).toBe(true);
+
+    const movDepois = await db.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM public.movimentos_saldo WHERE cobranca_id = $1 AND tipo = 'credito'`,
+      [COBRANCA_A2],
+    );
+    expect(firstRow(movDepois).total).toBe(1);
+  });
+
+  it("Rodada Final P1 (Cenários 16, 17, 18, 19 e 20): valor confirmado obrigatório em executado, reserva preservada em andamento, 20x concorrência e consolidação sem reserva", async () => {
+    // Inicia reserva para PAG_A6 (R$ 15,00)
+    const ini6 = await execComoRole(
+      db,
+      "authenticated",
+      USER_FIN_A,
+      `SELECT public.iniciar_processamento_pagamento_pix($1) AS res`,
+      [PAG_A6],
+    );
+    expect(firstRow(ini6).res.ok).toBe(true);
+
+    // Registra txid confirmado via nova RPC registrar_txid_pagamento_pix
+    const txRes = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.registrar_txid_pagamento_pix($1, 'tr_a6_ok') AS res`,
+      [PAG_A6],
+    );
+    expect(firstRow(txRes).res.ok).toBe(true);
+    expect(firstRow(txRes).res.persistido).toBe(true);
+
+    // Bloqueia associação de txid conflitante ao mesmo pagamento
+    const txConflito = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.registrar_txid_pagamento_pix($1, 'tr_a6_conflito') AS res`,
+      [PAG_A6],
+    );
+    expect(firstRow(txConflito).res.ok).toBe(false);
+    expect(firstRow(txConflito).res.motivo).toBe("txid_divergente");
+
+    // Cenário 16: executado com _valor_confirmado_centavos = NULL ou 0 é REJEITADO
+    for (const valInvalido of [null, 0, -100]) {
+      const resInv = await execComoRole(
+        db,
+        "service_role",
+        null,
+        `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_a6_ok', now(), null, 'k', 'Pix A6', $3) AS res`,
+        [PAG_A6, EMPRESA_A, valInvalido],
+      );
+      expect(firstRow(resInv).res.ok).toBe(false);
+      expect(firstRow(resInv).res.motivo).toBe("valor_confirmado_obrigatorio");
+    }
+
+    // Cenário 17: divergência de 1 centavo (1499 vs 1500) é REJEITADA sem gerar débito
+    const res1c = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_a6_ok', now(), null, 'k', 'Pix A6', 1499) AS res`,
+      [PAG_A6, EMPRESA_A],
+    );
+    expect(firstRow(res1c).res.ok).toBe(false);
+    expect(firstRow(res1c).res.motivo).toBe("valor_divergente");
+
+    // Cenário 18: status 'aguardando_aprovacao' ou 'processando' PRESERVA reserva ativa e NÃO debita antecipadamente
+    const res2fa = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'aguardando_aprovacao', 'tr_a6_ok', null, '2FA', 'k', 'Pix A6', 1500) AS res`,
+      [PAG_A6, EMPRESA_A],
+    );
+    expect(firstRow(res2fa).res.ok).toBe(true);
+    expect(firstRow(res2fa).res.reserva_preservada).toBe(true);
+    expect(firstRow(res2fa).res.debito_inserido).toBe(false);
+
+    const reservaAtiva = await db.query<{ status: string }>(
+      `SELECT status FROM public.reservas_saldo WHERE pagamento_id = $1`,
+      [PAG_A6],
+    );
+    expect(firstRow(reservaAtiva).status).toBe("ativa");
+
+    const debAntes = await db.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM public.movimentos_saldo WHERE pagamento_id = $1 AND tipo = 'debito'`,
+      [PAG_A6],
+    );
+    expect(firstRow(debAntes).total).toBe(0);
+
+    // Cenário 19: 20 consolidações simultâneas 'executado' geram exatamente 1 débito e consolidam a reserva
+    const concCons = await Promise.all(
+      Array.from({ length: 20 }, () =>
+        execComoRole(
+          db,
+          "service_role",
+          null,
+          `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_a6_ok', now(), null, 'k', 'Pix A6', 1500) AS res`,
+          [PAG_A6, EMPRESA_A],
+        ),
+      ),
+    );
+    expect(concCons.every((r) => firstRow(r).res.ok === true)).toBe(true);
+
+    const debDepois = await db.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM public.movimentos_saldo WHERE pagamento_id = $1 AND tipo = 'debito'`,
+      [PAG_A6],
+    );
+    expect(firstRow(debDepois).total).toBe(1);
+
+    const reservaCons = await db.query<{ status: string }>(
+      `SELECT status FROM public.reservas_saldo WHERE pagamento_id = $1`,
+      [PAG_A6],
+    );
+    expect(firstRow(reservaCons).status).toBe("consolidada");
+
+    // Cenário 20: pagamento SEM reserva prévia mas com transferência confirmada (PAG_A8, R$ 5,00) consolida débito e registra alerta
+    const resSemRes = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_a8_sem_res', now(), null, 'k', 'Pix A8', 500) AS res`,
+      [PAG_A8, EMPRESA_A],
+    );
+    expect(firstRow(resSemRes).res.ok).toBe(true);
+    expect(firstRow(resSemRes).res.debito_inserido).toBe(true);
+
+    const alertaSemRes = await db.query<{ tipo_inconsistencia: string }>(
+      `SELECT tipo_inconsistencia FROM public.auditoria_inconsistencias_financeiras WHERE recurso_id = $1 AND tipo_inconsistencia = 'pagamento_consolidado_sem_reserva'`,
+      [PAG_A8],
+    );
+    expect(alertaSemRes.rows).toHaveLength(1);
+  });
+
+  it("Rodada Final P1 (Cenários 7 e 8 no banco): estorno/falha exigem referência exata, txid compatível e status oficial Asaas sem confundir FAILED com estornado", async () => {
+    // Reserva PAG_A7 (R$ 12,00) e vincula txid 'tr_a7'
+    await execComoRole(
+      db,
+      "authenticated",
+      USER_FIN_A,
+      `SELECT public.iniciar_processamento_pagamento_pix($1)`,
+      [PAG_A7],
+    );
+    await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.registrar_txid_pagamento_pix($1, 'tr_a7')`,
+      [PAG_A7],
+    );
+
+    // 1) FAILED não pode virar 'estornado'
+    const resFailAsRev = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.reverter_transferencia_pagamento_pix($1::uuid, 'estornado', 'Falha', 'Estorno', 'tr_a7', $2::text, 'FAILED') AS res`,
+      [PAG_A7, PAG_A7],
+    );
+    expect(firstRow(resFailAsRev).res.ok).toBe(false);
+    expect(firstRow(resFailAsRev).res.motivo).toBe("status_oficial_incompativel");
+
+    // 2) REVERSED não pode virar 'falhou'
+    const resRevAsFail = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.reverter_transferencia_pagamento_pix($1::uuid, 'falhou', 'Estorno', 'Estorno', 'tr_a7', $2::text, 'REVERSED') AS res`,
+      [PAG_A7, PAG_A7],
+    );
+    expect(firstRow(resRevAsFail).res.ok).toBe(false);
+    expect(firstRow(resRevAsFail).res.motivo).toBe("status_oficial_incompativel");
+
+    // 3) Referência externa divergente bloqueia e mantém reserva ATIVA
+    const resRefDiv = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.reverter_transferencia_pagamento_pix($1::uuid, 'falhou', 'Falha', 'Estorno', 'tr_a7', $2::text, 'FAILED') AS res`,
+      [PAG_A7, PAG_A1],
+    );
+    expect(firstRow(resRefDiv).res.ok).toBe(false);
+    expect(firstRow(resRefDiv).res.motivo).toBe("referencia_divergente");
+
+    // 4) txid divergente bloqueia e mantém reserva ATIVA
+    const resTxDiv = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.reverter_transferencia_pagamento_pix($1::uuid, 'falhou', 'Falha', 'Estorno', 'tr_OUTRO', $2::text, 'FAILED') AS res`,
+      [PAG_A7, PAG_A7],
+    );
+    expect(firstRow(resTxDiv).res.ok).toBe(false);
+    expect(firstRow(resTxDiv).res.motivo).toBe("txid_divergente");
+
+    const resAindaAtiva = await db.query<{ status: string }>(
+      `SELECT status FROM public.reservas_saldo WHERE pagamento_id = $1`,
+      [PAG_A7],
+    );
+    expect(firstRow(resAindaAtiva).status).toBe("ativa");
+
+    // 5) Com identidade + status FAILED corretos, libera reserva e marca 'falhou' sem gerar crédito indevido
+    const resOkFail = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.reverter_transferencia_pagamento_pix($1::uuid, 'falhou', 'Recusado pelo banco', 'Falha', 'tr_a7', $2::text, 'FAILED') AS res`,
+      [PAG_A7, PAG_A7],
+    );
+    expect(firstRow(resOkFail).res.ok).toBe(true);
+    expect(firstRow(resOkFail).res.status).toBe("falhou");
+    expect(firstRow(resOkFail).res.reservas_liberadas).toBe(1);
+    expect(firstRow(resOkFail).res.estornado).toBe(false);
+  });
+
+  it("Rodada Final P1 (Cenário 26 + revisao_manual + zero overloads legados): monitora reserva antiga sem liberar, trava loop de revisao_manual e prova ausência de assinaturas antigas", async () => {
+    // 1) Lease webhook 'revisao_manual' bloqueia reprocessamento infinito
+    const l1 = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.adquirir_lease_webhook('asaas-evt:evt_revisao_1', 'TRANSFER_DONE', '{}'::jsonb, 300, 5, 'evt_revisao_1') AS res`,
+    );
+    const token = firstRow(l1).res.lease_token;
+    expect(token).toBeTruthy();
+
+    const concl = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.concluir_lease_webhook('asaas-evt:evt_revisao_1', $1::uuid, 'revisao_manual', 'Divergência de identidade') AS res`,
+      [token],
+    );
+    expect(firstRow(concl).res.ok).toBe(true);
+    expect(firstRow(concl).res.status).toBe("revisao_manual");
+
+    const l2 = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.adquirir_lease_webhook('asaas-evt:evt_revisao_1', 'TRANSFER_DONE', '{}'::jsonb, 300, 5, 'evt_revisao_1') AS res`,
+    );
+    expect(firstRow(l2).res.acao).toBe("ja_processado");
+    expect(firstRow(l2).res.status_atual).toBe("revisao_manual");
+
+    // 2) Reserva ativa antiga (PAG_A5 está com reserva ativa) retrodatada em 2 horas -> gera alerta SEM liberar
+    await db.query(
+      `UPDATE public.reservas_saldo SET criado_em = now() - interval '2 hours' WHERE pagamento_id = $1 AND status = 'ativa'`,
+      [PAG_A5],
+    );
+
+    const mon = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.monitorar_reservas_saldo_antigas(30) AS res`,
+    );
+    expect(firstRow(mon).res.ok).toBe(true);
+    expect(Number(firstRow(mon).res.alertas_registrados)).toBeGreaterThanOrEqual(1);
+    expect(firstRow(mon).res.reservas_liberadas).toBe(0);
+
+    const reservaPag5 = await db.query<{ status: string }>(
+      `SELECT status FROM public.reservas_saldo WHERE pagamento_id = $1`,
+      [PAG_A5],
+    );
+    expect(firstRow(reservaPag5).status).toBe("ativa");
+
+    const alertaReserva = await db.query<{ tipo_inconsistencia: string }>(
+      `SELECT tipo_inconsistencia FROM public.auditoria_inconsistencias_financeiras WHERE recurso_id = $1 AND tipo_inconsistencia = 'reserva_saldo_prolongada'`,
+      [PAG_A5],
+    );
+    expect(alertaReserva.rows).toHaveLength(1);
+
+    // 3) Verifica em pg_proc que NÃO existem overloads legados (ex.: 4 args de reverter_transferencia_pagamento_pix)
+    const overloads = await db.query<{ proname: string; args: string }>(
+      `SELECT p.proname, pg_get_function_identity_arguments(p.oid) AS args
+       FROM pg_proc p
+       JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'public'
+         AND p.proname IN (
+           'liquidar_cobranca_funding_asaas',
+           'efetivar_pagamento_pix_db',
+           'reverter_transferencia_pagamento_pix'
+         )`,
+    );
+    const byName = new Map<string, string[]>();
+    for (const row of overloads.rows) {
+      const list = byName.get(row.proname) ?? [];
+      list.push(row.args);
+      byName.set(row.proname, list);
+    }
+    expect(byName.get("liquidar_cobranca_funding_asaas")).toHaveLength(1);
+    expect(byName.get("efetivar_pagamento_pix_db")).toHaveLength(1);
+    expect(byName.get("reverter_transferencia_pagamento_pix")).toHaveLength(1);
   });
 });
