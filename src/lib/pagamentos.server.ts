@@ -112,56 +112,21 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
         `Saldo insuficiente: disponível R$ ${Number(saldo ?? 0).toFixed(2)}, necessário R$ ${valor.toFixed(2)}. Adicione saldo para continuar.`,
       );
 
-    // 1. Bloqueio atômico de concorrência antes de chamar o parceiro Asaas
-    try {
-      const { data: rpcTrava, error: errRpcTrava } = await supabase.rpc(
-        "iniciar_processamento_pagamento_pix",
-        { _pagamento_id: pagamento.id },
+    // 1. O envio só pode continuar se a RPC transacional adquirir o lock.
+    // Não existe fallback com UPDATE direto: sem a migration, falhamos fechado.
+    const { data: rpcTrava, error: errRpcTrava } = await supabase.rpc(
+      "iniciar_processamento_pagamento_pix",
+      { _pagamento_id: pagamento.id },
+    );
+    if (errRpcTrava) {
+      throw new Error(`Não foi possível adquirir o lock transacional do Pix: ${errRpcTrava.message}`);
+    }
+    if (!rpcTrava || typeof rpcTrava !== "object" || !rpcTrava.ok) {
+      throw new Error(
+        rpcTrava?.erro || "Pagamento já está em processamento ou não pode ser enviado.",
       );
-      if (errRpcTrava) {
-        if (
-          !errRpcTrava.message.includes("function") &&
-          !errRpcTrava.message.includes("does not exist")
-        ) {
-          throw new Error(errRpcTrava.message);
-        }
-      } else if (rpcTrava && typeof rpcTrava === "object") {
-        if (!rpcTrava.ok) {
-          throw new Error(rpcTrava.erro || "Pagamento já em processamento.");
-        }
-        travaAdquirida = true;
-      } else {
-        throw new Error("Não foi possível confirmar o bloqueio do pagamento.");
-      }
-    } catch (e) {
-      if (
-        e instanceof Error &&
-        !e.message.includes("function") &&
-        !e.message.includes("does not exist")
-      ) {
-        throw e;
-      }
     }
-
-    if (!travaAdquirida) {
-      const { data: pagamentoLock, error: errLock } = await supabase
-        .from("pagamentos")
-        .update({
-          status: "processando",
-          atualizado_em: new Date().toISOString(),
-        })
-        .eq("id", pagamento.id)
-        .in("status", ["pendente", "agendado", "falhou"])
-        .select("id")
-        .maybeSingle();
-
-      if (errLock || !pagamentoLock) {
-        throw new Error(
-          "Pagamento já está sendo processado por outra solicitação ou não está pendente.",
-        );
-      }
-      travaAdquirida = true;
-    }
+    travaAdquirida = true;
 
     const referenciaTransferencia = `${pagamento.id}:${randomUUID()}`;
     referenciaTentativaAtiva = referenciaTransferencia;
