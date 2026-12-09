@@ -236,6 +236,7 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
           _erro: erroMsg,
           _chave_pix: chavePix,
           _descricao_debito: descricaoDebito,
+          _referencia_tentativa: referenciaTransferencia,
         },
       );
       if (errEfetivacao) {
