@@ -90,6 +90,9 @@ describe("autenticação do webhook Asaas", () => {
     expect(tokenWebhookAsaasConfiguracaoValida("token_seguro_com_1111_mais_caracteres")).toBe(
       false,
     );
+    expect(tokenWebhookAsaasConfiguracaoValida("token_seguro_com_qwerty_mais_caracteres")).toBe(
+      false,
+    );
   });
 });
 
