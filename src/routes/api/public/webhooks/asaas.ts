@@ -345,21 +345,50 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
           }
 
           if (evento === "PAYMENT_OVERDUE" && corpo.payment?.id) {
-            await supabaseAdmin
+            const { error: erroCobrancaVencida } = await supabaseAdmin
               .from("cobrancas")
               .update({ status: "vencido" })
               .eq("parceiro_cobranca_id", corpo.payment.id)
               .neq("status", "pago");
 
-            // Atualiza também se for fatura SaaS
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            await (supabaseAdmin.from("faturas_plataforma") as any)
+            if (erroCobrancaVencida) {
+              throw new Error(
+                `Falha ao marcar cobrança vencida: ${erroCobrancaVencida.message}`,
+              );
+            }
+
+            // Atualiza fatura SaaS por referência do provedor e, quando
+            // disponível, também por ID local. Evita interpolar dados externos
+            // em filtros .or() e nunca regride uma fatura já liquidada.
+            const { error: erroFaturaPorReferencia } = await (supabaseAdmin.from(
+              "faturas_plataforma",
+            ) as any)
               .update({ status: "vencida", atualizado_em: new Date().toISOString() })
-              .or(
-                `referencia_provedor.eq.${corpo.payment.id},id.eq.${corpo.payment.externalReference ?? ""}`,
-              )
+              .eq("referencia_provedor", corpo.payment.id)
               .neq("status", "pago")
               .neq("status", "paga");
+
+            if (erroFaturaPorReferencia) {
+              throw new Error(
+                `Falha ao marcar fatura SaaS vencida: ${erroFaturaPorReferencia.message}`,
+              );
+            }
+
+            if (corpo.payment.externalReference) {
+              const { error: erroFaturaPorId } = await (supabaseAdmin.from(
+                "faturas_plataforma",
+              ) as any)
+                .update({ status: "vencida", atualizado_em: new Date().toISOString() })
+                .eq("id", corpo.payment.externalReference)
+                .neq("status", "pago")
+                .neq("status", "paga");
+
+              if (erroFaturaPorId) {
+                throw new Error(
+                  `Falha ao marcar fatura SaaS vencida: ${erroFaturaPorId.message}`,
+                );
+              }
+            }
           }
 
           // 3. Transferências Pix: concilia o estado atual na API oficial.
