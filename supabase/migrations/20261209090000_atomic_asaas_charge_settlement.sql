@@ -364,7 +364,7 @@ BEGIN
     RAISE EXCEPTION 'Valor confirmado deve possuir precisão máxima de duas casas decimais.';
   END IF;
 
-  SELECT id, empresa_id, assinatura_id, plano_id, status, total, referencia_provedor
+  SELECT id, empresa_id, assinatura_id, plano_id, status, total, referencia_provedor, provedor
   INTO v_fatura
   FROM public.faturas_plataforma
   WHERE id = _fatura_id
@@ -376,6 +376,10 @@ BEGIN
 
   IF round(_valor, 2) <> round(v_fatura.total, 2) THEN
     RAISE EXCEPTION 'Valor recebido (%) diverge do total da fatura (%).', _valor, v_fatura.total;
+  END IF;
+
+  IF v_fatura.provedor IS NOT NULL AND v_fatura.provedor <> 'asaas' THEN
+    RAISE EXCEPTION 'Fatura vinculada a outro provedor de pagamento.';
   END IF;
 
   IF v_fatura.referencia_provedor IS NOT NULL
