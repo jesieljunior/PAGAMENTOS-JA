@@ -63,6 +63,7 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
         valor: data.valor,
         forma: data.forma,
         vencimento,
+        provedor_pagamento: "asaas",
         status: "rascunho",
       })
       .select("id")
