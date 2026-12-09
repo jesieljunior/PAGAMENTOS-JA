@@ -259,8 +259,8 @@ CREATE OR REPLACE FUNCTION public.liquidar_fatura_plataforma_asaas(
 RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
-AS $$
+SET search_path = public, pg_temp
+AS $
 DECLARE
   v_fatura RECORD;
   v_assinatura_id uuid;
