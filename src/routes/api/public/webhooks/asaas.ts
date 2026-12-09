@@ -435,12 +435,20 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
 
             const { data: pagamentoLocal, error: erroPagamentoLocal } = await supabaseAdmin
               .from("pagamentos")
-              .select("id, valor")
+              .select("id, valor, parceiro_transferencia_id")
               .eq("id", pagamentoId)
               .maybeSingle();
             if (erroPagamentoLocal || !pagamentoLocal) {
               throw new Error(
                 erroPagamentoLocal?.message ?? "Pagamento local da transferência não encontrado.",
+              );
+            }
+            if (
+              pagamentoLocal.parceiro_transferencia_id &&
+              pagamentoLocal.parceiro_transferencia_id !== transferenciaAtual.id
+            ) {
+              throw new Error(
+                "Pagamento já está vinculado a outra transferência do Asaas; requer reconciliação.",
               );
             }
             if (
@@ -465,6 +473,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                   _status_final: "estornado",
                   _motivo: motivo,
                   _descricao_credito: "Estorno de Pix (estornado)",
+                  _transfer_id: transferenciaAtual.id,
                 },
               );
               if (error || !resultado || !(resultado as { ok?: boolean }).ok) {
@@ -508,6 +517,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                   _status_final: "falhou",
                   _motivo: motivo,
                   _descricao_credito: "Estorno de Pix (falhou)",
+                  _transfer_id: transferenciaAtual.id,
                 },
               );
               if (error || !resultado || !(resultado as { ok?: boolean }).ok) {
