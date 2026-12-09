@@ -1,26 +1,36 @@
 /**
  * Processador endurecido do webhook oficial do Asaas (server-only).
- * Mitiga ACH-01 a ACH-10:
+ * Mitiga ACH-01 a ACH-10 e Pós-ACH Etapas 1, 2, 4 e 5:
  * - Autenticação timing-safe no cabeçalho `asaas-access-token` (ACH-06)
  * - Lease atômico por token exclusivo via RPC `adquirir_lease_webhook` / `concluir_lease_webhook` (ACH-07, ACH-10)
- * - Confirmação obrigatória fail-closed na API oficial do Asaas para faturas SaaS e funding (ACH-03, ACH-04, ACH-08)
- * - Remoção total de fallbacks não transacionais (ACH-01, ACH-02)
- * - Bloqueio de transições fora de ordem como PAYMENT_OVERDUE sobre cobrança/fatura paga (ACH-05)
- * - Verificação explícita de erros em todas as operações de banco (ACH-10)
+ * - Confirmação obrigatória fail-closed na API oficial do Asaas para faturas SaaS, funding e transferências Pix
+ * - Consolidação contábil unificada de `TRANSFER_DONE` via `efetivar_pagamento_pix_db` (Etapa 4)
+ * - Precisão monetária em centavos inteiros (Etapa 5)
+ * - Remoção total de fallbacks não transacionais e verificação explícita de todos os erros de banco
  */
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import { createHash, timingSafeEqual } from "node:crypto";
 
+import type { TransferenciaAsaas } from "@/lib/asaas.server";
+import { centavosParaReais, parseParaCentavos } from "@/lib/moeda";
 import { gerarChaveWebhookAsaas, type EventoAsaasWebhook } from "@/lib/webhook-idempotencia";
 
 const PAGAS = new Set(["PAYMENT_RECEIVED", "PAYMENT_CONFIRMED", "PAYMENT_RECEIVED_IN_CASH"]);
 const STATUS_COBRANCA_PAGA_ASAAS = new Set(["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"]);
+const STATUS_TRANSFERENCIA_CONCLUIDA_ASAAS = new Set(["DONE", "CONFIRMED"]);
+const STATUS_TRANSFERENCIA_REVERTIDA_ASAAS = new Set([
+  "FAILED",
+  "CANCELLED",
+  "REVERSED",
+  "REFUNDED",
+]);
 const MOTIVOS_REJEICAO_AUDITADA = new Set([
   "nao_encontrada",
   "valor_divergente",
   "referencia_divergente",
+  "txid_divergente",
   "cobranca_cancelada",
   "taxa_superior_cobranca",
 ]);
@@ -37,6 +47,7 @@ export type CobrancaOficialAsaas = {
 export interface WebhookAsaasDeps {
   supabaseAdmin: any;
   obterCobrancaAsaas: (cobrancaId: string) => Promise<CobrancaOficialAsaas>;
+  obterTransferenciaAsaas: (transferenciaId: string) => Promise<TransferenciaAsaas>;
   webhookToken?: string;
   asaasApiKey?: string;
 }
@@ -120,6 +131,8 @@ export async function processarWebhookAsaasRequest(
     deps?.supabaseAdmin ?? (await import("@/integrations/supabase/client.server")).supabaseAdmin;
   const obterCobrancaAsaas =
     deps?.obterCobrancaAsaas ?? (await import("@/lib/asaas.server")).obterCobrancaAsaas;
+  const obterTransferenciaAsaas =
+    deps?.obterTransferenciaAsaas ?? (await import("@/lib/asaas.server")).obterTransferenciaAsaas;
 
   const evento = corpo.event ?? "";
   const chaveIdempotencia = gerarChaveWebhookAsaas(corpo);
@@ -237,7 +250,6 @@ export async function processarWebhookAsaasRequest(
           });
         }
       } else if (faturaPlataforma) {
-        // ACH-04: fail-closed — exige confirmação positiva da API oficial do Asaas
         if (!parceiroId) {
           throw new Error(
             `Fatura ${faturaPlataforma.id} sem identificador de cobrança no Asaas para confirmação oficial.`,
@@ -277,20 +289,20 @@ export async function processarWebhookAsaasRequest(
           throw new Error(`Cobrança ${parceiroId} sem valor numérico confirmado na API Asaas.`);
         }
 
+        const valorOficialCentavos = parseParaCentavos(cobrancaOficial.value);
+
         if (cobrancaConfirmada) {
-          // ACH-01: Liquidação exclusivamente via RPC transacional (ZERO fallback parcial)
           const { data: resRpc, error: errRpc } = await supabaseAdmin.rpc(
             "liquidar_fatura_plataforma_asaas",
             {
               _fatura_id: faturaPlataforma.id,
               _parceiro_id: parceiroId,
-              _valor: cobrancaOficial.value,
+              _valor: centavosParaReais(valorOficialCentavos),
             },
           );
 
           if (errRpc) {
             const msg = errRpc.message ?? "Falha na liquidação transacional da fatura SaaS";
-            // Divergência de valor confirmada pela RPC é registrada para auditoria sem liquidação
             if (msg.includes("diverge do total da fatura")) {
               await registrarAlertaAuditoria(supabaseAdmin, {
                 empresaId: faturaPlataforma.empresa_id,
@@ -300,7 +312,7 @@ export async function processarWebhookAsaasRequest(
                 detalhes: {
                   parceiro_id: parceiroId,
                   valor_esperado: faturaPlataforma.total,
-                  valor_confirmado: cobrancaOficial.value,
+                  valor_confirmado_centavos: valorOficialCentavos,
                   erro: msg,
                 },
               });
@@ -327,8 +339,7 @@ export async function processarWebhookAsaasRequest(
         .maybeSingle();
       exigirSemErro(errBuscaCobranca, "consultar cobranca por parceiro_cobranca_id");
 
-      if (cobrancaExistente && cobrancaExistente.status !== "pago") {
-        // Consulta obrigatória na API oficial do Asaas (fail-closed)
+      if (cobrancaExistente) {
         const cobrancaOficial = await consultarCobrancaOficial(parceiroId);
 
         if (STATUS_COBRANCA_PAGA_ASAAS.has(cobrancaOficial.status)) {
@@ -339,11 +350,13 @@ export async function processarWebhookAsaasRequest(
             throw new Error(`Cobrança de funding ${parceiroId} sem valor oficial no Asaas.`);
           }
 
+          const valorOficialCentavos = parseParaCentavos(cobrancaOficial.value);
+
           const { data: resFunding, error: errFunding } = await supabaseAdmin.rpc(
             "liquidar_cobranca_funding_asaas",
             {
               _parceiro_cobranca_id: parceiroId,
-              _valor_confirmado: cobrancaOficial.value,
+              _valor_confirmado: centavosParaReais(valorOficialCentavos),
               _referencia_externa: cobrancaOficial.externalReference ?? null,
             },
           );
@@ -391,27 +404,84 @@ export async function processarWebhookAsaasRequest(
       exigirSemErro(errVencFatura, "atualizar vencimento de fatura_plataforma");
     }
 
-    // 3. Transferências Pix aos Freelancers: Sucesso terminal confirmado (ACH-05, ACH-10)
+    // 3. Etapa 4 — Transferências Pix aos Freelancers: Consolidação contábil UNIFICADA (fail-closed)
     if (
       (evento === "TRANSFER_DONE" || evento === "TRANSFER_CONFIRMED") &&
       corpo.transfer?.externalReference
     ) {
       const pagamentoId = corpo.transfer.externalReference;
-      const { error: errDone } = await supabaseAdmin
-        .from("pagamentos")
-        .update({
-          status: "executado",
-          executado_em: new Date().toISOString(),
-          txid_parceiro: corpo.transfer.id ?? null,
-          parceiro_transferencia_id: corpo.transfer.id ?? null,
-          erro: null,
-        })
-        .eq("id", pagamentoId)
-        .not("status", "in", "(executado,estornado)");
-      exigirSemErro(errDone, "confirmar transferencia Pix executada");
+      const transferId = corpo.transfer.id;
+      if (!transferId) {
+        throw new Error(
+          `Evento ${evento} para pagamento ${pagamentoId} sem identificador da transferência no Asaas.`,
+        );
+      }
+
+      // Consulta obrigatória na API oficial do Asaas para validar status, referência e valor em centavos
+      const transferenciaOficial = await obterTransferenciaAsaas(transferId);
+      if (!transferenciaOficial || !transferenciaOficial.id) {
+        throw new Error(
+          `API do Asaas retornou resposta inválida para transferência ${transferId}.`,
+        );
+      }
+
+      const statusOficial = (transferenciaOficial.status ?? "").toUpperCase();
+      if (!STATUS_TRANSFERENCIA_CONCLUIDA_ASAAS.has(statusOficial)) {
+        console.warn(
+          `[webhook asaas] Transferência ${transferId} não está concluída no Asaas (${statusOficial}).`,
+        );
+      } else {
+        const refOficial = (transferenciaOficial.externalReference ?? "").trim();
+        if (refOficial && refOficial !== pagamentoId) {
+          console.error(
+            `[webhook asaas] Divergência de externalReference na transferência ${transferId}: ${refOficial} !== ${pagamentoId}`,
+          );
+        } else {
+          if (
+            typeof transferenciaOficial.value !== "number" ||
+            !Number.isFinite(transferenciaOficial.value)
+          ) {
+            throw new Error(
+              `Transferência ${transferId} sem valor numérico confirmado na API Asaas.`,
+            );
+          }
+
+          const valorConfirmadoCentavos = parseParaCentavos(transferenciaOficial.value);
+
+          // Usa exatamente a MESMA operação transacional de consolidação que o fluxo síncrono
+          const { data: resCons, error: errCons } = await supabaseAdmin.rpc(
+            "efetivar_pagamento_pix_db",
+            {
+              _pagamento_id: pagamentoId,
+              _empresa_id: null,
+              _status_final: "executado",
+              _txid: transferenciaOficial.id,
+              _executado_em: new Date().toISOString(),
+              _erro: null,
+              _chave_pix: null,
+              _descricao_debito: "Pix confirmado via Asaas",
+              _valor_confirmado_centavos: valorConfirmadoCentavos,
+            },
+          );
+          exigirSemErro(errCons, "efetivar_pagamento_pix_db (webhook TRANSFER_DONE)");
+
+          const resultado = resCons as { ok?: boolean; motivo?: string; erro?: string } | null;
+          if (!resultado?.ok) {
+            if (resultado?.motivo && MOTIVOS_REJEICAO_AUDITADA.has(resultado.motivo)) {
+              console.warn(
+                `[webhook asaas] Consolidação de transferência bloqueada com auditoria (${resultado.motivo}): ${resultado.erro ?? ""}`,
+              );
+            } else {
+              throw new Error(
+                resultado?.erro ?? "Falha ao consolidar transferência Pix via RPC transacional.",
+              );
+            }
+          }
+        }
+      }
     }
 
-    // 4. Transferências Pix aos Freelancers: Falhas, cancelamentos e estornos (ACH-01, ACH-10)
+    // 4. Etapa 4 — Transferências Pix aos Freelancers: Falhas, cancelamentos e estornos (fail-closed)
     if (
       (evento === "TRANSFER_FAILED" ||
         evento === "TRANSFER_CANCELLED" ||
@@ -419,31 +489,63 @@ export async function processarWebhookAsaasRequest(
       corpo.transfer?.externalReference
     ) {
       const pagamentoId = corpo.transfer.externalReference;
-      const statusFinal = evento === "TRANSFER_REVERSED" ? "estornado" : "falhou";
-      const motivo =
+      const transferId = corpo.transfer.id;
+      let statusFinal: "estornado" | "falhou" =
+        evento === "TRANSFER_REVERSED" ? "estornado" : "falhou";
+      let motivo =
         corpo.transfer.failReason ||
         (evento === "TRANSFER_REVERSED"
           ? "Transferência estornada pelo banco recebedor."
           : "Transferência cancelada/recusada pelo banco.");
-      const descricaoCredito = `Estorno de Pix (${evento === "TRANSFER_REVERSED" ? "estornado" : "recusado"})`;
 
-      // Exclusivamente via RPC transacional (ZERO fallback split-write)
-      const { data: resRpc, error: errRpc } = await supabaseAdmin.rpc(
-        "reverter_transferencia_pagamento_pix",
-        {
-          _pagamento_id: pagamentoId,
-          _status_final: statusFinal,
-          _motivo: motivo,
-          _descricao_credito: descricaoCredito,
-        },
-      );
+      let reversaoConfirmada = true;
+      if (transferId) {
+        const transferenciaOficial = await obterTransferenciaAsaas(transferId);
+        if (!transferenciaOficial || !transferenciaOficial.id) {
+          throw new Error(
+            `API do Asaas retornou resposta inválida para transferência ${transferId}.`,
+          );
+        }
+        const statusOficial = (transferenciaOficial.status ?? "").toUpperCase();
+        const refOficial = (transferenciaOficial.externalReference ?? "").trim();
 
-      exigirSemErro(errRpc, "reverter_transferencia_pagamento_pix");
-      if (!resRpc || typeof resRpc !== "object" || !(resRpc as { ok?: boolean }).ok) {
-        throw new Error(
-          (resRpc as { erro?: string } | null)?.erro ??
-            "Falha ao reverter transferência Pix via RPC transacional.",
+        if (!STATUS_TRANSFERENCIA_REVERTIDA_ASAAS.has(statusOficial)) {
+          console.warn(
+            `[webhook asaas] Transferência ${transferId} não está em estado revertido/falho no Asaas (${statusOficial}).`,
+          );
+          reversaoConfirmada = false;
+        } else if (refOficial && refOficial !== pagamentoId) {
+          console.error(
+            `[webhook asaas] Divergência de externalReference na reversão ${transferId}: ${refOficial} !== ${pagamentoId}`,
+          );
+          reversaoConfirmada = false;
+        } else {
+          statusFinal =
+            statusOficial === "REVERSED" || statusOficial === "REFUNDED" ? "estornado" : "falhou";
+          motivo = transferenciaOficial.failReason || motivo;
+        }
+      }
+
+      if (reversaoConfirmada) {
+        const descricaoCredito = `Estorno de Pix (${statusFinal === "estornado" ? "estornado" : "recusado"})`;
+
+        const { data: resRpc, error: errRpc } = await supabaseAdmin.rpc(
+          "reverter_transferencia_pagamento_pix",
+          {
+            _pagamento_id: pagamentoId,
+            _status_final: statusFinal,
+            _motivo: motivo,
+            _descricao_credito: descricaoCredito,
+          },
         );
+
+        exigirSemErro(errRpc, "reverter_transferencia_pagamento_pix");
+        if (!resRpc || typeof resRpc !== "object" || !(resRpc as { ok?: boolean }).ok) {
+          throw new Error(
+            (resRpc as { erro?: string } | null)?.erro ??
+              "Falha ao reverter transferência Pix via RPC transacional.",
+          );
+        }
       }
     }
 

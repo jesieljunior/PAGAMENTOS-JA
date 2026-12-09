@@ -1,0 +1,908 @@
+/**
+ * Suíte REAL de integração PostgreSQL (via PGlite — engine PostgreSQL real em processo).
+ * Executa as migrations SQL reais do repositório diretamente do disco e valida:
+ * - ACL real (REVOKE/GRANT para anon, authenticated, service_role)
+ * - RLS real multi-tenant entre duas empresas distintas (Empresa A vs Empresa B)
+ * - Reserva atômica de saldo por agência entre pagamentos distintos concorrentes
+ * - Unificação contábil entre webhook TRANSFER_DONE e fluxo síncrono de Pix
+ * - Triggers de máquina de estados e proteção contra regressões
+ * - Diagnóstico não destrutivo de duplicidades históricas (Etapa 6)
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import { PGlite } from "@electric-sql/pglite";
+import { beforeAll, describe, expect, it } from "vitest";
+
+const EMPRESA_A = "11111111-1111-4111-8111-111111111111";
+const EMPRESA_B = "22222222-2222-4222-8222-222222222222";
+
+const USER_FIN_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"; // Empresa A com financeiro.gerenciar
+const USER_OPS_A = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"; // Empresa A SEM financeiro.gerenciar
+const USER_FIN_B = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"; // Empresa B com financeiro.gerenciar
+
+const COBRANCA_A1 = "10000000-0000-4000-8000-000000000001";
+const COBRANCA_B1 = "20000000-0000-4000-8000-000000000001";
+
+const PAG_A1 = "30000000-0000-4000-8000-000000000001";
+const PAG_A2 = "30000000-0000-4000-8000-000000000002";
+const PAG_A3 = "30000000-0000-4000-8000-000000000003";
+const PAG_A4 = "30000000-0000-4000-8000-000000000004";
+const PAG_A5 = "30000000-0000-4000-8000-000000000005";
+const PAG_B1 = "40000000-0000-4000-8000-000000000001";
+
+const FATURA_A1 = "50000000-0000-4000-8000-000000000001";
+const FATURA_B1 = "60000000-0000-4000-8000-000000000001";
+
+async function criarBancoPostgresReal(): Promise<PGlite> {
+  const db = new PGlite();
+
+  // 1. Harness fiel do ambiente Supabase (roles, schema auth e tabelas base)
+  await db.exec(`
+    DO $$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+        CREATE ROLE anon NOLOGIN;
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+        CREATE ROLE authenticated NOLOGIN;
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+        CREATE ROLE service_role NOLOGIN BYPASSRLS;
+      END IF;
+    END $$;
+
+    CREATE SCHEMA IF NOT EXISTS auth;
+    GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
+    GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+
+    CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid
+    LANGUAGE sql STABLE AS $$
+      SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+    $$;
+
+    CREATE OR REPLACE FUNCTION auth.role() RETURNS text
+    LANGUAGE sql STABLE AS $$
+      SELECT NULLIF(current_setting('request.jwt.claim.role', true), '');
+    $$;
+
+    CREATE TYPE public.status_pagamento AS ENUM ('pendente', 'agendado', 'executado', 'falhou', 'processando', 'aguardando_aprovacao', 'estornado');
+    CREATE TYPE public.status_cobranca AS ENUM ('rascunho', 'aguardando_pagamento', 'pago', 'vencido', 'cancelado');
+    CREATE TYPE public.tipo_movimento AS ENUM ('credito', 'debito');
+    CREATE TYPE public.status_taxa AS ENUM ('pendente', 'cobrada', 'isenta');
+
+    CREATE TABLE public.empresas (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      nome text NOT NULL
+    );
+
+    CREATE TABLE public.usuarios (
+      id uuid PRIMARY KEY,
+      empresa_id uuid REFERENCES public.empresas(id),
+      ativo boolean NOT NULL DEFAULT true,
+      capacidades text[] NOT NULL DEFAULT ARRAY[]::text[],
+      papeis text[] NOT NULL DEFAULT ARRAY[]::text[],
+      eh_plataforma boolean NOT NULL DEFAULT false
+    );
+
+    CREATE TABLE public.planos (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      nome text NOT NULL
+    );
+
+    CREATE TABLE public.assinaturas (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      empresa_id uuid NOT NULL REFERENCES public.empresas(id),
+      plano_id uuid NOT NULL REFERENCES public.planos(id),
+      status text NOT NULL DEFAULT 'pendente',
+      atualizado_em timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE public.faturas_plataforma (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      empresa_id uuid NOT NULL REFERENCES public.empresas(id),
+      assinatura_id uuid REFERENCES public.assinaturas(id),
+      plano_id uuid REFERENCES public.planos(id),
+      total numeric(12,2) NOT NULL,
+      status text NOT NULL DEFAULT 'pendente',
+      provedor text,
+      referencia_provedor text,
+      pago_em timestamptz,
+      atualizado_em timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE public.cobrancas (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      empresa_id uuid NOT NULL REFERENCES public.empresas(id),
+      descricao text NOT NULL DEFAULT '',
+      valor numeric(12,2) NOT NULL CHECK (valor > 0),
+      status public.status_cobranca NOT NULL DEFAULT 'aguardando_pagamento',
+      parceiro_cobranca_id text,
+      pago_em timestamptz,
+      criado_em timestamptz NOT NULL DEFAULT now(),
+      atualizado_em timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE public.fechamentos (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      empresa_id uuid NOT NULL REFERENCES public.empresas(id)
+    );
+
+    CREATE TABLE public.pagamentos (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      fechamento_id uuid NOT NULL REFERENCES public.fechamentos(id),
+      valor numeric(12,2) NOT NULL,
+      status public.status_pagamento NOT NULL DEFAULT 'pendente',
+      txid_parceiro text,
+      parceiro_transferencia_id text,
+      chave_idempotencia text NOT NULL DEFAULT gen_random_uuid()::text,
+      chave_pix_destino text,
+      executado_em timestamptz,
+      erro text,
+      criado_em timestamptz NOT NULL DEFAULT now(),
+      atualizado_em timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE public.fundings (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      empresa_id uuid NOT NULL REFERENCES public.empresas(id),
+      cobranca_id uuid REFERENCES public.cobrancas(id),
+      valor_total numeric(12,2) NOT NULL,
+      valor_disponivel numeric(12,2) NOT NULL DEFAULT 0,
+      status text NOT NULL DEFAULT 'pending',
+      referencia_parceiro text,
+      atualizado_em timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE public.taxas_plataforma (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      empresa_id uuid NOT NULL REFERENCES public.empresas(id),
+      cobranca_id uuid REFERENCES public.cobrancas(id),
+      valor numeric(12,2) NOT NULL DEFAULT 0,
+      status public.status_taxa NOT NULL DEFAULT 'pendente'
+    );
+
+    CREATE TABLE public.movimentos_saldo (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      empresa_id uuid NOT NULL REFERENCES public.empresas(id),
+      tipo public.tipo_movimento NOT NULL,
+      valor numeric(12,2) NOT NULL CHECK (valor > 0),
+      descricao text NOT NULL DEFAULT '',
+      cobranca_id uuid REFERENCES public.cobrancas(id),
+      pagamento_id uuid REFERENCES public.pagamentos(id),
+      taxa_id uuid REFERENCES public.taxas_plataforma(id),
+      criado_em timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE UNIQUE INDEX idx_movimentos_pagamento_debito
+      ON public.movimentos_saldo (pagamento_id) WHERE (tipo = 'debito');
+    CREATE UNIQUE INDEX idx_movimentos_pagamento_credito
+      ON public.movimentos_saldo (pagamento_id) WHERE (tipo = 'credito');
+
+    CREATE TABLE public.webhook_eventos (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      chave_idempotencia text UNIQUE NOT NULL,
+      evento text NOT NULL,
+      payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+      status text NOT NULL DEFAULT 'processando',
+      tentativas integer NOT NULL DEFAULT 1,
+      erro text,
+      atualizado_em timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE TABLE public.logs_auditoria (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      empresa_id uuid,
+      ator_id uuid,
+      ator_contexto text NOT NULL DEFAULT 'sistema',
+      acao text NOT NULL,
+      recurso_tipo text NOT NULL,
+      recurso_id text NOT NULL,
+      resultado text NOT NULL,
+      detalhes jsonb NOT NULL DEFAULT '{}'::jsonb,
+      criado_em timestamptz NOT NULL DEFAULT now()
+    );
+
+    -- Helpers de autorização equivalentes aos do projeto
+    CREATE OR REPLACE FUNCTION public.empresa_atual() RETURNS uuid
+    LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+      SELECT empresa_id FROM public.usuarios WHERE id = auth.uid() AND ativo = true;
+    $$;
+
+    CREATE OR REPLACE FUNCTION public.eh_equipe_plataforma() RETURNS boolean
+    LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+      SELECT COALESCE((SELECT eh_plataforma FROM public.usuarios WHERE id = auth.uid()), false);
+    $$;
+
+    CREATE OR REPLACE FUNCTION public.tem_papel_plataforma(_uid uuid, _papel text) RETURNS boolean
+    LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+      SELECT COALESCE((SELECT eh_plataforma AND _papel = ANY(papeis) FROM public.usuarios WHERE id = _uid), false);
+    $$;
+
+    CREATE OR REPLACE FUNCTION public.tem_capacidade(_uid uuid, _cap text) RETURNS boolean
+    LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+      SELECT COALESCE((SELECT _cap = ANY(capacidades) FROM public.usuarios WHERE id = _uid AND ativo = true), false);
+    $$;
+
+    CREATE OR REPLACE FUNCTION public.has_role(_uid uuid, _role text) RETURNS boolean
+    LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+      SELECT COALESCE((SELECT _role = ANY(papeis) FROM public.usuarios WHERE id = _uid AND ativo = true), false);
+    $$;
+
+    CREATE OR REPLACE FUNCTION public.empresa_do_fechamento(_fechamento_id uuid) RETURNS uuid
+    LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+      SELECT empresa_id FROM public.fechamentos WHERE id = _fechamento_id;
+    $$;
+
+    CREATE OR REPLACE FUNCTION public.empresa_do_pagamento(_pagamento_id uuid) RETURNS uuid
+    LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+      SELECT public.empresa_do_fechamento(p.fechamento_id) FROM public.pagamentos p WHERE p.id = _pagamento_id;
+    $$;
+
+    -- Simula estado anterior permissivo (pre-20261209150000) para provar que a migration corretiva limpa tudo!
+    ALTER TABLE public.movimentos_saldo ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.cobrancas ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.pagamentos ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.fundings ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.taxas_plataforma ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.faturas_plataforma ENABLE ROW LEVEL SECURITY;
+
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.movimentos_saldo TO authenticated;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.cobrancas TO authenticated;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.pagamentos TO authenticated;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.fundings TO authenticated;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.taxas_plataforma TO authenticated;
+    GRANT SELECT ON public.faturas_plataforma TO authenticated;
+
+    CREATE POLICY "movimentos_financeiro_escrita" ON public.movimentos_saldo FOR ALL TO authenticated
+      USING (empresa_id = public.empresa_atual() AND public.tem_capacidade(auth.uid(), 'financeiro.gerenciar'))
+      WITH CHECK (empresa_id = public.empresa_atual() AND public.tem_capacidade(auth.uid(), 'financeiro.gerenciar'));
+    CREATE POLICY "cobrancas_financeiro_escrita" ON public.cobrancas FOR ALL TO authenticated
+      USING (empresa_id = public.empresa_atual() AND public.tem_capacidade(auth.uid(), 'financeiro.gerenciar'))
+      WITH CHECK (empresa_id = public.empresa_atual() AND public.tem_capacidade(auth.uid(), 'financeiro.gerenciar'));
+    CREATE POLICY "pagamentos_financeiro_escrita" ON public.pagamentos FOR ALL TO authenticated
+      USING (public.empresa_do_fechamento(fechamento_id) = public.empresa_atual() AND public.tem_capacidade(auth.uid(), 'financeiro.gerenciar'))
+      WITH CHECK (public.empresa_do_fechamento(fechamento_id) = public.empresa_atual() AND public.tem_capacidade(auth.uid(), 'financeiro.gerenciar'));
+  `);
+
+  // 2. Executa as migrations reais do repositório diretamente do disco
+  const migrationsDir = path.resolve(process.cwd(), "supabase/migrations");
+  const migSaas = fs.readFileSync(
+    path.join(migrationsDir, "20261105130000_harden_saas_invoice_settlement.sql"),
+    "utf8",
+  );
+  const migAch = fs.readFileSync(
+    path.join(migrationsDir, "20261209120000_financial_hardening_ach01_ach11.sql"),
+    "utf8",
+  );
+  const migCorretiva = fs.readFileSync(
+    path.join(migrationsDir, "20261209150000_financial_rbac_reservations_and_reconciliation.sql"),
+    "utf8",
+  );
+
+  await db.exec(migSaas);
+  await db.exec(migAch);
+  await db.exec(migCorretiva);
+
+  return db;
+}
+
+interface RpcPayload {
+  ok?: boolean;
+  motivo?: string;
+  erro?: string;
+  acao?: string;
+  valor_credito_centavos?: number;
+  ja_paga?: boolean;
+  credito_verificado?: boolean;
+  debito_inserido?: boolean;
+  debito_verificado?: boolean;
+  status?: string;
+  reservas_liberadas?: number;
+  estornado?: boolean;
+}
+
+interface TestRow {
+  res: RpcPayload;
+  saldo?: string | number;
+  empresa_id?: string;
+  id?: string;
+  [key: string]: unknown;
+}
+
+function firstRow<T>(result: { rows: T[] }): T {
+  const row = result.rows[0];
+  if (row === undefined) {
+    throw new Error("Consulta retornou 0 linhas.");
+  }
+  return row;
+}
+
+async function execComoRole<T = TestRow>(
+  db: PGlite,
+  role: "anon" | "authenticated" | "service_role",
+  uid: string | null,
+  sql: string,
+  params: unknown[] = [],
+): Promise<{ rows: T[] }> {
+  return db.transaction(async (tx) => {
+    await tx.query(`SELECT set_config('request.jwt.claim.role', $1, true)`, [role]);
+    await tx.query(`SELECT set_config('request.jwt.claim.sub', $1, true)`, [uid ?? ""]);
+    await tx.exec(`SET LOCAL ROLE ${role}`);
+    return (await tx.query<T>(sql, params)) as { rows: T[] };
+  });
+}
+
+describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e Consolidação", () => {
+  let db: PGlite;
+
+  beforeAll(async () => {
+    db = await criarBancoPostgresReal();
+
+    const planoId = "70000000-0000-4000-8000-000000000001";
+    const assA = "71000000-0000-4000-8000-000000000001";
+    const assB = "72000000-0000-4000-8000-000000000001";
+    const fechA = "80000000-0000-4000-8000-000000000001";
+    const fechB = "80000000-0000-4000-8000-000000000002";
+
+    await db.exec(`
+      INSERT INTO public.empresas (id, nome) VALUES
+        ('${EMPRESA_A}', 'Agência Alfa'),
+        ('${EMPRESA_B}', 'Agência Beta');
+
+      INSERT INTO public.usuarios (id, empresa_id, ativo, capacidades, papeis, eh_plataforma) VALUES
+        ('${USER_FIN_A}', '${EMPRESA_A}', true, ARRAY['financeiro.gerenciar'], ARRAY['admin'], false),
+        ('${USER_OPS_A}', '${EMPRESA_A}', true, ARRAY['operacao.supervisionar'], ARRAY['operador'], false),
+        ('${USER_FIN_B}', '${EMPRESA_B}', true, ARRAY['financeiro.gerenciar'], ARRAY['admin'], false);
+
+      INSERT INTO public.planos (id, nome) VALUES ('${planoId}', 'Pro');
+      INSERT INTO public.assinaturas (id, empresa_id, plano_id, status) VALUES
+        ('${assA}', '${EMPRESA_A}', '${planoId}', 'pendente'),
+        ('${assB}', '${EMPRESA_B}', '${planoId}', 'pendente');
+
+      INSERT INTO public.faturas_plataforma (id, empresa_id, assinatura_id, plano_id, total, status, referencia_provedor) VALUES
+        ('${FATURA_A1}', '${EMPRESA_A}', '${assA}', '${planoId}', 499.00, 'pendente', 'pay_saas_a1'),
+        ('${FATURA_B1}', '${EMPRESA_B}', '${assB}', '${planoId}', 499.00, 'pendente', 'pay_saas_b1');
+
+      INSERT INTO public.cobrancas (id, empresa_id, descricao, valor, status, parceiro_cobranca_id) VALUES
+        ('${COBRANCA_A1}', '${EMPRESA_A}', 'Aporte Alfa', 100.00, 'aguardando_pagamento', 'pay_cob_a1'),
+        ('${COBRANCA_B1}', '${EMPRESA_B}', 'Aporte Beta', 200.00, 'aguardando_pagamento', 'pay_cob_b1');
+
+      INSERT INTO public.fundings (empresa_id, cobranca_id, valor_total, status) VALUES
+        ('${EMPRESA_A}', '${COBRANCA_A1}', 100.00, 'pending'),
+        ('${EMPRESA_B}', '${COBRANCA_B1}', 200.00, 'pending');
+
+      INSERT INTO public.fechamentos (id, empresa_id) VALUES
+        ('${fechA}', '${EMPRESA_A}'),
+        ('${fechB}', '${EMPRESA_B}');
+
+      INSERT INTO public.pagamentos (id, fechamento_id, valor, status) VALUES
+        ('${PAG_A1}', '${fechA}', 70.00, 'pendente'),
+        ('${PAG_A2}', '${fechA}', 70.00, 'pendente'),
+        ('${PAG_A3}', '${fechA}', 20.00, 'pendente'),
+        ('${PAG_A4}', '${fechA}', 10.00, 'pendente'),
+        ('${PAG_A5}', '${fechA}', 10.00, 'pendente'),
+        ('${PAG_B1}', '${fechB}', 50.00, 'pendente');
+    `);
+  });
+
+  it("Cenário 1: usuário anon é rejeitado em TODAS as RPCs financeiras", async () => {
+    const chamadas = [
+      `SELECT public.liquidar_cobranca_funding_asaas('pay_cob_a1', 100.00, '${COBRANCA_A1}')`,
+      `SELECT public.liquidar_fatura_plataforma_asaas('${FATURA_A1}', 'pay_saas_a1', 499.00)`,
+      `SELECT public.iniciar_processamento_pagamento_pix('${PAG_A1}')`,
+      `SELECT public.efetivar_pagamento_pix_db('${PAG_A1}', '${EMPRESA_A}', 'executado', 'tr_1', now(), null, 'k', 'd', 7000)`,
+      `SELECT public.reverter_transferencia_pagamento_pix('${PAG_A1}', 'estornado', 'm', 'd')`,
+      `SELECT public.marcar_pagamento_reconciliacao_pendente('${PAG_A1}', 'm', null)`,
+      `SELECT public.liberar_reserva_pagamento_pix('${PAG_A1}', 'falhou', 'm')`,
+      `SELECT public.adquirir_lease_webhook('k', 'EV', '{}'::jsonb, 300, 5, null)`,
+      `SELECT public.concluir_lease_webhook('k', gen_random_uuid(), 'processado', null)`,
+    ];
+
+    for (const sql of chamadas) {
+      await expect(execComoRole(db, "anon", null, sql)).rejects.toThrow(
+        /permission denied|negado/i,
+      );
+    }
+  });
+
+  it("Cenário 2: usuário authenticated sem capacidade financeira é rejeitado ao iniciar Pix", async () => {
+    await expect(
+      execComoRole(
+        db,
+        "authenticated",
+        USER_OPS_A,
+        `SELECT public.iniciar_processamento_pagamento_pix($1)`,
+        [PAG_A1],
+      ),
+    ).rejects.toThrow(/permissão de gestão financeira/i);
+  });
+
+  it("Cenário 3: usuário de outra empresa (Empresa B) é rejeitado ao tentar operar cobrança/pagamento da Empresa A", async () => {
+    await expect(
+      execComoRole(
+        db,
+        "authenticated",
+        USER_FIN_B,
+        `SELECT public.iniciar_processamento_pagamento_pix($1)`,
+        [PAG_A1],
+      ),
+    ).rejects.toThrow(/sem vínculo ativo|não possui vínculo ativo/i);
+
+    await expect(
+      execComoRole(
+        db,
+        "authenticated",
+        USER_FIN_B,
+        `SELECT public.liquidar_cobranca_funding_asaas('pay_cob_a1', 100.00, '${COBRANCA_A1}')`,
+      ),
+    ).rejects.toThrow(/permission denied/i);
+  });
+
+  it("Cenários 4 e 6: usuário financeiro (authenticated + admin) é rejeitado ao chamar RPCs de liquidação, estorno ou reconciliação diretamente", async () => {
+    const rpcsRestritas = [
+      `SELECT public.liquidar_cobranca_funding_asaas('pay_cob_a1', 100.00, '${COBRANCA_A1}')`,
+      `SELECT public.liquidar_fatura_plataforma_asaas('${FATURA_A1}', 'pay_saas_a1', 499.00)`,
+      `SELECT public.efetivar_pagamento_pix_db('${PAG_A1}', '${EMPRESA_A}', 'executado', 'tr_fake', now(), null, 'k', 'd', 7000)`,
+      `SELECT public.reverter_transferencia_pagamento_pix('${PAG_A1}', 'estornado', 'forjado', 'estorno forjado')`,
+      `SELECT public.marcar_pagamento_reconciliacao_pendente('${PAG_A1}', 'forjado', null)`,
+      `SELECT public.liberar_reserva_pagamento_pix('${PAG_A1}', 'pendente', 'forjado')`,
+      `SELECT public.adquirir_lease_webhook('k', 'PAYMENT_RECEIVED', '{}'::jsonb, 300, 5, null)`,
+    ];
+
+    for (const sql of rpcsRestritas) {
+      await expect(execComoRole(db, "authenticated", USER_FIN_A, sql)).rejects.toThrow(
+        /permission denied/i,
+      );
+    }
+  });
+
+  it("Cenário 5: INSERT, UPDATE e DELETE diretos nas 6 tabelas financeiras + reservas_saldo são rejeitados para authenticated", async () => {
+    const dmlsProibidos = [
+      `INSERT INTO public.movimentos_saldo (empresa_id, tipo, valor, descricao) VALUES ('${EMPRESA_A}', 'credito', 9999.00, 'credito forjado')`,
+      `UPDATE public.movimentos_saldo SET valor = 9999.00 WHERE empresa_id = '${EMPRESA_A}'`,
+      `DELETE FROM public.movimentos_saldo WHERE empresa_id = '${EMPRESA_A}'`,
+      `UPDATE public.cobrancas SET status = 'pago' WHERE id = '${COBRANCA_A1}'`,
+      `UPDATE public.pagamentos SET status = 'executado', txid_parceiro = 'tr_fake' WHERE id = '${PAG_A1}'`,
+      `UPDATE public.fundings SET status = 'available', valor_disponivel = 9999.00 WHERE empresa_id = '${EMPRESA_A}'`,
+      `INSERT INTO public.taxas_plataforma (empresa_id, valor, status) VALUES ('${EMPRESA_A}', 0, 'isenta')`,
+      `UPDATE public.faturas_plataforma SET status = 'pago' WHERE id = '${FATURA_A1}'`,
+      `INSERT INTO public.reservas_saldo (empresa_id, pagamento_id, valor, valor_centavos) VALUES ('${EMPRESA_A}', '${PAG_A1}', 10.00, 1000)`,
+    ];
+
+    for (const sql of dmlsProibidos) {
+      await expect(execComoRole(db, "authenticated", USER_FIN_A, sql)).rejects.toThrow(
+        /permission denied/i,
+      );
+    }
+  });
+
+  it("Cenários 9 e 19: service_role liquida cobrança com valor exato (rejeitando >2 casas ou divergência) e lease impede 20 webhooks duplicados", async () => {
+    // Rejeita >2 casas decimais
+    await expect(
+      execComoRole(
+        db,
+        "service_role",
+        null,
+        `SELECT public.liquidar_cobranca_funding_asaas('pay_cob_a1', 100.005, '${COBRANCA_A1}')`,
+      ),
+    ).rejects.toThrow(/mais de duas casas decimais/i);
+
+    // Rejeita valor divergente sem creditar
+    const div = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.liquidar_cobranca_funding_asaas('pay_cob_a1', 99.99, '${COBRANCA_A1}') AS res`,
+    );
+    expect(firstRow(div).res.ok).toBe(false);
+    expect(firstRow(div).res.motivo).toBe("valor_divergente");
+
+    // 20 aquisições concorrentes de lease para o mesmo evento
+    const leases = await Promise.all(
+      Array.from({ length: 20 }, () =>
+        execComoRole(
+          db,
+          "service_role",
+          null,
+          `SELECT public.adquirir_lease_webhook('asaas-evt:evt_20_dup', 'PAYMENT_RECEIVED', '{}'::jsonb, 300, 5, 'evt_20_dup') AS res`,
+        ),
+      ),
+    );
+    const processadores = leases.filter((r) => firstRow(r).res.acao === "processar");
+    const ignorados = leases.filter((r) => firstRow(r).res.acao === "em_processamento");
+    expect(processadores).toHaveLength(1);
+    expect(ignorados).toHaveLength(19);
+
+    // Liquidação legítima de R$ 100,00 para Empresa A
+    const liq = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.liquidar_cobranca_funding_asaas('pay_cob_a1', 100.00, '${COBRANCA_A1}') AS res`,
+    );
+    expect(firstRow(liq).res.ok).toBe(true);
+    expect(firstRow(liq).res.valor_credito_centavos).toBe(10000);
+
+    // Rechamada idempotente gera 0 créditos extras
+    const liq2 = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.liquidar_cobranca_funding_asaas('pay_cob_a1', 100.00, '${COBRANCA_A1}') AS res`,
+    );
+    expect(firstRow(liq2).res.ja_paga).toBe(true);
+    expect(firstRow(liq2).res.credito_verificado).toBe(true);
+
+    const movs = await db.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM public.movimentos_saldo WHERE cobranca_id = $1 AND tipo = 'credito'`,
+      [COBRANCA_A1],
+    );
+    expect(firstRow(movs).total).toBe(1);
+  });
+
+  it("Cenário 7: duas transferências distintas concorrentes (R$ 70 + R$ 70) com saldo R$ 100 aprovam SOMENTE 1 reserva", async () => {
+    const [r1, r2] = await Promise.all([
+      execComoRole(
+        db,
+        "authenticated",
+        USER_FIN_A,
+        `SELECT public.iniciar_processamento_pagamento_pix($1) AS res`,
+        [PAG_A1],
+      ),
+      execComoRole(
+        db,
+        "authenticated",
+        USER_FIN_A,
+        `SELECT public.iniciar_processamento_pagamento_pix($1) AS res`,
+        [PAG_A2],
+      ),
+    ]);
+
+    const aprovados = [firstRow(r1).res, firstRow(r2).res].filter((x) => x.ok === true);
+    const recusados = [firstRow(r1).res, firstRow(r2).res].filter((x) => x.ok === false);
+
+    expect(aprovados).toHaveLength(1);
+    expect(recusados).toHaveLength(1);
+    expect(recusados[0]?.motivo).toBe("saldo_insuficiente");
+
+    // Saldo disponível descontando a reserva ativa de R$ 70 deve ser R$ 30,00
+    const saldoDisp = await execComoRole(
+      db,
+      "authenticated",
+      USER_FIN_A,
+      `SELECT public.saldo_empresa($1)::numeric AS saldo`,
+      [EMPRESA_A],
+    );
+    expect(Number(firstRow(saldoDisp).saldo)).toBe(30);
+  });
+
+  it("Cenário 10 e 13: corrida webhook TRANSFER_DONE vs consolidação síncrona gera 1 único débito e rejeita valor divergente", async () => {
+    // Identifica qual dos dois (PAG_A1 ou PAG_A2) está em 'processando'
+    const emProc = await db.query<{ id: string }>(
+      `SELECT id FROM public.pagamentos WHERE id IN ($1, $2) AND status = 'processando'`,
+      [PAG_A1, PAG_A2],
+    );
+    const pagAtivoId = firstRow(emProc).id;
+
+    // Cenário 13: valor confirmado divergente (R$ 69,99 != R$ 70,00) é rejeitado
+    const divRes = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_pix_70', now(), null, 'ana@pix', 'Pix Ana', 6999) AS res`,
+      [pagAtivoId, EMPRESA_A],
+    );
+    expect(firstRow(divRes).res.ok).toBe(false);
+    expect(firstRow(divRes).res.motivo).toBe("valor_divergente");
+
+    // Webhook TRANSFER_DONE chega ANTES da consolidação síncrona
+    const webhookDone = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, NULL, 'executado', 'tr_pix_70', now(), null, null, 'Pix confirmado via Asaas', 7000) AS res`,
+      [pagAtivoId],
+    );
+    expect(firstRow(webhookDone).res.ok).toBe(true);
+    expect(firstRow(webhookDone).res.debito_inserido).toBe(true);
+
+    // Liquidação síncrona chega DEPOIS tentando gravar 'processando' — não regride nem duplica débito!
+    const syncDepois = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'processando', 'tr_pix_70', null, null, 'ana@pix', 'Pix Ana', 7000) AS res`,
+      [pagAtivoId, EMPRESA_A],
+    );
+    expect(firstRow(syncDepois).res.ok).toBe(true);
+    expect(firstRow(syncDepois).res.status).toBe("executado");
+    expect(firstRow(syncDepois).res.debito_verificado).toBe(true);
+    expect(firstRow(syncDepois).res.debito_inserido).toBe(false);
+
+    const debitos = await db.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM public.movimentos_saldo WHERE pagamento_id = $1 AND tipo = 'debito'`,
+      [pagAtivoId],
+    );
+    expect(firstRow(debitos).total).toBe(1);
+
+    const reserva = await db.query<{ status: string }>(
+      `SELECT status FROM public.reservas_saldo WHERE pagamento_id = $1`,
+      [pagAtivoId],
+    );
+    expect(firstRow(reserva).status).toBe("consolidada");
+  });
+
+  it("Cenários 11 e 16: reconciliacao_pendente mantém reserva ativa até liberação segura após ausência comprovada", async () => {
+    // Reserva R$ 20,00 (PAG_A3) — saldo disponível cai de 30 -> 10
+    const ini = await execComoRole(
+      db,
+      "authenticated",
+      USER_FIN_A,
+      `SELECT public.iniciar_processamento_pagamento_pix($1) AS res`,
+      [PAG_A3],
+    );
+    expect(firstRow(ini).res.ok).toBe(true);
+
+    // Timeout → reconciliacao_pendente mantém reserva ATIVA
+    const rec = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.marcar_pagamento_reconciliacao_pendente($1, 'Timeout Asaas', NULL) AS res`,
+      [PAG_A3],
+    );
+    expect(firstRow(rec).res.ok).toBe(true);
+
+    const saldoDuranteRec = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.saldo_empresa($1)::numeric AS saldo`,
+      [EMPRESA_A],
+    );
+    expect(Number(firstRow(saldoDuranteRec).saldo)).toBe(10);
+
+    // Bloqueia novo disparo enquanto em reconciliacao_pendente
+    const retryBloqueado = await execComoRole(
+      db,
+      "authenticated",
+      USER_FIN_A,
+      `SELECT public.iniciar_processamento_pagamento_pix($1) AS res`,
+      [PAG_A3],
+    );
+    expect(firstRow(retryBloqueado).res.ok).toBe(false);
+    expect(firstRow(retryBloqueado).res.erro).toMatch(/aguarda reconciliação/i);
+
+    // Após consulta paginada completa confirmar ausência → libera reserva com segurança
+    const lib = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.liberar_reserva_pagamento_pix($1, 'pendente', 'Ausência confirmada') AS res`,
+      [PAG_A3],
+    );
+    expect(firstRow(lib).res.ok).toBe(true);
+    expect(firstRow(lib).res.reservas_liberadas).toBe(1);
+
+    const saldoAposLib = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.saldo_empresa($1)::numeric AS saldo`,
+      [EMPRESA_A],
+    );
+    expect(Number(firstRow(saldoAposLib).saldo)).toBe(30);
+  });
+
+  it("Cenário 17 e 18: estorno gera crédito único e triggers bloqueiam regressão de estados terminais", async () => {
+    // Reserva e consolida PAG_A4 (R$ 10,00)
+    await execComoRole(
+      db,
+      "authenticated",
+      USER_FIN_A,
+      `SELECT public.iniciar_processamento_pagamento_pix($1)`,
+      [PAG_A4],
+    );
+    await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_pix_10', now(), null, 'k', 'Pix 10', 1000)`,
+      [PAG_A4, EMPRESA_A],
+    );
+
+    // Trigger bloqueia regressão de executado -> pendente ou falhou
+    await expect(
+      db.query(`UPDATE public.pagamentos SET status = 'falhou' WHERE id = $1`, [PAG_A4]),
+    ).rejects.toThrow(/Transição inválida/i);
+
+    // Trigger bloqueia regressão de cobrança paga -> vencido (PAYMENT_OVERDUE atrasado)
+    await expect(
+      db.query(`UPDATE public.cobrancas SET status = 'vencido' WHERE id = $1`, [COBRANCA_A1]),
+    ).rejects.toThrow(/Transição inválida de cobrança já paga/i);
+
+    // Estorno via service_role gera exatamente 1 crédito de devolução (mesmo chamado 2x)
+    const est1 = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.reverter_transferencia_pagamento_pix($1, 'estornado', 'Conta encerrada', 'Estorno Pix') AS res`,
+      [PAG_A4],
+    );
+    expect(firstRow(est1).res.ok).toBe(true);
+    expect(firstRow(est1).res.estornado).toBe(true);
+
+    const est2 = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.reverter_transferencia_pagamento_pix($1, 'estornado', 'Conta encerrada', 'Estorno Pix') AS res`,
+      [PAG_A4],
+    );
+    expect(firstRow(est2).res.ok).toBe(true);
+    expect(firstRow(est2).res.estornado).toBe(false);
+
+    const creditosEstorno = await db.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM public.movimentos_saldo WHERE pagamento_id = $1 AND tipo = 'credito'`,
+      [PAG_A4],
+    );
+    expect(firstRow(creditosEstorno).total).toBe(1);
+
+    // Trigger bloqueia saída de estornado -> executado
+    await expect(
+      db.query(`UPDATE public.pagamentos SET status = 'executado' WHERE id = $1`, [PAG_A4]),
+    ).rejects.toThrow(/Transição inválida de pagamento estornado/i);
+  });
+
+  it("Cenário 8: 20 requisições simultâneas para o mesmo pagamento aprovam exatamente 1 trava/reserva", async () => {
+    const resultados = await Promise.all(
+      Array.from({ length: 20 }, () =>
+        execComoRole(
+          db,
+          "authenticated",
+          USER_FIN_A,
+          `SELECT public.iniciar_processamento_pagamento_pix($1) AS res`,
+          [PAG_A5],
+        ),
+      ),
+    );
+    const aprovados = resultados.filter((r) => firstRow(r).res.ok === true);
+    expect(aprovados).toHaveLength(1);
+
+    const reservas = await db.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM public.reservas_saldo WHERE pagamento_id = $1 AND status = 'ativa'`,
+      [PAG_A5],
+    );
+    expect(firstRow(reservas).total).toBe(1);
+  });
+
+  it("Cenário 20: isolamento RLS estrito entre duas empresas reais (Empresa A vs Empresa B)", async () => {
+    // Liquida cobrança da Empresa B via service_role para ela também ter dados em movimentos_saldo
+    await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.liquidar_cobranca_funding_asaas('pay_cob_b1', 200.00, '${COBRANCA_B1}')`,
+    );
+
+    const tabelas = [
+      { nome: "movimentos_saldo", col: "empresa_id" },
+      { nome: "cobrancas", col: "empresa_id" },
+      { nome: "fundings", col: "empresa_id" },
+      { nome: "faturas_plataforma", col: "empresa_id" },
+      { nome: "reservas_saldo", col: "empresa_id" },
+    ];
+
+    for (const t of tabelas) {
+      const resA = await execComoRole(
+        db,
+        "authenticated",
+        USER_FIN_A,
+        `SELECT ${t.col} FROM public.${t.nome}`,
+      );
+      expect(resA.rows.every((r) => r[t.col] === EMPRESA_A)).toBe(true);
+
+      const resB = await execComoRole(
+        db,
+        "authenticated",
+        USER_FIN_B,
+        `SELECT ${t.col} FROM public.${t.nome}`,
+      );
+      expect(resB.rows.every((r) => r[t.col] === EMPRESA_B)).toBe(true);
+    }
+
+    // Empresa A não consegue ver pagamentos da Empresa B
+    const pagsA = await execComoRole(
+      db,
+      "authenticated",
+      USER_FIN_A,
+      `SELECT id FROM public.pagamentos WHERE id = $1`,
+      [PAG_B1],
+    );
+    expect(pagsA.rows).toHaveLength(0);
+
+    // Empresa A consultando saldo_empresa(EMPRESA_B) recebe 0 (sem vazamento cross-tenant)
+    const vazamentoSaldo = await execComoRole(
+      db,
+      "authenticated",
+      USER_FIN_A,
+      `SELECT public.saldo_empresa($1)::numeric AS saldo`,
+      [EMPRESA_B],
+    );
+    expect(Number(firstRow(vazamentoSaldo).saldo)).toBe(0);
+  });
+
+  it("Etapa 6: diagnóstico de duplicidades históricas registra inconsistências sem apagar registros", async () => {
+    // Banco limpo separado simulando duplicidade histórica ANTES da migration corretiva
+    const dbHist = new PGlite();
+    await dbHist.exec(`
+      CREATE ROLE anon NOLOGIN;
+      CREATE ROLE authenticated NOLOGIN;
+      CREATE ROLE service_role NOLOGIN BYPASSRLS;
+      CREATE SCHEMA IF NOT EXISTS auth;
+      CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT NULL::uuid; $$;
+      CREATE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $$ SELECT 'service_role'::text; $$;
+      CREATE TYPE public.status_pagamento AS ENUM ('pendente','agendado','executado','falhou','processando','aguardando_aprovacao','estornado','reconciliacao_pendente');
+      CREATE TYPE public.status_cobranca AS ENUM ('rascunho','aguardando_pagamento','pago','vencido','cancelado');
+      CREATE TYPE public.tipo_movimento AS ENUM ('credito','debito');
+      CREATE TYPE public.status_taxa AS ENUM ('pendente','cobrada','isenta');
+      CREATE TABLE public.empresas (id uuid PRIMARY KEY);
+      CREATE TABLE public.usuarios (id uuid PRIMARY KEY, empresa_id uuid, ativo boolean DEFAULT true);
+      CREATE TABLE public.faturas_plataforma (id uuid PRIMARY KEY, empresa_id uuid, total numeric(12,2), status text);
+      CREATE TABLE public.cobrancas (id uuid PRIMARY KEY, empresa_id uuid, descricao text, valor numeric(12,2), status public.status_cobranca, parceiro_cobranca_id text, pago_em timestamptz);
+      CREATE TABLE public.fechamentos (id uuid PRIMARY KEY, empresa_id uuid);
+      CREATE TABLE public.pagamentos (id uuid PRIMARY KEY, fechamento_id uuid, valor numeric(12,2), status public.status_pagamento, txid_parceiro text, parceiro_transferencia_id text, chave_idempotencia text, chave_pix_destino text, executado_em timestamptz, erro text, atualizado_em timestamptz);
+      CREATE TABLE public.fundings (id uuid PRIMARY KEY, empresa_id uuid, cobranca_id uuid, valor_total numeric(12,2), valor_disponivel numeric(12,2), status text, referencia_parceiro text);
+      CREATE TABLE public.taxas_plataforma (id uuid PRIMARY KEY, empresa_id uuid, cobranca_id uuid, valor numeric(12,2), status public.status_taxa);
+      CREATE TABLE public.movimentos_saldo (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), empresa_id uuid, tipo public.tipo_movimento, valor numeric(12,2), descricao text, cobranca_id uuid, pagamento_id uuid, taxa_id uuid, criado_em timestamptz DEFAULT now());
+      CREATE TABLE public.webhook_eventos (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), chave_idempotencia text UNIQUE, evento text, payload jsonb, status text, tentativas int, lease_token uuid, lease_expira_em timestamptz, evento_provedor_id text, erro text, atualizado_em timestamptz);
+      CREATE TABLE public.logs_auditoria (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), empresa_id uuid, ator_id uuid, ator_contexto text, acao text, recurso_tipo text, recurso_id text, resultado text, detalhes jsonb);
+      CREATE FUNCTION public.empresa_atual() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT NULL::uuid; $$;
+      CREATE FUNCTION public.eh_equipe_plataforma() RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT false; $$;
+      CREATE FUNCTION public.tem_papel_plataforma(uuid, text) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT false; $$;
+      CREATE FUNCTION public.tem_capacidade(uuid, text) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT false; $$;
+      CREATE FUNCTION public.has_role(uuid, text) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT false; $$;
+      CREATE FUNCTION public.empresa_do_fechamento(uuid) RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT NULL::uuid; $$;
+      CREATE FUNCTION public.empresa_do_pagamento(uuid) RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT NULL::uuid; $$;
+      CREATE FUNCTION public.adquirir_lease_webhook(text,text,jsonb,integer,integer,text) RETURNS jsonb LANGUAGE sql AS $$ SELECT '{}'::jsonb; $$;
+      CREATE FUNCTION public.concluir_lease_webhook(text,uuid,text,text) RETURNS jsonb LANGUAGE sql AS $$ SELECT '{}'::jsonb; $$;
+      CREATE FUNCTION public.liquidar_fatura_plataforma_asaas(uuid,text,numeric) RETURNS jsonb LANGUAGE sql AS $$ SELECT '{}'::jsonb; $$;
+
+      -- Insere duplicidade histórica real em movimentos_saldo (2 créditos para mesma cobrança)
+      INSERT INTO public.empresas VALUES ('${EMPRESA_A}');
+      INSERT INTO public.cobrancas VALUES ('${COBRANCA_A1}', '${EMPRESA_A}', 'Dup', 50.00, 'pago', 'pay_dup', now());
+      INSERT INTO public.movimentos_saldo (empresa_id, tipo, valor, descricao, cobranca_id) VALUES
+        ('${EMPRESA_A}', 'credito', 50.00, 'Credito 1', '${COBRANCA_A1}'),
+        ('${EMPRESA_A}', 'credito', 50.00, 'Credito 2 dup', '${COBRANCA_A1}');
+    `);
+
+    const migCorretiva = fs.readFileSync(
+      path.resolve(
+        process.cwd(),
+        "supabase/migrations/20261209150000_financial_rbac_reservations_and_reconciliation.sql",
+      ),
+      "utf8",
+    );
+    await dbHist.exec(migCorretiva);
+
+    // Nenhum registro histórico foi apagado!
+    const movs = await dbHist.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM public.movimentos_saldo WHERE cobranca_id = $1`,
+      [COBRANCA_A1],
+    );
+    expect(firstRow(movs).total).toBe(2);
+
+    // Inconsistência foi registrada na tabela de auditoria
+    const inc = await dbHist.query<{
+      tipo_inconsistencia: string;
+      quantidade_registros: number;
+    }>(
+      `SELECT tipo_inconsistencia, quantidade_registros FROM public.auditoria_inconsistencias_financeiras WHERE recurso_id = $1`,
+      [COBRANCA_A1],
+    );
+    expect(inc.rows).toHaveLength(1);
+    expect(firstRow(inc).tipo_inconsistencia).toBe("credito_duplicado_cobranca");
+    expect(firstRow(inc).quantidade_registros).toBe(2);
+  });
+});

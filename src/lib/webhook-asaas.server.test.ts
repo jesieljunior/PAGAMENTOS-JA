@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { describe, expect, it, vi } from "vitest";
 
+import type { TransferenciaAsaas } from "./asaas.server.ts";
 import {
   processarWebhookAsaasRequest,
   validarTokenWebhookAsaas,
@@ -120,7 +121,7 @@ function criarMockSupabaseAdmin(config: MockDbConfig = {}) {
   return { supabaseAdmin: { rpc, from }, rpcCalls, tableCalls };
 }
 
-describe("Webhook Asaas endurecido (ACH-01..ACH-10)", () => {
+describe("Webhook Asaas endurecido (ACH-01..ACH-10 e Etapa 4)", () => {
   describe("ACH-06: Autenticação timing-safe e separação de credenciais", () => {
     it("rejeita token ausente, vazio, divergente ou igual à ASAAS_API_KEY", () => {
       expect(validarTokenWebhookAsaas(null, VALID_TOKEN, API_KEY)).toBe(false);
@@ -137,6 +138,7 @@ describe("Webhook Asaas endurecido (ACH-01..ACH-10)", () => {
         {
           supabaseAdmin,
           obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn(),
           webhookToken: VALID_TOKEN,
           asaasApiKey: API_KEY,
         },
@@ -162,7 +164,13 @@ describe("Webhook Asaas endurecido (ACH-01..ACH-10)", () => {
             event: "PAYMENT_RECEIVED",
             payment: { id: "pay_1", value: 1000 },
           }),
-          { supabaseAdmin, obterCobrancaAsaas, webhookToken: VALID_TOKEN, asaasApiKey: API_KEY },
+          {
+            supabaseAdmin,
+            obterCobrancaAsaas,
+            obterTransferenciaAsaas: vi.fn(),
+            webhookToken: VALID_TOKEN,
+            asaasApiKey: API_KEY,
+          },
         );
 
         expect(res.status).toBe(200);
@@ -182,6 +190,7 @@ describe("Webhook Asaas endurecido (ACH-01..ACH-10)", () => {
         {
           supabaseAdmin: mockLimite.supabaseAdmin,
           obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn(),
           webhookToken: VALID_TOKEN,
           asaasApiKey: API_KEY,
         },
@@ -201,6 +210,7 @@ describe("Webhook Asaas endurecido (ACH-01..ACH-10)", () => {
         {
           supabaseAdmin: mockLeasePerdido.supabaseAdmin,
           obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn(),
           webhookToken: VALID_TOKEN,
           asaasApiKey: API_KEY,
         },
@@ -218,7 +228,7 @@ describe("Webhook Asaas endurecido (ACH-01..ACH-10)", () => {
       referencia_provedor: "pay_saas_001",
     };
 
-    it("falha fechada (500) se a API oficial do Asaas estiver indisponível — nunca liquida apenas pelo payload", async () => {
+    it("falha fechada (500) se a API oficial do Asaas estiver indisponível", async () => {
       const { supabaseAdmin, rpcCalls, tableCalls } = criarMockSupabaseAdmin({
         faturaById: faturaAberta,
       });
@@ -232,6 +242,7 @@ describe("Webhook Asaas endurecido (ACH-01..ACH-10)", () => {
         {
           supabaseAdmin,
           obterCobrancaAsaas: vi.fn().mockRejectedValue(new Error("Asaas timeout 504")),
+          obterTransferenciaAsaas: vi.fn(),
           webhookToken: VALID_TOKEN,
           asaasApiKey: API_KEY,
         },
@@ -272,13 +283,13 @@ describe("Webhook Asaas endurecido (ACH-01..ACH-10)", () => {
             value: 499,
             externalReference: "fat_001",
           } satisfies CobrancaOficialAsaas),
+          obterTransferenciaAsaas: vi.fn(),
           webhookToken: VALID_TOKEN,
           asaasApiKey: API_KEY,
         },
       );
 
       expect(res.status).toBe(500);
-      // Zero updates manuais em faturas_plataforma ou assinaturas
       expect(tableCalls.some((t) => t.op === "update")).toBe(false);
     });
 
@@ -307,6 +318,7 @@ describe("Webhook Asaas endurecido (ACH-01..ACH-10)", () => {
             value: 1,
             externalReference: "fat_001",
           }),
+          obterTransferenciaAsaas: vi.fn(),
           webhookToken: VALID_TOKEN,
           asaasApiKey: API_KEY,
         },
@@ -350,10 +362,15 @@ describe("Webhook Asaas endurecido (ACH-01..ACH-10)", () => {
         criarRequestWebhook({
           id: "evt_funding_ok",
           event: "PAYMENT_RECEIVED",
-          // Valor adulterado no webhook deve ser ignorado em favor da API oficial
           payment: { id: "pay_fund_001", value: 999999 },
         }),
-        { supabaseAdmin, obterCobrancaAsaas, webhookToken: VALID_TOKEN, asaasApiKey: API_KEY },
+        {
+          supabaseAdmin,
+          obterCobrancaAsaas,
+          obterTransferenciaAsaas: vi.fn(),
+          webhookToken: VALID_TOKEN,
+          asaasApiKey: API_KEY,
+        },
       );
 
       expect(res.status).toBe(200);
@@ -365,12 +382,10 @@ describe("Webhook Asaas endurecido (ACH-01..ACH-10)", () => {
         _valor_confirmado: 2500,
         _referencia_externa: "cob_001",
       });
-
-      // Nenhum insert direto em movimentos_saldo fora da RPC
       expect(tableCalls.some((t) => t.table === "movimentos_saldo")).toBe(false);
     });
 
-    it("não liquida cobrança de funding quando API oficial retorna status PENDING (spoofed webhook)", async () => {
+    it("não liquida cobrança de funding quando API oficial retorna status PENDING", async () => {
       const { supabaseAdmin, rpcCalls } = criarMockSupabaseAdmin({
         cobrancaByParceiroId: { id: "cob_002", status: "pendente" },
       });
@@ -388,6 +403,7 @@ describe("Webhook Asaas endurecido (ACH-01..ACH-10)", () => {
             status: "PENDING",
             value: 500,
           }),
+          obterTransferenciaAsaas: vi.fn(),
           webhookToken: VALID_TOKEN,
           asaasApiKey: API_KEY,
         },
@@ -398,7 +414,85 @@ describe("Webhook Asaas endurecido (ACH-01..ACH-10)", () => {
     });
   });
 
-  describe("ACH-05 & ACH-10: Proteção contra eventos fora de ordem e falhas de persistência", () => {
+  describe("Etapa 4, ACH-05 & ACH-10: Consolidação unificada de TRANSFER_DONE, eventos fora de ordem e falhas", () => {
+    it("TRANSFER_DONE confirma transferência na API oficial do Asaas e chama efetivar_pagamento_pix_db (nunca UPDATE direto)", async () => {
+      const { supabaseAdmin, rpcCalls, tableCalls } = criarMockSupabaseAdmin({
+        rpcHandlers: {
+          efetivar_pagamento_pix_db: () => ({
+            data: { ok: true, status: "executado", debito_verificado: true },
+            error: null,
+          }),
+        },
+      });
+
+      const obterTransferenciaAsaas = vi.fn().mockResolvedValue({
+        id: "tr_oficial_99",
+        status: "DONE",
+        value: 350.25,
+        externalReference: "pag_002",
+      } satisfies TransferenciaAsaas);
+
+      const res = await processarWebhookAsaasRequest(
+        criarRequestWebhook({
+          id: "evt_done_unificado",
+          event: "TRANSFER_DONE",
+          transfer: { id: "tr_oficial_99", externalReference: "pag_002" },
+        }),
+        {
+          supabaseAdmin,
+          obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas,
+          webhookToken: VALID_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+
+      expect(res.status).toBe(200);
+      expect(obterTransferenciaAsaas).toHaveBeenCalledWith("tr_oficial_99");
+      const chamadaCons = rpcCalls.find((c) => c.fn === "efetivar_pagamento_pix_db");
+      expect(chamadaCons?.args).toMatchObject({
+        _pagamento_id: "pag_002",
+        _status_final: "executado",
+        _txid: "tr_oficial_99",
+        _valor_confirmado_centavos: 35025,
+      });
+      // Nunca altera pagamentos diretamente fora da RPC transacional unificada
+      expect(tableCalls.some((t) => t.table === "pagamentos" && t.op === "update")).toBe(false);
+    });
+
+    it("TRANSFER_DONE propaga erro 500 se efetivar_pagamento_pix_db falhar (ACH-10)", async () => {
+      const { supabaseAdmin } = criarMockSupabaseAdmin({
+        rpcHandlers: {
+          efetivar_pagamento_pix_db: () => ({
+            data: null,
+            error: { message: "db connection reset" },
+          }),
+        },
+      });
+
+      const res = await processarWebhookAsaasRequest(
+        criarRequestWebhook({
+          id: "evt_done_err",
+          event: "TRANSFER_DONE",
+          transfer: { id: "tr_2", externalReference: "pag_002" },
+        }),
+        {
+          supabaseAdmin,
+          obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+            id: "tr_2",
+            status: "DONE",
+            value: 100,
+            externalReference: "pag_002",
+          }),
+          webhookToken: VALID_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+
+      expect(res.status).toBe(500);
+    });
+
     it("PAYMENT_OVERDUE aplica guarda contra sobrescrita de cobranças e faturas já pagas/canceladas", async () => {
       const { supabaseAdmin, tableCalls } = criarMockSupabaseAdmin();
 
@@ -411,6 +505,7 @@ describe("Webhook Asaas endurecido (ACH-01..ACH-10)", () => {
         {
           supabaseAdmin,
           obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn(),
           webhookToken: VALID_TOKEN,
           asaasApiKey: API_KEY,
         },
@@ -433,7 +528,7 @@ describe("Webhook Asaas endurecido (ACH-01..ACH-10)", () => {
       });
     });
 
-    it("TRANSFER_REVERSED usa exclusivamente RPC transacional e propaga erro 500 sem fallback se falhar", async () => {
+    it("TRANSFER_REVERSED valida no Asaas e usa exclusivamente RPC transacional propagando erro 500 se falhar", async () => {
       const { supabaseAdmin, rpcCalls, tableCalls } = criarMockSupabaseAdmin({
         rpcHandlers: {
           reverter_transferencia_pagamento_pix: () => ({
@@ -452,6 +547,12 @@ describe("Webhook Asaas endurecido (ACH-01..ACH-10)", () => {
         {
           supabaseAdmin,
           obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+            id: "tr_1",
+            status: "REVERSED",
+            externalReference: "pag_001",
+            failReason: "Chave encerrada",
+          }),
           webhookToken: VALID_TOKEN,
           asaasApiKey: API_KEY,
         },
@@ -461,28 +562,6 @@ describe("Webhook Asaas endurecido (ACH-01..ACH-10)", () => {
       expect(rpcCalls.some((c) => c.fn === "reverter_transferencia_pagamento_pix")).toBe(true);
       expect(tableCalls.some((t) => t.table === "movimentos_saldo")).toBe(false);
       expect(tableCalls.some((t) => t.table === "pagamentos" && t.op === "update")).toBe(false);
-    });
-
-    it("propaga erro 500 quando update de TRANSFER_DONE retorna erro de banco (ACH-10)", async () => {
-      const { supabaseAdmin } = criarMockSupabaseAdmin({
-        updateErrors: { pagamentos: { message: "db connection reset" } },
-      });
-
-      const res = await processarWebhookAsaasRequest(
-        criarRequestWebhook({
-          id: "evt_done_err",
-          event: "TRANSFER_DONE",
-          transfer: { id: "tr_2", externalReference: "pag_002" },
-        }),
-        {
-          supabaseAdmin,
-          obterCobrancaAsaas: vi.fn(),
-          webhookToken: VALID_TOKEN,
-          asaasApiKey: API_KEY,
-        },
-      );
-
-      expect(res.status).toBe(500);
     });
   });
 });

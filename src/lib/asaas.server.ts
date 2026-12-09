@@ -7,9 +7,13 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { centavosParaReais, parseParaCentavos } from "@/lib/moeda";
+
 export type AmbienteAsaas = "sandbox" | "producao";
 
 const ASAAS_TIMEOUT_MS = 25_000;
+const MAX_PAGINAS_TRANSFERENCIAS = 20;
+const LIMITE_POR_PAGINA_TRANSFERENCIAS = 100;
 
 function carregarEnvLocal(): void {
   if (process.env["ASAAS_API_KEY"]) return;
@@ -221,6 +225,10 @@ export async function criarCobrancaAsaas(dados: {
   referenciaExterna: string;
   split?: { walletId: string; percentualValue?: number; fixedValue?: number }[];
 }): Promise<CobrancaAsaas> {
+  const valorCentavos = parseParaCentavos(dados.valor);
+  if (valorCentavos < 1) {
+    throw new AsaasError("Valor da cobrança deve ser maior ou igual a R$ 0,01.", 400);
+  }
   // "cartao" vai como UNDEFINED para a fatura do Asaas aceitar crédito e débito.
   const billingType =
     dados.forma === "pix" ? "PIX" : dados.forma === "boleto" ? "BOLETO" : "UNDEFINED";
@@ -230,7 +238,7 @@ export async function criarCobrancaAsaas(dados: {
     body: {
       customer: dados.clienteAsaasId,
       billingType,
-      value: dados.valor,
+      value: centavosParaReais(valorCentavos),
       dueDate: dados.vencimento,
       description: dados.descricao,
       externalReference: dados.referenciaExterna,
@@ -244,7 +252,7 @@ export async function obterPixQrCode(
 ): Promise<{ payload: string | null; imagem: string | null }> {
   try {
     const r = await chamar<{ payload?: string; encodedImage?: string }>(
-      `/payments/${cobrancaId}/pixQrCode`,
+      `/payments/${encodeURIComponent(cobrancaId)}/pixQrCode`,
     );
     return { payload: r.payload ?? null, imagem: r.encodedImage ?? null };
   } catch {
@@ -325,9 +333,49 @@ export type TransferenciaAsaas = {
   id: string;
   status: string;
   value?: number;
-  externalReference?: string;
-  failReason?: string;
+  externalReference?: string | null;
+  failReason?: string | null;
+  dateCreated?: string | null;
+  operationType?: string | null;
+  pixAddressKey?: string | null;
+  bankAccount?: {
+    pixAddressKey?: string | null;
+    ownerName?: string | null;
+    cpfCnpj?: string | null;
+  } | null;
 };
+
+export type PaginaTransferenciasAsaas = {
+  data: TransferenciaAsaas[];
+  hasMore: boolean;
+  totalCount?: number;
+  limit?: number;
+  offset?: number;
+};
+
+export type ResultadoBuscaTransferenciaAsaas =
+  | {
+      status: "encontrada";
+      transferencia: TransferenciaAsaas;
+      valorCentavos: number;
+      consultaCompleta: true;
+    }
+  | {
+      status: "inexistente";
+      consultaCompleta: true;
+      paginasVerificadas: number;
+    }
+  | {
+      status: "ambigua";
+      motivo: string;
+      candidatas: TransferenciaAsaas[];
+      consultaCompleta: boolean;
+    }
+  | {
+      status: "incompleta";
+      motivo: string;
+      consultaCompleta: false;
+    };
 
 export async function obterTransferenciaAsaas(
   transferenciaId: string,
@@ -335,33 +383,328 @@ export async function obterTransferenciaAsaas(
   return chamar<TransferenciaAsaas>(`/transfers/${encodeURIComponent(transferenciaId)}`);
 }
 
-export async function buscarTransferenciasPorReferencia(
-  referenciaExterna: string,
-): Promise<TransferenciaAsaas[]> {
-  const res = await chamar<{ data?: TransferenciaAsaas[] }>(
-    `/transfers?externalReference=${encodeURIComponent(referenciaExterna)}&limit=10`,
-  );
-  return Array.isArray(res.data) ? res.data : [];
+/**
+ * Listagem paginada oficial do Asaas (`GET /v3/transfers`), respeitando offset/limit/hasMore
+ * e filtros documentados (`dateCreated[ge]`, `type`).
+ */
+export async function listarTransferenciasAsaasPaginado(opcoes?: {
+  offset?: number;
+  limit?: number;
+  dateCreatedGe?: string;
+  type?: string;
+}): Promise<PaginaTransferenciasAsaas> {
+  const params = new URLSearchParams();
+  params.set("limit", String(opcoes?.limit ?? LIMITE_POR_PAGINA_TRANSFERENCIAS));
+  params.set("offset", String(opcoes?.offset ?? 0));
+  if (opcoes?.dateCreatedGe) {
+    params.set("dateCreated[ge]", opcoes.dateCreatedGe);
+  }
+  if (opcoes?.type) {
+    params.set("type", opcoes.type);
+  }
+
+  const res = await chamar<Partial<PaginaTransferenciasAsaas>>(`/transfers?${params.toString()}`);
+  if (!Array.isArray(res.data)) {
+    throw new AsaasError("Resposta inválida da listagem paginada de transferências do Asaas.", 502);
+  }
+
+  const resultado: PaginaTransferenciasAsaas = {
+    data: res.data,
+    hasMore: Boolean(res.hasMore),
+  };
+  if (typeof res.totalCount === "number") resultado.totalCount = res.totalCount;
+  if (typeof res.limit === "number") resultado.limit = res.limit;
+  if (typeof res.offset === "number") resultado.offset = res.offset;
+  return resultado;
 }
 
+function extrairChavePixTransferencia(t: TransferenciaAsaas): string | null {
+  const bruta = t.pixAddressKey ?? t.bankAccount?.pixAddressKey ?? null;
+  if (!bruta || !bruta.trim()) return null;
+  return normalizarChavePix(bruta).chave;
+}
+
+/**
+ * Valida correspondência estrita de uma transferência do Asaas com o pagamento esperado:
+ * - externalReference exatamente igual ao pagamentoId
+ * - valor exato em centavos inteiros
+ * - destinatário Pix compatível quando retornado pelo Asaas
+ */
+export function validarCorrespondenciaTransferencia(
+  transferencia: TransferenciaAsaas,
+  esperado: {
+    pagamentoId: string;
+    valorEsperadoCentavos: number;
+    chavePixEsperada?: string | null;
+  },
+): { ok: true; valorCentavos: number } | { ok: false; motivo: string } {
+  const refRecebida = (transferencia.externalReference ?? "").trim();
+  if (!refRecebida || refRecebida !== esperado.pagamentoId) {
+    return {
+      ok: false,
+      motivo: `Referência externa divergente (${refRecebida || "ausente"} !== ${esperado.pagamentoId}).`,
+    };
+  }
+
+  if (typeof transferencia.value !== "number" || !Number.isFinite(transferencia.value)) {
+    return { ok: false, motivo: "Transferência sem valor numérico confirmado no Asaas." };
+  }
+
+  let valorCentavos: number;
+  try {
+    valorCentavos = parseParaCentavos(transferencia.value);
+  } catch {
+    return { ok: false, motivo: "Valor da transferência no Asaas possui precisão inválida." };
+  }
+
+  if (valorCentavos !== esperado.valorEsperadoCentavos) {
+    return {
+      ok: false,
+      motivo: `Valor da transferência no Asaas (${centavosParaReais(valorCentavos).toFixed(2)}) diverge do pagamento (${centavosParaReais(esperado.valorEsperadoCentavos).toFixed(2)}).`,
+    };
+  }
+
+  if (esperado.chavePixEsperada) {
+    const chaveRetornada = extrairChavePixTransferencia(transferencia);
+    if (chaveRetornada) {
+      const chaveEsperadaNorm = normalizarChavePix(esperado.chavePixEsperada).chave;
+      if (chaveRetornada !== chaveEsperadaNorm) {
+        return {
+          ok: false,
+          motivo: "Destinatário Pix da transferência no Asaas diverge da chave do colaborador.",
+        };
+      }
+    }
+  }
+
+  return { ok: true, valorCentavos };
+}
+
+function calcularDataInicialBusca(criadoEm?: string | null): string | undefined {
+  if (!criadoEm) return undefined;
+  const dt = new Date(criadoEm);
+  if (Number.isNaN(dt.getTime())) return undefined;
+  // Janela com 1 dia de folga antes da criação do pagamento para evitar desvios de fuso horário
+  dt.setUTCDate(dt.getUTCDate() - 1);
+  return dt.toISOString().slice(0, 10);
+}
+
+/**
+ * Estratégia segura de reconciliação de transferências no Asaas (Etapa 2):
+ * 1. Se `transferenciaId` já foi persistido, consulta individualmente `GET /v3/transfers/{id}`.
+ * 2. Sem `transferenciaId`, executa varredura completa e paginada em `GET /v3/transfers`
+ *    filtrando localmente por `externalReference === pagamentoId`, valor exato em centavos e destinatário.
+ * 3. Jamais retorna `inexistente` se a consulta for incompleta, falhar ou houver ambiguidade.
+ */
+export async function buscarTransferenciaConfirmadaNoAsaas(
+  parametros: {
+    pagamentoId: string;
+    valorEsperadoCentavos: number;
+    chavePixEsperada?: string | null;
+    transferenciaId?: string | null;
+    criadoEm?: string | null;
+    maxPaginas?: number;
+  },
+  deps?: {
+    obterTransferenciaAsaas?: (id: string) => Promise<TransferenciaAsaas>;
+    listarTransferenciasAsaasPaginado?: typeof listarTransferenciasAsaasPaginado;
+  },
+): Promise<ResultadoBuscaTransferenciaAsaas> {
+  const obterPorId = deps?.obterTransferenciaAsaas ?? obterTransferenciaAsaas;
+  const listarPaginado =
+    deps?.listarTransferenciasAsaasPaginado ?? listarTransferenciasAsaasPaginado;
+  const maxPaginas = parametros.maxPaginas ?? MAX_PAGINAS_TRANSFERENCIAS;
+
+  // 1. Consulta direta por ID persistido (caminho preferencial e exato)
+  const txid = parametros.transferenciaId?.trim();
+  if (txid) {
+    try {
+      const transferencia = await obterPorId(txid);
+      if (!transferencia || !transferencia.id) {
+        return {
+          status: "incompleta",
+          consultaCompleta: false,
+          motivo: "Resposta inválida ao consultar a transferência por ID no Asaas.",
+        };
+      }
+
+      const validacao = validarCorrespondenciaTransferencia(transferencia, parametros);
+      if (!validacao.ok) {
+        return {
+          status: "ambigua",
+          consultaCompleta: true,
+          candidatas: [transferencia],
+          motivo: validacao.motivo,
+        };
+      }
+
+      return {
+        status: "encontrada",
+        transferencia,
+        valorCentavos: validacao.valorCentavos,
+        consultaCompleta: true,
+      };
+    } catch (err) {
+      return {
+        status: "incompleta",
+        consultaCompleta: false,
+        motivo:
+          err instanceof Error
+            ? `Falha ao consultar transferência ${txid} no Asaas: ${err.message}`
+            : "Falha ao consultar transferência por ID no Asaas.",
+      };
+    }
+  }
+
+  // 2. Varredura paginada completa (documentada) comparando localmente externalReference + valor + destinatário
+  const dateCreatedGe = calcularDataInicialBusca(parametros.criadoEm);
+  const candidatasRefExata: TransferenciaAsaas[] = [];
+  let offset = 0;
+  let paginasVerificadas = 0;
+  let hasMore = true;
+
+  try {
+    while (hasMore && paginasVerificadas < maxPaginas) {
+      const opcoesListagem: {
+        offset: number;
+        limit: number;
+        dateCreatedGe?: string;
+      } = {
+        offset,
+        limit: LIMITE_POR_PAGINA_TRANSFERENCIAS,
+      };
+      if (dateCreatedGe) {
+        opcoesListagem.dateCreatedGe = dateCreatedGe;
+      }
+      const pagina = await listarPaginado(opcoesListagem);
+
+      paginasVerificadas += 1;
+
+      for (const item of pagina.data) {
+        if ((item.externalReference ?? "").trim() === parametros.pagamentoId) {
+          candidatasRefExata.push(item);
+        }
+      }
+
+      hasMore = pagina.hasMore;
+      if (hasMore) {
+        const avanco =
+          pagina.data.length > 0 ? pagina.data.length : LIMITE_POR_PAGINA_TRANSFERENCIAS;
+        offset += avanco;
+      }
+    }
+  } catch (err) {
+    return {
+      status: "incompleta",
+      consultaCompleta: false,
+      motivo:
+        err instanceof Error
+          ? `Consulta paginada de transferências interrompida: ${err.message}`
+          : "Consulta paginada de transferências interrompida.",
+    };
+  }
+
+  // Se ainda havia mais páginas além do limite seguro, a consulta é incompleta → nunca liberar para pendente!
+  if (hasMore) {
+    return {
+      status: "incompleta",
+      consultaCompleta: false,
+      motivo: `Consulta paginada atingiu o teto de ${maxPaginas} páginas com registros restantes no Asaas; reconciliação manual necessária.`,
+    };
+  }
+
+  if (candidatasRefExata.length === 0) {
+    return {
+      status: "inexistente",
+      consultaCompleta: true,
+      paginasVerificadas,
+    };
+  }
+
+  // Valida todas as candidatas com externalReference exata
+  const validas: Array<{ transferencia: TransferenciaAsaas; valorCentavos: number }> = [];
+  const invalidas: Array<{ transferencia: TransferenciaAsaas; motivo: string }> = [];
+
+  for (const cand of candidatasRefExata) {
+    const resVal = validarCorrespondenciaTransferencia(cand, parametros);
+    if (resVal.ok) {
+      validas.push({ transferencia: cand, valorCentavos: resVal.valorCentavos });
+    } else {
+      invalidas.push({ transferencia: cand, motivo: resVal.motivo });
+    }
+  }
+
+  if (invalidas.length > 0) {
+    return {
+      status: "ambigua",
+      consultaCompleta: true,
+      candidatas: candidatasRefExata,
+      motivo: invalidas[0]!.motivo,
+    };
+  }
+
+  // Verifica se há múltiplas transferências ativas/concluídas para o mesmo pagamento (ambiguidade real)
+  const ativasOuConcluidas = validas.filter(({ transferencia }) => {
+    const s = (transferencia.status ?? "").toUpperCase();
+    return !["FAILED", "CANCELLED"].includes(s);
+  });
+
+  if (ativasOuConcluidas.length > 1) {
+    return {
+      status: "ambigua",
+      consultaCompleta: true,
+      candidatas: ativasOuConcluidas.map((v) => v.transferencia),
+      motivo: `Múltiplas transferências ativas/concluídas (${ativasOuConcluidas.length}) encontradas para o mesmo pagamento.`,
+    };
+  }
+
+  if (ativasOuConcluidas.length === 1) {
+    const unica = ativasOuConcluidas[0]!;
+    return {
+      status: "encontrada",
+      transferencia: unica.transferencia,
+      valorCentavos: unica.valorCentavos,
+      consultaCompleta: true,
+    };
+  }
+
+  // Apenas tentativas falhas/canceladas com referência/valor/destinatário válidos: retorna a mais recente
+  const escolhida = validas[0]!;
+  return {
+    status: "encontrada",
+    transferencia: escolhida.transferencia,
+    valorCentavos: escolhida.valorCentavos,
+    consultaCompleta: true,
+  };
+}
+
+/**
+ * Dispara transferência Pix no Asaas (`POST /v3/transfers`).
+ * Observação de idempotência (Etapa 2.2): o Asaas v3 não documenta `idempotencyKey` no corpo
+ * de `POST /v3/transfers`. A prevenção contra duplicidade é garantida por:
+ * 1) trava atômica e reserva financeira por agência no PostgreSQL (`iniciar_processamento_pagamento_pix`);
+ * 2) vínculo estável em `externalReference = pagamento.id`;
+ * 3) verificação completa via `buscarTransferenciaConfirmadaNoAsaas` em retentativas/reconciliação.
+ */
 export async function transferirPix(dados: {
-  valor: number;
+  valorCentavos: number;
   chavePix: string;
   descricao: string;
   referenciaExterna: string;
-  chaveIdempotencia: string;
 }): Promise<TransferenciaAsaas> {
+  if (!Number.isSafeInteger(dados.valorCentavos) || dados.valorCentavos < 1) {
+    throw new AsaasError("Valor em centavos inválido para transferência Pix.", 400);
+  }
   const { chave: pixAddressKey, tipo: pixAddressKeyType } = normalizarChavePix(dados.chavePix);
   const transferencia = await chamar<TransferenciaAsaas>("/transfers", {
     method: "POST",
     body: {
-      value: dados.valor,
+      value: centavosParaReais(dados.valorCentavos),
       operationType: "PIX",
       pixAddressKey,
       pixAddressKeyType,
       description: dados.descricao,
       externalReference: dados.referenciaExterna,
-      idempotencyKey: dados.chaveIdempotencia,
     },
   });
 

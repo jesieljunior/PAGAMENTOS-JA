@@ -2,6 +2,13 @@
  * Cobrança ao cliente do evento e Pix de saída ao freelancer.
  * O preço da plataforma Já vem do plano da agência (função preco_efetivo),
  * nunca de valores editáveis pela própria agência.
+ *
+ * Blindagem de privilégios (Etapa 1):
+ * - Todas as validações de autenticação, vínculo ativo, capacidade e propriedade ocorrem
+ *   contra o cliente autenticado do usuário antes de qualquer operação administrativa.
+ * - Escritas nas tabelas financeiras bloqueadas contra DML direto pelo cliente (`cobrancas`,
+ *   `pagamentos`) e liquidações confirmadas (`liquidar_cobranca_funding_asaas`) são executadas
+ *   exclusivamente pelo backend via `supabaseAdmin` (`service_role`).
  */
 
 import { createServerFn } from "@tanstack/react-start";
@@ -9,6 +16,7 @@ import { z } from "zod";
 
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { requireOrganizationContext } from "@/lib/autorizacao.server";
+import { centavosParaReais, parseParaCentavos } from "@/lib/moeda";
 
 const cobrancaSchema = z.object({
   clienteId: z.string().uuid(),
@@ -25,24 +33,32 @@ const agendamentoSchema = z.object({
   dataAgendada: z.string().datetime(),
 });
 
-/** Cria a cobrança do cliente do evento no Asaas, com split da taxa. */
+/** Cria a cobrança do cliente do evento no Asaas. */
 export const criarCobranca = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .validator((input: unknown) => cobrancaSchema.parse(input))
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
-    requireOrganizationContext(context);
+    const organizacao = requireOrganizationContext(context);
 
     const { exigirCapacidade } = await import("./autorizacao.server");
     await exigirCapacidade(supabase, userId, "financeiro.gerenciar");
 
     const { data: usuario } = await supabase
       .from("usuarios")
-      .select("empresa_id")
+      .select("empresa_id, ativo")
       .eq("id", userId)
       .maybeSingle();
     const empresaId = usuario?.empresa_id;
-    if (!empresaId) throw new Error("Usuário sem agência.");
+    if (!empresaId || !usuario?.ativo || empresaId !== organizacao.empresaId) {
+      throw new Error("Usuário sem vínculo ativo com a agência.");
+    }
+
+    const valorCentavos = parseParaCentavos(data.valor);
+    if (valorCentavos < 1) {
+      throw new Error("Informe um valor maior ou igual a R$ 0,01.");
+    }
+    const valorNormalizado = centavosParaReais(valorCentavos);
 
     const { data: cliente } = await supabase
       .from("clientes")
@@ -70,7 +86,9 @@ export const criarCobranca = createServerFn({ method: "POST" })
     const { exigirRecursoPlano } = await import("./plano.server");
     await exigirRecursoPlano(supabase, empresaId, "financeiro");
 
-    const { data: registro, error: erroInsert } = await supabase
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+
+    const { data: registro, error: erroInsert } = await supabaseAdmin
       .from("cobrancas")
       .insert({
         empresa_id: empresaId,
@@ -78,7 +96,7 @@ export const criarCobranca = createServerFn({ method: "POST" })
         cliente_id: cliente.id,
         evento_id: data.eventoId ?? null,
         descricao: data.descricao,
-        valor: data.valor,
+        valor: valorNormalizado,
         forma: data.forma,
         vencimento: data.vencimento,
         status: "rascunho",
@@ -101,11 +119,12 @@ export const criarCobranca = createServerFn({ method: "POST" })
       await supabase
         .from("clientes")
         .update({ parceiro_cliente_id: clienteAsaasId })
-        .eq("id", cliente.id);
+        .eq("id", cliente.id)
+        .eq("empresa_id", empresaId);
 
       const cobranca = await criarCobrancaAsaas({
         clienteAsaasId,
-        valor: data.valor,
+        valor: valorNormalizado,
         forma: data.forma,
         vencimento: data.vencimento,
         descricao: data.descricao,
@@ -114,7 +133,7 @@ export const criarCobranca = createServerFn({ method: "POST" })
 
       const pix = data.forma === "pix" ? await obterPixCopiaCola(cobranca.id) : null;
 
-      await supabase
+      await supabaseAdmin
         .from("cobrancas")
         .update({
           status: "aguardando_pagamento",
@@ -122,26 +141,44 @@ export const criarCobranca = createServerFn({ method: "POST" })
           link_pagamento: cobranca.invoiceUrl ?? cobranca.bankSlipUrl ?? null,
           pix_copia_cola: pix,
         })
-        .eq("id", registro.id);
+        .eq("id", registro.id)
+        .eq("empresa_id", empresaId);
 
       return { id: registro.id, link: cobranca.invoiceUrl ?? null, pix };
     } catch (e) {
       const mensagem = e instanceof Error ? e.message : "Falha no parceiro de pagamento.";
-      await supabase.from("cobrancas").update({ erro: mensagem }).eq("id", registro.id);
+      await supabaseAdmin
+        .from("cobrancas")
+        .update({ erro: mensagem })
+        .eq("id", registro.id)
+        .eq("empresa_id", empresaId);
       throw new Error(mensagem);
     }
   });
 
-/** Consulta o Asaas e credita o saldo quando a cobrança já foi paga. */
+/**
+ * Consulta o Asaas e liquida a cobrança via RPC exclusiva de service_role após
+ * validação estrita de autenticação, vínculo ativo, capacidade e propriedade da cobrança.
+ */
 export const sincronizarCobranca = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .validator((input: unknown) => z.object({ id: z.string().uuid() }).parse(input))
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
-    requireOrganizationContext(context);
+    const contextoEmpresa = requireOrganizationContext(context);
+
     const { exigirCapacidade } = await import("./autorizacao.server");
     await exigirCapacidade(supabase, userId, "financeiro.gerenciar");
-    const contextoEmpresa = requireOrganizationContext(context);
+
+    const { data: usuario } = await supabase
+      .from("usuarios")
+      .select("empresa_id, ativo")
+      .eq("id", userId)
+      .maybeSingle();
+    if (!usuario?.ativo || usuario.empresa_id !== contextoEmpresa.empresaId) {
+      throw new Error("Usuário sem vínculo ativo com a agência.");
+    }
+
     const { data: cobranca } = await supabase
       .from("cobrancas")
       .select("id, empresa_id, valor, status, parceiro_cobranca_id, descricao")
@@ -163,12 +200,15 @@ export const sincronizarCobranca = createServerFn({ method: "POST" })
       throw new Error("Não foi possível confirmar o valor pago na API do Asaas.");
     }
 
+    const valorConfirmadoCentavos = parseParaCentavos(remota.value);
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const { data: resLiquidacao, error: errLiquidacao } = await (supabase.rpc as any)(
+    const { data: resLiquidacao, error: errLiquidacao } = await (supabaseAdmin.rpc as any)(
       "liquidar_cobranca_funding_asaas",
       {
         _parceiro_cobranca_id: cobranca.parceiro_cobranca_id,
-        _valor_confirmado: remota.value,
+        _valor_confirmado: centavosParaReais(valorConfirmadoCentavos),
         _referencia_externa: remota.externalReference ?? null,
       },
     );
@@ -224,10 +264,11 @@ export const gerarPagamento = createServerFn({ method: "POST" })
       .maybeSingle();
     if (existente) throw new Error("Já existe pagamento para este fechamento.");
 
-    const valor = Number(fechamento.valor_calculado);
-    if (!Number.isFinite(valor) || valor < 0.01) {
+    const valorCentavos = parseParaCentavos(fechamento.valor_calculado);
+    if (valorCentavos < 1) {
       throw new Error("O fechamento precisa ter valor mínimo de R$ 0,01 antes do pagamento.");
     }
+    const valor = centavosParaReais(valorCentavos);
 
     const { data: empresaId, error: erroEmpresa } = await context.supabase.rpc(
       "empresa_da_escala",
@@ -237,7 +278,8 @@ export const gerarPagamento = createServerFn({ method: "POST" })
       throw new Error("Fechamento não pertence à sua agência.");
     }
 
-    const { data: pagamento, error } = await context.supabase
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: pagamento, error } = await supabaseAdmin
       .from("pagamentos")
       .insert({
         fechamento_id: fechamento.id,
@@ -275,7 +317,8 @@ export const agendarPagamentos = createServerFn({ method: "POST" })
       if (empresaId !== organizacao.empresaId) throw new Error("Pagamento fora da sua agência.");
     }
 
-    const { error } = await context.supabase
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { error } = await supabaseAdmin
       .from("pagamentos")
       .update({ status: "agendado", data_agendada: quando.toISOString() })
       .in("id", data.pagamentoIds)
@@ -302,10 +345,11 @@ export const reabrirPagamentoFalho = createServerFn({ method: "POST" })
       .eq("id", data.pagamentoId)
       .maybeSingle();
     if (!atual || atual.status !== "falhou") throw new Error("Pagamento não está em falha.");
-    if (Number(atual.valor) < 0.01)
+    if (parseParaCentavos(atual.valor) < 1)
       throw new Error("Corrija o fechamento antes de tentar novamente.");
 
-    const { error } = await context.supabase
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { error } = await supabaseAdmin
       .from("pagamentos")
       .update({ status: "pendente", erro: null, tentativas: atual.tentativas + 1 })
       .eq("id", data.pagamentoId)
@@ -314,7 +358,7 @@ export const reabrirPagamentoFalho = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
-/** Consulta o Asaas por referência externa para reconciliar um pagamento de resultado desconhecido (ACH-11). */
+/** Consulta o Asaas por ID ou varredura paginada para reconciliar um pagamento de resultado desconhecido. */
 export const reconciliarPagamentoPixFn = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .validator((input: unknown) => z.object({ pagamentoId: z.string().uuid() }).parse(input))

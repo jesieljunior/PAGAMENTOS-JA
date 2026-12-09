@@ -743,10 +743,12 @@ export const confirmarPagamentoFaturaPlano = createServerFn({ method: "POST" })
 
     let confirmadoGateway = false;
     let parceiroPagamentoId: string | null = fatura.referencia_provedor || null;
+    let valorConfirmado: number | null = null;
 
     if (ehPlataforma) {
       // Administrador da plataforma realizando conciliação manual autorizada
       confirmadoGateway = true;
+      valorConfirmado = Number(fatura.total);
     } else {
       // Validação real e obrigatória com a API oficial do Asaas
       try {
@@ -757,9 +759,15 @@ export const confirmarPagamentoFaturaPlano = createServerFn({ method: "POST" })
         if (fatura.referencia_provedor) {
           try {
             const cobranca = await obterCobrancaAsaas(fatura.referencia_provedor);
-            if (cobranca && statusPagosAsaas.has(cobranca.status)) {
+            if (
+              cobranca &&
+              statusPagosAsaas.has(cobranca.status) &&
+              typeof cobranca.value === "number" &&
+              Number.isFinite(cobranca.value)
+            ) {
               confirmadoGateway = true;
               parceiroPagamentoId = cobranca.id;
+              valorConfirmado = cobranca.value;
             }
           } catch {
             // Continua para busca por externalReference
@@ -770,9 +778,15 @@ export const confirmarPagamentoFaturaPlano = createServerFn({ method: "POST" })
         if (!confirmadoGateway) {
           const resultado = await buscarCobrancaPorReferencia(data.faturaId);
           const cobranca = resultado.data?.[0];
-          if (cobranca && statusPagosAsaas.has(cobranca.status)) {
+          if (
+            cobranca &&
+            statusPagosAsaas.has(cobranca.status) &&
+            typeof cobranca.value === "number" &&
+            Number.isFinite(cobranca.value)
+          ) {
             confirmadoGateway = true;
             parceiroPagamentoId = cobranca.id;
+            valorConfirmado = cobranca.value;
           }
         }
       } catch (errGateway) {
@@ -785,56 +799,43 @@ export const confirmarPagamentoFaturaPlano = createServerFn({ method: "POST" })
         );
       }
 
-      if (!confirmadoGateway) {
+      if (!confirmadoGateway || valorConfirmado === null) {
         throw new Error(
           "Pagamento ainda não confirmado pelo Asaas. Se você já realizou o pagamento via Pix ou Cartão, aguarde alguns instantes pela compensação bancária e tente novamente.",
         );
       }
     }
 
-    // 2. Liquidação atômica da fatura e ativação da assinatura
-    const agoraIso = new Date().toISOString();
-    let liquidadoViaRpc = false;
-
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const { data: resRpc, error: errRpc } = await (dbClient.rpc as any)(
-        "liquidar_fatura_plataforma_asaas",
-        {
-          _fatura_id: data.faturaId,
-          _parceiro_id: parceiroPagamentoId || `manual_${data.metodo}`,
-          _valor: fatura.total,
-        },
+    // 2. Liquidação atômica exclusiva via service_role RPC (ZERO fallback não transacional)
+    if (!admin) {
+      throw new Error(
+        "Serviço administrativo do Supabase indisponível para liquidar a fatura com segurança.",
       );
-      if (!errRpc && resRpc?.ok) {
-        liquidadoViaRpc = true;
-      }
-    } catch {
-      liquidadoViaRpc = false;
     }
 
-    if (!liquidadoViaRpc) {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      await (dbClient.from("faturas_plataforma") as any)
-        .update({
-          status: "pago",
-          referencia_provedor: parceiroPagamentoId || fatura.referencia_provedor,
-          provedor: "asaas",
-          pago_em: agoraIso,
-          atualizado_em: agoraIso,
-        })
-        .eq("id", data.faturaId)
-        .eq("empresa_id", empresaId);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const { data: resRpc, error: errRpc } = await (admin.rpc as any)(
+      "liquidar_fatura_plataforma_asaas",
+      {
+        _fatura_id: data.faturaId,
+        _parceiro_id: parceiroPagamentoId || `manual_${data.metodo}`,
+        _valor: valorConfirmado,
+      },
+    );
 
-      await dbClient
-        .from("assinaturas")
-        .update({ status: "ativa", atualizado_em: agoraIso })
-        .eq("empresa_id", empresaId);
+    if (errRpc) {
+      throw new Error(errRpc.message ?? "Falha na liquidação transacional da fatura do plano.");
+    }
+    if (!resRpc || !(resRpc as { ok?: boolean }).ok) {
+      throw new Error(
+        (resRpc as { erro?: string } | null)?.erro ??
+          "Não foi possível liquidar a fatura do plano.",
+      );
     }
 
     // 3. Auditoria
     try {
-      await dbClient.from("logs_auditoria").insert({
+      await admin.from("logs_auditoria").insert({
         empresa_id: empresaId,
         ator_id: context.userId,
         ator_contexto: ehPlataforma ? "plataforma" : "organizacao",
@@ -846,7 +847,7 @@ export const confirmarPagamentoFaturaPlano = createServerFn({ method: "POST" })
         resultado: "sucesso",
         detalhes: {
           metodo: data.metodo,
-          quitado_em: agoraIso,
+          quitado_em: new Date().toISOString(),
           parceiro_id: parceiroPagamentoId,
           confirmadoGateway,
         },

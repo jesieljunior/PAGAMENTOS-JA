@@ -1,19 +1,27 @@
 /**
  * Núcleo do Pix de saída ao freelancer sem taxa percentual da Já.
- * Recebe o cliente Supabase de fora para servir tanto a agência (RLS do
- * usuário) quanto o suporte da plataforma (cliente administrativo).
  *
- * Blindagem ACH-11:
- * - Separa falha confirmada de negócio (HTTP 4xx antes da criação → `falhou`)
- *   de resultado desconhecido (timeout, 5xx, falha de rede ou erro de RPC pós-disparo
- *   → `reconciliacao_pendente`).
- * - Consulta o Asaas por `externalReference` antes de reenviar ou ao reconciliar.
+ * Blindagem financeira pós-ACH-01..ACH-11:
+ * - Etapa 1: Separação estrita entre cliente autenticado (solicitação/reserva) e `service_role`
+ *   (efetivação contábil, marcação de reconciliação, liberação de reserva e reversão).
+ * - Etapa 2: Reconciliação segura priorizando `GET /v3/transfers/{id}` e varredura paginada
+ *   documentada com comparação exata de `externalReference`, valor em centavos e destinatário.
+ * - Etapa 3: Reserva atômica de saldo por agência (`iniciar_processamento_pagamento_pix`) que
+ *   serializa pagamentos concorrentes da mesma agência antes do disparo ao Asaas.
+ * - Etapa 4: Consolidação transacional única (`efetivar_pagamento_pix_db`) compartilhada com webhook.
+ * - Etapa 5: Precisão monetária integral em centavos inteiros (`parseParaCentavos` / `centavosParaReais`).
  */
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-import { AsaasError, type TransferenciaAsaas } from "@/lib/asaas.server";
+import {
+  AsaasError,
+  buscarTransferenciaConfirmadaNoAsaas,
+  type ResultadoBuscaTransferenciaAsaas,
+  type TransferenciaAsaas,
+} from "@/lib/asaas.server";
 import type { StatusPagamento } from "@/lib/dominio";
+import { parseParaCentavos } from "@/lib/moeda";
 
 const STATUS_TERMINAIS_BLOQUEIO_ENVIO = new Set<string>([
   "executado",
@@ -29,6 +37,10 @@ export function validarTransicaoPagamento(
   novo: StatusPagamento,
   opcoes?: { txidConfirmado?: string | null },
 ): string | null {
+  if (novo === "executado" && !opcoes?.txidConfirmado?.trim()) {
+    return "Pagamento não pode assumir status executado sem txid confirmado do provedor.";
+  }
+
   if (atual === novo) return null;
 
   if (atual === "executado" && novo !== "estornado") {
@@ -55,15 +67,27 @@ export function validarTransicaoPagamento(
 }
 
 export interface PagamentosPixDeps {
+  /** Cliente administrativo (`service_role`) obrigatório para liquidação/reversão/liberação segura. */
+  supabaseAdmin?: any;
   transferirPix?: (dados: {
-    valor: number;
+    valorCentavos: number;
     chavePix: string;
     descricao: string;
     referenciaExterna: string;
-    chaveIdempotencia: string;
   }) => Promise<TransferenciaAsaas>;
-  buscarTransferenciasPorReferencia?: (referenciaExterna: string) => Promise<TransferenciaAsaas[]>;
+  buscarTransferenciaConfirmada?: (parametros: {
+    pagamentoId: string;
+    valorEsperadoCentavos: number;
+    chavePixEsperada?: string | null;
+    transferenciaId?: string | null;
+    criadoEm?: string | null;
+  }) => Promise<ResultadoBuscaTransferenciaAsaas>;
   exigirRecursoPlano?: (supabase: any, empresaId: string, recurso: string) => Promise<void>;
+}
+
+async function obterAdmin(deps?: PagamentosPixDeps): Promise<any> {
+  if (deps?.supabaseAdmin) return deps.supabaseAdmin;
+  return (await import("@/integrations/supabase/client.server")).supabaseAdmin;
 }
 
 async function exigirCadastroFiscalValidado(supabase: any, empresaId: string) {
@@ -125,31 +149,13 @@ function classificarStatusTransferenciaAsaas(transferencia: TransferenciaAsaas):
   };
 }
 
-function selecionarTransferenciaRelevante(
-  transferencias: TransferenciaAsaas[],
-): TransferenciaAsaas | null {
-  if (!transferencias.length) return null;
-
-  // Prioriza transferências ativas ou concluídas antes de considerar falhas antigas
-  const prioridade = (t: TransferenciaAsaas): number => {
-    const s = (t.status ?? "").toUpperCase();
-    if (s === "DONE" || s === "CONFIRMED") return 5;
-    if (s === "BANK_PROCESSING" || s === "PENDING") return 4;
-    if (s === "AWAITING_CRITICAL_ACTION_AUTHORIZATION") return 3;
-    if (s === "REVERSED" || s === "REFUNDED") return 2;
-    return 1;
-  };
-
-  return [...transferencias].sort((a, b) => prioridade(b) - prioridade(a))[0] ?? null;
-}
-
 async function marcarReconciliacaoPendenteSeguro(
-  supabase: any,
+  supabaseAdmin: any,
   pagamentoId: string,
   motivo: string,
   txid?: string | null,
 ): Promise<void> {
-  const { data, error } = await supabase.rpc("marcar_pagamento_reconciliacao_pendente", {
+  const { data, error } = await supabaseAdmin.rpc("marcar_pagamento_reconciliacao_pendente", {
     _pagamento_id: pagamentoId,
     _motivo: motivo,
     _txid: txid ?? null,
@@ -160,6 +166,26 @@ async function marcarReconciliacaoPendenteSeguro(
       "[pagamentos] Falha ao marcar pagamento em reconciliação pendente via RPC:",
       error ?? data,
     );
+  }
+}
+
+async function persistirTxidImediatamente(
+  supabaseAdmin: any,
+  pagamentoId: string,
+  txid: string,
+): Promise<void> {
+  const { error } = await supabaseAdmin
+    .from("pagamentos")
+    .update({
+      txid_parceiro: txid,
+      parceiro_transferencia_id: txid,
+      atualizado_em: new Date().toISOString(),
+    })
+    .eq("id", pagamentoId)
+    .in("status", ["processando", "reconciliacao_pendente", "aguardando_aprovacao"]);
+
+  if (error) {
+    console.error("[pagamentos] Aviso: falha ao persistir txid imediatamente pós-Asaas:", error);
   }
 }
 
@@ -206,7 +232,7 @@ export async function resolverEmpresaDoPagamento(
   return evento.empresa_id as string;
 }
 
-/** Valida saldo, envia o Pix, debita o saldo sem debitar receita SaaS. */
+/** Valida plano/fiscal, reserva saldo atomicamente por agência, envia o Pix e consolida no razão via service_role. */
 export async function enviarPix(
   supabase: any,
   pagamentoId: string,
@@ -216,7 +242,7 @@ export async function enviarPix(
   const { data: pagamento } = await supabase
     .from("pagamentos")
     .select(
-      "id, valor, status, tentativas, txid_parceiro, fechamento_id, chave_idempotencia, fechamentos(escala_id, escalas(freelancers(nome, chave_pix), equipes(evento_id, eventos(nome, empresa_id))))",
+      "id, valor, status, tentativas, txid_parceiro, parceiro_transferencia_id, criado_em, fechamento_id, chave_idempotencia, fechamentos(escala_id, escalas(freelancers(nome, chave_pix), equipes(evento_id, eventos(nome, empresa_id))))",
     )
     .eq("id", pagamentoId)
     .maybeSingle();
@@ -251,17 +277,25 @@ export async function enviarPix(
     throw new Error("Pagamento vinculado a outra agência.");
   }
 
-  const valor = Number(pagamento.valor);
+  // Etapa 5: validação monetária estrita em centavos inteiros (sem arredondamento silencioso)
+  let valorCentavos: number;
+  try {
+    valorCentavos = parseParaCentavos(pagamento.valor);
+  } catch {
+    throw new Error("Pagamento inválido: valor monetário fora do padrão seguro em centavos.");
+  }
+  if (valorCentavos < 1) {
+    throw new Error("Pagamento inválido: corrija o fechamento para um valor mínimo de R$ 0,01.");
+  }
+
   const empresaDestino = empresaResolvida;
-  let travaAdquirida = false;
+  const supabaseAdmin = await obterAdmin(deps);
+  let reservaAdquirida = false;
   let disparoAsaasIniciado = false;
-  let transferenciaCriadaId: string | null = null;
+  let transferenciaCriadaId: string | null =
+    pagamento.txid_parceiro ?? pagamento.parceiro_transferencia_id ?? null;
 
   try {
-    if (!Number.isFinite(valor) || valor < 0.01) {
-      throw new Error("Pagamento inválido: corrija o fechamento para um valor mínimo de R$ 0,01.");
-    }
-
     const exigirRecursoPlano =
       deps?.exigirRecursoPlano ?? (await import("./plano.server")).exigirRecursoPlano;
     await exigirRecursoPlano(supabase, empresaDestino, "financeiro");
@@ -270,65 +304,78 @@ export async function enviarPix(
     }
     await exigirCadastroFiscalValidado(supabase, empresaDestino);
 
-    const { data: saldo, error: errSaldo } = await supabase.rpc("saldo_empresa", {
-      _empresa_id: empresaDestino,
-    });
-    if (errSaldo) throw new Error("Não foi possível verificar o saldo disponível da agência.");
-    if (Number(saldo ?? 0) < valor) {
-      throw new Error(
-        `Saldo insuficiente: disponível R$ ${Number(saldo ?? 0).toFixed(2)}, necessário R$ ${valor.toFixed(2)}. Adicione saldo para continuar.`,
-      );
-    }
-
-    // 1. Bloqueio atômico obrigatório via RPC FOR UPDATE (sem fallback não transacional)
+    // 1. Etapa 3: Trava atômica por agência + checagem de saldo disponível + criação de reserva financeira
     const { data: rpcTrava, error: errRpcTrava } = await supabase.rpc(
       "iniciar_processamento_pagamento_pix",
       { _pagamento_id: pagamento.id },
     );
 
     if (errRpcTrava) {
-      throw new Error(errRpcTrava.message || "Falha ao adquirir trava de processamento do Pix.");
+      throw new Error(errRpcTrava.message || "Falha ao reservar saldo e iniciar envio do Pix.");
     }
     if (!rpcTrava || typeof rpcTrava !== "object" || !rpcTrava.ok) {
-      throw new Error(rpcTrava?.erro || "Pagamento já está sendo processado.");
+      throw new Error(
+        rpcTrava?.erro || "Pagamento já está sendo processado ou saldo insuficiente.",
+      );
     }
-    travaAdquirida = true;
+    reservaAdquirida = true;
 
-    const buscarTransferenciasPorReferencia =
-      deps?.buscarTransferenciasPorReferencia ??
-      (await import("./asaas.server")).buscarTransferenciasPorReferencia;
+    const buscarTransferenciaConfirmada =
+      deps?.buscarTransferenciaConfirmada ?? buscarTransferenciaConfirmadaNoAsaas;
     const transferirPix = deps?.transferirPix ?? (await import("./asaas.server")).transferirPix;
 
-    // 1.1 Em retentativas (ou se já existe referência anterior), consulta Asaas antes de reenviar (ACH-11)
+    // 1.1 Em retentativas ou quando já houve referência anterior, verifica no Asaas antes de disparar (Etapa 2)
     let transferencia: TransferenciaAsaas | null = null;
+    let valorConfirmadoCentavos: number = valorCentavos;
+
     if (
       (pagamento.tentativas ?? 0) > 0 ||
       pagamento.status === "falhou" ||
-      pagamento.txid_parceiro
+      Boolean(transferenciaCriadaId)
     ) {
       disparoAsaasIniciado = true;
-      const existentes = await buscarTransferenciasPorReferencia(pagamento.id);
-      const relevante = selecionarTransferenciaRelevante(existentes);
-      if (relevante) {
-        const classif = classificarStatusTransferenciaAsaas(relevante);
+      const busca = await buscarTransferenciaConfirmada({
+        pagamentoId: pagamento.id,
+        valorEsperadoCentavos: valorCentavos,
+        chavePixEsperada: chavePix,
+        transferenciaId: transferenciaCriadaId,
+        criadoEm: pagamento.criado_em ?? null,
+      });
+
+      if (busca.status === "incompleta" || busca.status === "ambigua") {
+        // Nunca envia novo Pix sobre consulta incompleta ou ambígua!
+        throw new Error(busca.motivo);
+      }
+
+      if (busca.status === "encontrada") {
+        const classif = classificarStatusTransferenciaAsaas(busca.transferencia);
         if (classif.categoria === "ativa_ou_concluida") {
-          transferencia = relevante;
-          transferenciaCriadaId = relevante.id;
+          transferencia = busca.transferencia;
+          transferenciaCriadaId = busca.transferencia.id;
+          valorConfirmadoCentavos = busca.valorCentavos;
         }
       }
     }
 
-    // 1.2 Se não existe transferência ativa/concluída no Asaas, cria com chave de idempotência
+    // 1.2 Dispara nova transferência somente se comprovadamente inexistente ou primeira tentativa limpa
     if (!transferencia) {
       disparoAsaasIniciado = true;
       transferencia = await transferirPix({
-        valor,
+        valorCentavos,
         chavePix,
         descricao: `Já — ${freelancer?.nome ?? "freelancer"} · ${evento?.nome ?? "evento"}`,
         referenciaExterna: pagamento.id,
-        chaveIdempotencia: pagamento.chave_idempotencia,
       });
-      transferenciaCriadaId = transferencia.id ?? null;
+
+      if (transferencia.id) {
+        transferenciaCriadaId = transferencia.id;
+        // Etapa 2.1: persiste imediatamente o ID retornado pelo Asaas antes da consolidação contábil
+        await persistirTxidImediatamente(supabaseAdmin, pagamento.id, transferencia.id);
+      }
+
+      if (typeof transferencia.value === "number" && Number.isFinite(transferencia.value)) {
+        valorConfirmadoCentavos = parseParaCentavos(transferencia.value);
+      }
     }
 
     const classificado = classificarStatusTransferenciaAsaas(transferencia);
@@ -338,8 +385,8 @@ export async function enviarPix(
 
     const descricaoDebito = `Pix para ${freelancer?.nome ?? "freelancer"}`;
 
-    // 2. Efetivação transacional atômica via RPC no PostgreSQL
-    const { data: resEfetivacao, error: errEfetivacao } = await supabase.rpc(
+    // 2. Etapa 1 & 4: Consolidação contábil unificada exclusivamente via service_role
+    const { data: resEfetivacao, error: errEfetivacao } = await supabaseAdmin.rpc(
       "efetivar_pagamento_pix_db",
       {
         _pagamento_id: pagamento.id,
@@ -350,6 +397,7 @@ export async function enviarPix(
         _erro: classificado.erroMsg,
         _chave_pix: chavePix,
         _descricao_debito: descricaoDebito,
+        _valor_confirmado_centavos: valorConfirmadoCentavos,
       },
     );
 
@@ -369,29 +417,36 @@ export async function enviarPix(
   } catch (e) {
     const mensagem = e instanceof Error ? e.message : "Falha ao enviar o Pix.";
 
-    // Só altera status no banco se esta execução adquiriu a trava
-    if (travaAdquirida) {
+    // Só altera status/reserva se esta execução criou a reserva
+    if (reservaAdquirida) {
       const rejeicaoConfirmadaAntesDoEnvio =
         !transferenciaCriadaId &&
         (!disparoAsaasIniciado || (e instanceof AsaasError && e.isConfirmedRejection));
 
       if (rejeicaoConfirmadaAntesDoEnvio) {
-        const { error: errUpdate } = await supabase
-          .from("pagamentos")
-          .update({ status: "falhou", erro: mensagem })
-          .eq("id", pagamento.id)
-          .eq("status", "processando");
-        if (errUpdate) {
-          console.error("[pagamentos] Erro ao marcar pagamento como falhou:", errUpdate);
+        // Etapa 3 (item 7): falha definitivamente confirmada pelo Asaas → libera reserva com segurança
+        const { error: errLibera } = await supabaseAdmin.rpc("liberar_reserva_pagamento_pix", {
+          _pagamento_id: pagamento.id,
+          _status_final: "falhou",
+          _motivo: mensagem,
+        });
+        if (errLibera) {
+          console.error("[pagamentos] Erro ao liberar reserva em falha 4xx confirmada:", errLibera);
+          await marcarReconciliacaoPendenteSeguro(
+            supabaseAdmin,
+            pagamento.id,
+            `Falha ao liberar reserva após rejeição: ${mensagem}`,
+            null,
+          );
         }
       } else {
-        // ACH-11: resultado desconhecido (timeout, 5xx, rede ou erro na efetivação pós-Asaas)
+        // Etapa 3 (item 8) & ACH-11: resultado desconhecido → mantém reserva ATIVA e exige reconciliação
         const motivoReconciliacao = transferenciaCriadaId
-          ? `Transferência criada no Asaas (${transferenciaCriadaId}), mas a efetivação local falhou: ${mensagem}`
-          : `Resultado desconhecido na comunicação com o Asaas; reconciliação obrigatória antes de reenviar: ${mensagem}`;
+          ? `Transferência criada no Asaas (${transferenciaCriadaId}), mas a consolidação local falhou: ${mensagem}`
+          : `Resultado desconhecido na comunicação com o Asaas; reserva mantida e reconciliação obrigatória: ${mensagem}`;
 
         await marcarReconciliacaoPendenteSeguro(
-          supabase,
+          supabaseAdmin,
           pagamento.id,
           motivoReconciliacao,
           transferenciaCriadaId,
@@ -404,8 +459,14 @@ export async function enviarPix(
 }
 
 /**
- * Reconcilia um pagamento em estado `reconciliacao_pendente`, `processando` ou
- * `aguardando_aprovacao` consultando o estado real no Asaas via `externalReference`.
+ * Reconcilia um pagamento em `reconciliacao_pendente`, `processando` ou `aguardando_aprovacao`
+ * consultando o estado oficial no Asaas (por ID persistido ou varredura paginada completa).
+ *
+ * Etapa 2.3:
+ * - Somente libera para `pendente` (e libera a reserva) quando houver confirmação completa e confiável
+ *   de que NÃO existe transferência correspondente no Asaas e nenhum `txid_parceiro` foi gravado.
+ * - Qualquer falha de rede, paginação incompleta ou ambiguidade mantém `reconciliacao_pendente`
+ *   e mantém a reserva financeira ATIVA.
  */
 export async function reconciliarPagamentoPix(
   supabase: any,
@@ -421,7 +482,7 @@ export async function reconciliarPagamentoPix(
   const { data: pagamento } = await supabase
     .from("pagamentos")
     .select(
-      "id, valor, status, txid_parceiro, fechamento_id, fechamentos(escala_id, escalas(freelancers(nome, chave_pix), equipes(evento_id, eventos(nome, empresa_id))))",
+      "id, valor, status, txid_parceiro, parceiro_transferencia_id, criado_em, fechamento_id, fechamentos(escala_id, escalas(freelancers(nome, chave_pix), equipes(evento_id, eventos(nome, empresa_id))))",
     )
     .eq("id", pagamentoId)
     .maybeSingle();
@@ -458,40 +519,86 @@ export async function reconciliarPagamentoPix(
     throw new Error(`Pagamento em estado "${pagamento.status}" não requer reconciliação.`);
   }
 
-  const buscarTransferenciasPorReferencia =
-    deps?.buscarTransferenciasPorReferencia ??
-    (await import("./asaas.server")).buscarTransferenciasPorReferencia;
+  const valorCentavos = parseParaCentavos(pagamento.valor);
+  const txidPersistido: string | null =
+    pagamento.txid_parceiro ?? pagamento.parceiro_transferencia_id ?? null;
 
-  const transferencias = await buscarTransferenciasPorReferencia(pagamento.id);
-  const relevante = selecionarTransferenciaRelevante(transferencias);
+  const supabaseAdmin = await obterAdmin(deps);
+  const buscarTransferenciaConfirmada =
+    deps?.buscarTransferenciaConfirmada ?? buscarTransferenciaConfirmadaNoAsaas;
 
-  // Nenhuma transferência encontrada no Asaas → libera com segurança para pendente
-  if (!relevante) {
-    const { error: errLibera } = await supabase
-      .from("pagamentos")
-      .update({
-        status: "pendente",
-        erro: null,
-        atualizado_em: new Date().toISOString(),
-      })
-      .eq("id", pagamento.id)
-      .in("status", ["reconciliacao_pendente", "processando", "aguardando_aprovacao"]);
+  const resultadoBusca = await buscarTransferenciaConfirmada({
+    pagamentoId: pagamento.id,
+    valorEsperadoCentavos: valorCentavos,
+    chavePixEsperada: freelancer?.chave_pix ?? null,
+    transferenciaId: txidPersistido,
+    criadoEm: pagamento.criado_em ?? null,
+  });
 
-    if (errLibera) throw new Error(errLibera.message);
+  // Consulta incompleta ou resultado ambíguo: NUNCA liberar para pendente!
+  if (resultadoBusca.status === "incompleta" || resultadoBusca.status === "ambigua") {
+    await marcarReconciliacaoPendenteSeguro(
+      supabaseAdmin,
+      pagamento.id,
+      resultadoBusca.motivo,
+      txidPersistido,
+    );
+
+    return {
+      ok: true,
+      status: "reconciliacao_pendente",
+      txid: txidPersistido,
+      mensagem: `Reconciliação mantida pendente: ${resultadoBusca.motivo}`,
+    };
+  }
+
+  // Comprovadamente inexistente após varredura paginada completa e sem txid persistido → liberação segura
+  if (resultadoBusca.status === "inexistente") {
+    if (!resultadoBusca.consultaCompleta || txidPersistido) {
+      await marcarReconciliacaoPendenteSeguro(
+        supabaseAdmin,
+        pagamento.id,
+        "Não foi possível confirmar ausência da transferência com segurança.",
+        txidPersistido,
+      );
+      return {
+        ok: true,
+        status: "reconciliacao_pendente",
+        txid: txidPersistido,
+        mensagem:
+          "Reconciliação mantida pendente: ausência da transferência não pôde ser comprovada com segurança.",
+      };
+    }
+
+    const { data: resLibera, error: errLibera } = await supabaseAdmin.rpc(
+      "liberar_reserva_pagamento_pix",
+      {
+        _pagamento_id: pagamento.id,
+        _status_final: "pendente",
+        _motivo: `Nenhuma transferência localizada após verificação completa (${resultadoBusca.paginasVerificadas} página(s)).`,
+      },
+    );
+    if (errLibera || !resLibera?.ok) {
+      throw new Error(
+        errLibera?.message ?? resLibera?.erro ?? "Falha ao liberar reserva na reconciliação.",
+      );
+    }
 
     return {
       ok: true,
       status: "pendente",
       txid: null,
       mensagem:
-        "Nenhuma transferência encontrada no Asaas para este pagamento. Liberado para novo envio.",
+        "Nenhuma transferência encontrada no Asaas após consulta completa. Reserva liberada para novo envio.",
     };
   }
 
+  // Transferência comprovadamente encontrada (externalReference + valor exato + destinatário validados)
+  const relevante = resultadoBusca.transferencia;
   const classificado = classificarStatusTransferenciaAsaas(relevante);
 
   if (classificado.categoria === "ativa_ou_concluida") {
-    const { data: resEfet, error: errEfet } = await supabase.rpc("efetivar_pagamento_pix_db", {
+    const { data: resEfet, error: errEfet } = await supabaseAdmin.rpc("efetivar_pagamento_pix_db", {
       _pagamento_id: pagamento.id,
       _empresa_id: empresaDestino,
       _status_final: classificado.statusFinal,
@@ -500,6 +607,7 @@ export async function reconciliarPagamentoPix(
       _erro: classificado.erroMsg,
       _chave_pix: freelancer?.chave_pix ?? null,
       _descricao_debito: `Pix para ${freelancer?.nome ?? "freelancer"}`,
+      _valor_confirmado_centavos: resultadoBusca.valorCentavos,
     });
     if (errEfet || !resEfet?.ok) {
       throw new Error(errEfet?.message ?? resEfet?.erro ?? "Falha ao efetivar reconciliação.");
@@ -516,8 +624,8 @@ export async function reconciliarPagamentoPix(
     };
   }
 
-  // Falhou, cancelada ou estornada no Asaas
-  const { data: resRev, error: errRev } = await supabase.rpc(
+  // Falhou, cancelada ou estornada no Asaas → reversão unificada via service_role
+  const { data: resRev, error: errRev } = await supabaseAdmin.rpc(
     "reverter_transferencia_pagamento_pix",
     {
       _pagamento_id: pagamento.id,
@@ -539,14 +647,14 @@ export async function reconciliarPagamentoPix(
     mensagem:
       classificado.statusFinal === "estornado"
         ? "Transferência estornada no Asaas; saldo recomposto."
-        : "Transferência recusada no Asaas; pagamento marcado como falhou.",
+        : "Transferência recusada no Asaas; reserva liberada e pagamento marcado como falhou.",
   };
 }
 
-/** Processa pagamentos agendados vencidos; o cron externo deve chamar esta função. */
-export async function processarPagamentosAgendados(supabase: any, limite = 50) {
+/** Processa pagamentos agendados vencidos; o cron externo deve chamar esta função com supabaseAdmin. */
+export async function processarPagamentosAgendados(supabaseAdmin: any, limite = 50) {
   const agora = new Date().toISOString();
-  const { data: pagamentos, error } = await supabase
+  const { data: pagamentos, error } = await supabaseAdmin
     .from("pagamentos")
     .select("id")
     .eq("status", "agendado")
@@ -559,7 +667,7 @@ export async function processarPagamentosAgendados(supabase: any, limite = 50) {
   const resultados = { processados: 0, falhos: 0 };
   for (const pagamento of pagamentos ?? []) {
     try {
-      await enviarPix(supabase, pagamento.id);
+      await enviarPix(supabaseAdmin, pagamento.id, null, { supabaseAdmin });
       resultados.processados += 1;
     } catch {
       resultados.falhos += 1;

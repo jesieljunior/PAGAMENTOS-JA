@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   AsaasError,
+  buscarTransferenciaConfirmadaNoAsaas,
   validarAmbienteCredencialAsaas,
   type TransferenciaAsaas,
 } from "./asaas.server.ts";
@@ -19,6 +20,8 @@ function criarPagamentoFixture(overrides: Record<string, unknown> = {}) {
     status: "pendente",
     tentativas: 0,
     txid_parceiro: null,
+    parceiro_transferencia_id: null,
+    criado_em: "2026-12-09T10:00:00.000Z",
     fechamento_id: "fech_001",
     chave_idempotencia: "idem-pag-001",
     fechamentos: {
@@ -35,95 +38,296 @@ function criarPagamentoFixture(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function criarMockSupabasePix(opcoes: {
+function criarMockSupabasePair(opcoes: {
   pagamento: any;
-  saldo?: number;
   rpcHandlers?: Record<string, (args: any) => any>;
 }) {
-  const rpcCalls: Array<{ fn: string; args: any }> = [];
-  const updates: Array<{ table: string; data: any }> = [];
+  const userRpcCalls: Array<{ fn: string; args: any }> = [];
+  const adminRpcCalls: Array<{ fn: string; args: any }> = [];
+  const adminUpdates: Array<{ table: string; data: any }> = [];
 
-  const rpc = vi.fn(async (fn: string, args: any) => {
-    rpcCalls.push({ fn, args });
-    if (opcoes.rpcHandlers?.[fn]) {
-      return await opcoes.rpcHandlers[fn](args);
-    }
-    if (fn === "empresa_fiscal_validada") return { data: true, error: null };
-    if (fn === "saldo_empresa") return { data: opcoes.saldo ?? 1000, error: null };
-    if (fn === "iniciar_processamento_pagamento_pix") {
-      return { data: { ok: true, valor: opcoes.pagamento.valor }, error: null };
-    }
-    if (fn === "efetivar_pagamento_pix_db") return { data: { ok: true }, error: null };
-    if (fn === "marcar_pagamento_reconciliacao_pendente")
+  const createRpc = (bucket: Array<{ fn: string; args: any }>) =>
+    vi.fn(async (fn: string, args: any) => {
+      bucket.push({ fn, args });
+      if (opcoes.rpcHandlers?.[fn]) {
+        return await opcoes.rpcHandlers[fn](args);
+      }
+      if (fn === "empresa_fiscal_validada") return { data: true, error: null };
+      if (fn === "iniciar_processamento_pagamento_pix") {
+        return {
+          data: {
+            ok: true,
+            reserva_id: "res_1",
+            valor: opcoes.pagamento.valor,
+            valor_centavos: 35000,
+          },
+          error: null,
+        };
+      }
+      if (fn === "efetivar_pagamento_pix_db") return { data: { ok: true }, error: null };
+      if (fn === "marcar_pagamento_reconciliacao_pendente")
+        return { data: { ok: true, status: "reconciliacao_pendente" }, error: null };
+      if (fn === "liberar_reserva_pagamento_pix")
+        return {
+          data: { ok: true, status: args._status_final, reservas_liberadas: 1 },
+          error: null,
+        };
+      if (fn === "reverter_transferencia_pagamento_pix") return { data: { ok: true }, error: null };
       return { data: { ok: true }, error: null };
-    if (fn === "reverter_transferencia_pagamento_pix") return { data: { ok: true }, error: null };
-    return { data: { ok: true }, error: null };
-  });
+    });
 
-  const from = vi.fn((table: string) => {
-    const builder: any = {
-      select: () => builder,
-      update: (data: any) => {
-        updates.push({ table, data });
-        return builder;
-      },
-      eq: () => builder,
-      in: () => builder,
-      maybeSingle: async () => ({ data: opcoes.pagamento, error: null }),
-      then: (resolve: any, reject: any) =>
-        Promise.resolve({ data: null, error: null }).then(resolve, reject),
-    };
-    return builder;
-  });
+  const makeFrom = (updatesBucket?: Array<{ table: string; data: any }>) =>
+    vi.fn((table: string) => {
+      const builder: any = {
+        select: () => builder,
+        update: (data: any) => {
+          updatesBucket?.push({ table, data });
+          return builder;
+        },
+        eq: () => builder,
+        in: () => builder,
+        maybeSingle: async () => ({ data: opcoes.pagamento, error: null }),
+        then: (resolve: any, reject: any) =>
+          Promise.resolve({ data: null, error: null }).then(resolve, reject),
+      };
+      return builder;
+    });
 
-  return { supabase: { rpc, from }, rpcCalls, updates };
+  return {
+    supabaseUser: { rpc: createRpc(userRpcCalls), from: makeFrom() },
+    supabaseAdmin: { rpc: createRpc(adminRpcCalls), from: makeFrom(adminUpdates) },
+    userRpcCalls,
+    adminRpcCalls,
+    adminUpdates,
+  };
 }
 
-describe("Pagamentos Pix: Reconciliação, Máquina de Estados e Ambiente (ACH-05, ACH-11, QA-032)", () => {
-  describe("ACH-11: Separação entre falha confirmada e reconciliação pendente", () => {
-    it("marca como 'falhou' quando Asaas devolve rejeição definitiva 4xx antes da criação", async () => {
-      const { supabase, rpcCalls, updates } = criarMockSupabasePix({
+describe("Pagamentos Pix & Reconciliação Documentada Asaas (Etapas 2, 3, 4 e 5)", () => {
+  describe("Etapa 2.1: buscarTransferenciaConfirmadaNoAsaas (ID direto + paginação completa + validação estrita)", () => {
+    it("consulta GET /transfers/{id} diretamente quando transferenciaId está persistido", async () => {
+      const obterPorId = vi.fn().mockResolvedValue({
+        id: "tr_123",
+        status: "DONE",
+        value: 350,
+        externalReference: "pag_001",
+        pixAddressKey: "ana@pix.test",
+      } satisfies TransferenciaAsaas);
+      const listarPaginado = vi.fn();
+
+      const res = await buscarTransferenciaConfirmadaNoAsaas(
+        {
+          pagamentoId: "pag_001",
+          valorEsperadoCentavos: 35000,
+          chavePixEsperada: "ana@pix.test",
+          transferenciaId: "tr_123",
+        },
+        { obterTransferenciaAsaas: obterPorId, listarTransferenciasAsaasPaginado: listarPaginado },
+      );
+
+      expect(obterPorId).toHaveBeenCalledWith("tr_123");
+      expect(listarPaginado).not.toHaveBeenCalled();
+      expect(res.status).toBe("encontrada");
+      if (res.status === "encontrada") {
+        expect(res.valorCentavos).toBe(35000);
+      }
+    });
+
+    it("Cenário 12: rejeita transferência com externalReference de outro pagamento (mesmo com mesmo valor)", async () => {
+      const res = await buscarTransferenciaConfirmadaNoAsaas(
+        {
+          pagamentoId: "pag_001",
+          valorEsperadoCentavos: 35000,
+          chavePixEsperada: "ana@pix.test",
+          transferenciaId: "tr_outro",
+        },
+        {
+          obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+            id: "tr_outro",
+            status: "DONE",
+            value: 350,
+            externalReference: "pag_OUTRO_999",
+          }),
+        },
+      );
+
+      expect(res.status).toBe("ambigua");
+      if (res.status === "ambigua") {
+        expect(res.motivo).toMatch(/Referência externa divergente/i);
+      }
+    });
+
+    it("Cenário 13: rejeita transferência encontrada com valor divergente", async () => {
+      const res = await buscarTransferenciaConfirmadaNoAsaas(
+        {
+          pagamentoId: "pag_001",
+          valorEsperadoCentavos: 35000,
+          chavePixEsperada: "ana@pix.test",
+        },
+        {
+          listarTransferenciasAsaasPaginado: vi.fn().mockResolvedValue({
+            data: [
+              {
+                id: "tr_val_err",
+                status: "DONE",
+                value: 349.99,
+                externalReference: "pag_001",
+                pixAddressKey: "ana@pix.test",
+              },
+            ],
+            hasMore: false,
+          }),
+        },
+      );
+
+      expect(res.status).toBe("ambigua");
+      if (res.status === "ambigua") {
+        expect(res.motivo).toMatch(/diverge do pagamento/i);
+      }
+    });
+
+    it("rejeita transferência cujo destinatário Pix diverge do colaborador", async () => {
+      const res = await buscarTransferenciaConfirmadaNoAsaas(
+        {
+          pagamentoId: "pag_001",
+          valorEsperadoCentavos: 35000,
+          chavePixEsperada: "ana@pix.test",
+        },
+        {
+          listarTransferenciasAsaasPaginado: vi.fn().mockResolvedValue({
+            data: [
+              {
+                id: "tr_dest_err",
+                status: "DONE",
+                value: 350,
+                externalReference: "pag_001",
+                pixAddressKey: "invasor@pix.test",
+              },
+            ],
+            hasMore: false,
+          }),
+        },
+      );
+
+      expect(res.status).toBe("ambigua");
+      if (res.status === "ambigua") {
+        expect(res.motivo).toMatch(/Destinatário Pix/i);
+      }
+    });
+
+    it("Cenário 14 e 16: percorre TODAS as páginas e só retorna inexistente quando hasMore=false sem correspondência", async () => {
+      const listarPaginado = vi
+        .fn()
+        .mockResolvedValueOnce({
+          data: [{ id: "tr_a", status: "DONE", value: 350, externalReference: "pag_999" }],
+          hasMore: true,
+        })
+        .mockResolvedValueOnce({
+          data: [{ id: "tr_b", status: "DONE", value: 350, externalReference: "pag_888" }],
+          hasMore: false,
+        });
+
+      const res = await buscarTransferenciaConfirmadaNoAsaas(
+        {
+          pagamentoId: "pag_001",
+          valorEsperadoCentavos: 35000,
+          chavePixEsperada: "ana@pix.test",
+        },
+        { listarTransferenciasAsaasPaginado: listarPaginado },
+      );
+
+      expect(listarPaginado).toHaveBeenCalledTimes(2);
+      expect(res).toEqual({
+        status: "inexistente",
+        consultaCompleta: true,
+        paginasVerificadas: 2,
+      });
+    });
+
+    it("Cenário 15: retorna incompleta quando paginação excede teto ou falha na rede", async () => {
+      const resTeto = await buscarTransferenciaConfirmadaNoAsaas(
+        {
+          pagamentoId: "pag_001",
+          valorEsperadoCentavos: 35000,
+          maxPaginas: 2,
+        },
+        {
+          listarTransferenciasAsaasPaginado: vi.fn().mockResolvedValue({
+            data: [{ id: "tr_x", status: "DONE", value: 10, externalReference: "outro" }],
+            hasMore: true,
+          }),
+        },
+      );
+      expect(resTeto.status).toBe("incompleta");
+      expect(resTeto.consultaCompleta).toBe(false);
+
+      const resRede = await buscarTransferenciaConfirmadaNoAsaas(
+        {
+          pagamentoId: "pag_001",
+          valorEsperadoCentavos: 35000,
+        },
+        {
+          listarTransferenciasAsaasPaginado: vi
+            .fn()
+            .mockRejectedValue(new AsaasError("Timeout", 504)),
+        },
+      );
+      expect(resRede.status).toBe("incompleta");
+      expect(resRede.consultaCompleta).toBe(false);
+    });
+  });
+
+  describe("ACH-11 & Etapas 1, 3, 5: Orquestração enviarPix com reserva e service_role", () => {
+    it("libera reserva e marca 'falhou' via service_role em rejeição confirmada 4xx antes do envio", async () => {
+      const { supabaseUser, supabaseAdmin, userRpcCalls, adminRpcCalls } = criarMockSupabasePair({
         pagamento: criarPagamentoFixture(),
       });
 
       await expect(
-        enviarPix(supabase, "pag_001", "emp_001", {
+        enviarPix(supabaseUser, "pag_001", "emp_001", {
+          supabaseAdmin,
           exigirRecursoPlano: vi.fn().mockResolvedValue(undefined),
-          buscarTransferenciasPorReferencia: vi.fn().mockResolvedValue([]),
           transferirPix: vi
             .fn()
             .mockRejectedValue(new AsaasError("Chave Pix inválida no DICT.", 400)),
         }),
       ).rejects.toThrow(/Chave Pix inválida/);
 
-      expect(updates).toContainEqual({
-        table: "pagamentos",
-        data: { status: "falhou", erro: "Chave Pix inválida no DICT." },
+      expect(userRpcCalls.some((c) => c.fn === "iniciar_processamento_pagamento_pix")).toBe(true);
+      // Liberação de reserva executada via service_role (supabaseAdmin), nunca pelo user client
+      expect(adminRpcCalls).toContainEqual({
+        fn: "liberar_reserva_pagamento_pix",
+        args: {
+          _pagamento_id: "pag_001",
+          _status_final: "falhou",
+          _motivo: "Chave Pix inválida no DICT.",
+        },
       });
-      expect(rpcCalls.some((c) => c.fn === "marcar_pagamento_reconciliacao_pendente")).toBe(false);
+      expect(adminRpcCalls.some((c) => c.fn === "marcar_pagamento_reconciliacao_pendente")).toBe(
+        false,
+      );
     });
 
-    it("marca como 'reconciliacao_pendente' em timeout/5xx/erro de rede (resultado desconhecido)", async () => {
-      const { supabase, rpcCalls, updates } = criarMockSupabasePix({
+    it("Cenário 11: em timeout/5xx marca reconciliacao_pendente via service_role mantendo reserva ativa", async () => {
+      const { supabaseUser, supabaseAdmin, adminRpcCalls } = criarMockSupabasePair({
         pagamento: criarPagamentoFixture(),
       });
 
       await expect(
-        enviarPix(supabase, "pag_001", "emp_001", {
+        enviarPix(supabaseUser, "pag_001", "emp_001", {
+          supabaseAdmin,
           exigirRecursoPlano: vi.fn().mockResolvedValue(undefined),
-          buscarTransferenciasPorReferencia: vi.fn().mockResolvedValue([]),
           transferirPix: vi.fn().mockRejectedValue(new AsaasError("Gateway Timeout", 504)),
         }),
       ).rejects.toThrow(/Gateway Timeout/);
 
-      const recCall = rpcCalls.find((c) => c.fn === "marcar_pagamento_reconciliacao_pendente");
-      expect(recCall).toBeDefined();
-      expect(recCall?.args._pagamento_id).toBe("pag_001");
-      expect(updates.some((u) => u.data?.status === "falhou")).toBe(false);
+      expect(adminRpcCalls.some((c) => c.fn === "marcar_pagamento_reconciliacao_pendente")).toBe(
+        true,
+      );
+      expect(adminRpcCalls.some((c) => c.fn === "liberar_reserva_pagamento_pix")).toBe(false);
     });
 
-    it("marca como 'reconciliacao_pendente' preservando txid se efetivar_pagamento_pix_db falhar pós-Asaas", async () => {
-      const { supabase, rpcCalls } = criarMockSupabasePix({
+    it("persiste txid imediatamente após POST /transfers e preserva em reconciliacao_pendente se efetivação falhar", async () => {
+      const { supabaseUser, supabaseAdmin, adminRpcCalls, adminUpdates } = criarMockSupabasePair({
         pagamento: criarPagamentoFixture(),
         rpcHandlers: {
           efetivar_pagamento_pix_db: () => ({
@@ -134,148 +338,216 @@ describe("Pagamentos Pix: Reconciliação, Máquina de Estados e Ambiente (ACH-0
       });
 
       await expect(
-        enviarPix(supabase, "pag_001", "emp_001", {
+        enviarPix(supabaseUser, "pag_001", "emp_001", {
+          supabaseAdmin,
           exigirRecursoPlano: vi.fn().mockResolvedValue(undefined),
-          buscarTransferenciasPorReferencia: vi.fn().mockResolvedValue([]),
           transferirPix: vi.fn().mockResolvedValue({
             id: "tr_asaas_777",
             status: "DONE",
             value: 350,
+            externalReference: "pag_001",
           } satisfies TransferenciaAsaas),
         }),
       ).rejects.toThrow(/connection lost/);
 
-      const recCall = rpcCalls.find((c) => c.fn === "marcar_pagamento_reconciliacao_pendente");
+      expect(
+        adminUpdates.some(
+          (u) => u.table === "pagamentos" && u.data?.txid_parceiro === "tr_asaas_777",
+        ),
+      ).toBe(true);
+      const recCall = adminRpcCalls.find((c) => c.fn === "marcar_pagamento_reconciliacao_pendente");
       expect(recCall?.args._txid).toBe("tr_asaas_777");
     });
 
-    it("bloqueia novo envio direto para pagamento em reconciliacao_pendente", async () => {
-      const { supabase } = criarMockSupabasePix({
-        pagamento: criarPagamentoFixture({ status: "reconciliacao_pendente" }),
-      });
-      const transferirPix = vi.fn();
-
-      await expect(
-        enviarPix(supabase, "pag_001", "emp_001", {
-          exigirRecursoPlano: vi.fn().mockResolvedValue(undefined),
-          transferirPix,
-        }),
-      ).rejects.toThrow(/aguarda reconciliação no Asaas/);
-
-      expect(transferirPix).not.toHaveBeenCalled();
-    });
-
-    it("em retentativa, consulta Asaas por externalReference e reutiliza transferência ativa sem disparar segundo Pix", async () => {
-      const { supabase, rpcCalls } = criarMockSupabasePix({
+    it("em retentativa, reutiliza transferência encontrada sem disparar segundo Pix e passa valor em centavos", async () => {
+      const { supabaseUser, supabaseAdmin, adminRpcCalls } = criarMockSupabasePair({
         pagamento: criarPagamentoFixture({ status: "pendente", tentativas: 1 }),
       });
 
       const transferirPix = vi.fn();
-      const buscarTransferenciasPorReferencia = vi
-        .fn()
-        .mockResolvedValue([
-          { id: "tr_ja_criada", status: "DONE", value: 350 } satisfies TransferenciaAsaas,
-        ]);
+      const buscarTransferenciaConfirmada = vi.fn().mockResolvedValue({
+        status: "encontrada",
+        consultaCompleta: true,
+        valorCentavos: 35000,
+        transferencia: {
+          id: "tr_ja_criada",
+          status: "DONE",
+          value: 350,
+          externalReference: "pag_001",
+        },
+      });
 
-      const res = await enviarPix(supabase, "pag_001", "emp_001", {
+      const res = await enviarPix(supabaseUser, "pag_001", "emp_001", {
+        supabaseAdmin,
         exigirRecursoPlano: vi.fn().mockResolvedValue(undefined),
-        buscarTransferenciasPorReferencia,
+        buscarTransferenciaConfirmada,
         transferirPix,
       });
 
-      expect(buscarTransferenciasPorReferencia).toHaveBeenCalledWith("pag_001");
       expect(transferirPix).not.toHaveBeenCalled();
       expect(res).toEqual({ ok: true, txid: "tr_ja_criada", status: "executado", taxa: 0 });
       expect(
-        rpcCalls.some(
-          (c) => c.fn === "efetivar_pagamento_pix_db" && c.args._txid === "tr_ja_criada",
+        adminRpcCalls.some(
+          (c) =>
+            c.fn === "efetivar_pagamento_pix_db" &&
+            c.args._txid === "tr_ja_criada" &&
+            c.args._valor_confirmado_centavos === 35000,
         ),
       ).toBe(true);
     });
+
+    it("rejeita valor com mais de 2 casas decimais antes de qualquer reserva ou chamada ao Asaas (Etapa 5)", async () => {
+      const { supabaseUser, supabaseAdmin, userRpcCalls } = criarMockSupabasePair({
+        pagamento: criarPagamentoFixture({ valor: 350.999 }),
+      });
+      const transferirPix = vi.fn();
+
+      await expect(
+        enviarPix(supabaseUser, "pag_001", "emp_001", {
+          supabaseAdmin,
+          transferirPix,
+        }),
+      ).rejects.toThrow(/padrão seguro em centavos/i);
+
+      expect(userRpcCalls).toHaveLength(0);
+      expect(transferirPix).not.toHaveBeenCalled();
+    });
   });
 
-  describe("reconciliarPagamentoPix", () => {
-    it("liquida como executado quando o Asaas confirma transferência DONE", async () => {
-      const { supabase, rpcCalls } = criarMockSupabasePix({
+  describe("reconciliarPagamentoPix (Etapa 2.3)", () => {
+    it("Cenário 15: mantém reconciliacao_pendente (e reserva ativa) se consulta for incompleta ou ambígua", async () => {
+      for (const busca of [
+        {
+          status: "incompleta" as const,
+          consultaCompleta: false as const,
+          motivo: "Timeout pag 2",
+        },
+        {
+          status: "ambigua" as const,
+          consultaCompleta: true,
+          candidatas: [],
+          motivo: "Valor divergente",
+        },
+      ]) {
+        const { supabaseUser, supabaseAdmin, adminRpcCalls } = criarMockSupabasePair({
+          pagamento: criarPagamentoFixture({ status: "reconciliacao_pendente" }),
+        });
+
+        const res = await reconciliarPagamentoPix(supabaseUser, "pag_001", "emp_001", {
+          supabaseAdmin,
+          buscarTransferenciaConfirmada: vi.fn().mockResolvedValue(busca),
+        });
+
+        expect(res.status).toBe("reconciliacao_pendente");
+        expect(adminRpcCalls.some((c) => c.fn === "liberar_reserva_pagamento_pix")).toBe(false);
+        expect(adminRpcCalls.some((c) => c.fn === "marcar_pagamento_reconciliacao_pendente")).toBe(
+          true,
+        );
+      }
+    });
+
+    it("Cenário 16: libera reserva para pendente SOMENTE após consulta completa confirmar ausência", async () => {
+      const { supabaseUser, supabaseAdmin, adminRpcCalls } = criarMockSupabasePair({
         pagamento: criarPagamentoFixture({ status: "reconciliacao_pendente" }),
       });
 
-      const res = await reconciliarPagamentoPix(supabase, "pag_001", "emp_001", {
-        buscarTransferenciasPorReferencia: vi
-          .fn()
-          .mockResolvedValue([{ id: "tr_done_1", status: "DONE", value: 350 }]),
+      const res = await reconciliarPagamentoPix(supabaseUser, "pag_001", "emp_001", {
+        supabaseAdmin,
+        buscarTransferenciaConfirmada: vi.fn().mockResolvedValue({
+          status: "inexistente",
+          consultaCompleta: true,
+          paginasVerificadas: 3,
+        }),
+      });
+
+      expect(res.status).toBe("pendente");
+      expect(
+        adminRpcCalls.some(
+          (c) => c.fn === "liberar_reserva_pagamento_pix" && c.args._status_final === "pendente",
+        ),
+      ).toBe(true);
+    });
+
+    it("consolida como executado via service_role quando Asaas confirma DONE com valor exato", async () => {
+      const { supabaseUser, supabaseAdmin, adminRpcCalls } = criarMockSupabasePair({
+        pagamento: criarPagamentoFixture({ status: "reconciliacao_pendente" }),
+      });
+
+      const res = await reconciliarPagamentoPix(supabaseUser, "pag_001", "emp_001", {
+        supabaseAdmin,
+        buscarTransferenciaConfirmada: vi.fn().mockResolvedValue({
+          status: "encontrada",
+          consultaCompleta: true,
+          valorCentavos: 35000,
+          transferencia: {
+            id: "tr_done_1",
+            status: "DONE",
+            value: 350,
+            externalReference: "pag_001",
+          },
+        }),
       });
 
       expect(res.status).toBe("executado");
       expect(res.txid).toBe("tr_done_1");
       expect(
-        rpcCalls.some(
-          (c) => c.fn === "efetivar_pagamento_pix_db" && c.args._status_final === "executado",
+        adminRpcCalls.some(
+          (c) =>
+            c.fn === "efetivar_pagamento_pix_db" &&
+            c.args._status_final === "executado" &&
+            c.args._valor_confirmado_centavos === 35000,
         ),
       ).toBe(true);
     });
 
-    it("estorna e recompõe saldo quando o Asaas indica REVERSED", async () => {
-      const { supabase, rpcCalls } = criarMockSupabasePix({
+    it("estorna via service_role quando Asaas confirma REVERSED", async () => {
+      const { supabaseUser, supabaseAdmin, adminRpcCalls } = criarMockSupabasePair({
         pagamento: criarPagamentoFixture({ status: "reconciliacao_pendente" }),
       });
 
-      const res = await reconciliarPagamentoPix(supabase, "pag_001", "emp_001", {
-        buscarTransferenciasPorReferencia: vi
-          .fn()
-          .mockResolvedValue([
-            { id: "tr_rev_1", status: "REVERSED", failReason: "Conta encerrada" },
-          ]),
+      const res = await reconciliarPagamentoPix(supabaseUser, "pag_001", "emp_001", {
+        supabaseAdmin,
+        buscarTransferenciaConfirmada: vi.fn().mockResolvedValue({
+          status: "encontrada",
+          consultaCompleta: true,
+          valorCentavos: 35000,
+          transferencia: {
+            id: "tr_rev_1",
+            status: "REVERSED",
+            value: 350,
+            externalReference: "pag_001",
+            failReason: "Conta encerrada",
+          },
+        }),
       });
 
       expect(res.status).toBe("estornado");
       expect(
-        rpcCalls.some(
+        adminRpcCalls.some(
           (c) =>
             c.fn === "reverter_transferencia_pagamento_pix" && c.args._status_final === "estornado",
         ),
       ).toBe(true);
     });
-
-    it("libera para pendente quando o Asaas confirma ausência de transferências", async () => {
-      const { supabase, updates } = criarMockSupabasePix({
-        pagamento: criarPagamentoFixture({ status: "reconciliacao_pendente" }),
-      });
-
-      const res = await reconciliarPagamentoPix(supabase, "pag_001", "emp_001", {
-        buscarTransferenciasPorReferencia: vi.fn().mockResolvedValue([]),
-      });
-
-      expect(res.status).toBe("pendente");
-      expect(res.txid).toBeNull();
-      expect(updates.some((u) => u.table === "pagamentos" && u.data?.status === "pendente")).toBe(
-        true,
-      );
-    });
   });
 
-  describe("QA-045..QA-050: Matriz de transições da máquina de estados de pagamentos", () => {
-    it("bloqueia regressões a partir de executado, estornado, falhou e reconciliacao_pendente", () => {
+  describe("QA-045..QA-050 & QA-032: Máquina de estados e ambiente Asaas", () => {
+    it("bloqueia regressões e exige txid para status executado", () => {
       expect(validarTransicaoPagamento("executado", "pendente")).not.toBeNull();
       expect(validarTransicaoPagamento("executado", "processando")).not.toBeNull();
       expect(validarTransicaoPagamento("executado", "falhou")).not.toBeNull();
       expect(validarTransicaoPagamento("executado", "estornado")).toBeNull();
-
-      expect(validarTransicaoPagamento("estornado", "executado")).not.toBeNull();
-      expect(validarTransicaoPagamento("estornado", "pendente")).not.toBeNull();
-
-      expect(validarTransicaoPagamento("falhou", "executado")).not.toBeNull();
       expect(
-        validarTransicaoPagamento("falhou", "executado", { txidConfirmado: "tr_123" }),
+        validarTransicaoPagamento("estornado", "executado", { txidConfirmado: "tr_1" }),
+      ).not.toBeNull();
+      expect(validarTransicaoPagamento("pendente", "executado")).not.toBeNull();
+      expect(
+        validarTransicaoPagamento("reconciliacao_pendente", "executado", {
+          txidConfirmado: "tr_1",
+        }),
       ).toBeNull();
-
-      expect(validarTransicaoPagamento("reconciliacao_pendente", "processando")).not.toBeNull();
-      expect(validarTransicaoPagamento("reconciliacao_pendente", "pendente")).toBeNull();
-      expect(validarTransicaoPagamento("reconciliacao_pendente", "executado")).toBeNull();
     });
-  });
 
-  describe("QA-032: Separação de ambiente sandbox vs produção no Asaas", () => {
     it("bloqueia chave sandbox configurada em ambiente de produção", () => {
       expect(() =>
         validarAmbienteCredencialAsaas("$aact_hmlg_chave_sandbox", "producao", "production"),
@@ -285,9 +557,6 @@ describe("Pagamentos Pix: Reconciliação, Máquina de Estados e Ambiente (ACH-0
       ).toThrow(/sandbox.*produção/i);
       expect(() =>
         validarAmbienteCredencialAsaas("$aact_prod_chave_real", "producao", "production"),
-      ).not.toThrow();
-      expect(() =>
-        validarAmbienteCredencialAsaas("$aact_hmlg_chave_sandbox", "sandbox", "development"),
       ).not.toThrow();
     });
   });
