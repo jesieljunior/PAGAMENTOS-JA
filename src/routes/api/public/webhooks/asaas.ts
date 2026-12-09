@@ -9,6 +9,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 
 import { gerarChaveWebhookAsaas, type EventoAsaasWebhook } from "@/lib/webhook-idempotencia";
+import { validarCobrancaAsaasRecebida } from "@/lib/validacao-asaas";
 
 type EventoAsaas = EventoAsaasWebhook;
 
@@ -208,139 +209,125 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               faturaPlataforma.status !== "pago" &&
               faturaPlataforma.status !== "paga"
             ) {
-              // Confirmação de segurança diretamente com a API oficial do Asaas
-              let cobrancaConfirmada = true;
-              let valorConfirmado = corpo.payment?.value ?? faturaPlataforma.total;
-
-              if (parceiroId) {
-                try {
-                  const { obterCobrancaAsaas } = await import("@/lib/asaas.server");
-                  const cobrancaOficial = await obterCobrancaAsaas(parceiroId);
-                  if (cobrancaOficial) {
-                    const statusValidos = new Set(["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"]);
-                    if (!statusValidos.has(cobrancaOficial.status)) {
-                      console.warn(
-                        `[webhook asaas] Cobrança ${parceiroId} não está em estado pago no Asaas (${cobrancaOficial.status}).`,
-                      );
-                      cobrancaConfirmada = false;
-                    }
-                    if (
-                      cobrancaOficial.externalReference &&
-                      cobrancaOficial.externalReference !== faturaPlataforma.id
-                    ) {
-                      console.error(
-                        `[webhook asaas] Discrepância de referência externa: cobrança ${parceiroId} referencia ${cobrancaOficial.externalReference}, mas fatura no banco é ${faturaPlataforma.id}`,
-                      );
-                      cobrancaConfirmada = false;
-                    }
-                    if (cobrancaOficial.value != null) {
-                      valorConfirmado = cobrancaOficial.value;
-                    }
-                  }
-                } catch (errApi) {
-                  console.warn(
-                    "[webhook asaas] Não foi possível consultar API Asaas diretamente:",
-                    errApi,
-                  );
-                }
+              if (!parceiroId) {
+                throw new Error("Webhook de fatura SaaS sem identificador da cobrança no Asaas.");
               }
 
-              if (cobrancaConfirmada) {
-                let liquidadaRpc = false;
-                try {
-                  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                  const { data: resRpc, error: errRpc } = await (supabaseAdmin.rpc as any)(
-                    "liquidar_fatura_plataforma_asaas",
-                    {
-                      _fatura_id: faturaPlataforma.id,
-                      _parceiro_id: parceiroId,
-                      _valor: valorConfirmado,
-                    },
-                  );
-                  if (!errRpc && resRpc && (resRpc as { ok?: boolean }).ok) {
-                    liquidadaRpc = true;
-                  }
-                } catch {
-                  liquidadaRpc = false;
-                }
+              // Fail-closed: somente a consulta oficial do Asaas pode confirmar o pagamento.
+              const { obterCobrancaAsaas } = await import("@/lib/asaas.server");
+              const cobrancaOficial = await obterCobrancaAsaas(parceiroId);
+              const validacao = validarCobrancaAsaasRecebida(cobrancaOficial, {
+                id: parceiroId,
+                externalReference: faturaPlataforma.id,
+                valor: Number(faturaPlataforma.total),
+              });
+              if (!validacao.ok) {
+                throw new Error(`Fatura SaaS não liquidada: ${validacao.motivo}`);
+              }
 
-                if (!liquidadaRpc) {
-                  const agora = new Date().toISOString();
-                  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                  await (supabaseAdmin.from("faturas_plataforma") as any)
-                    .update({
-                      status: "pago",
-                      referencia_provedor: parceiroId,
-                      provedor: "asaas",
-                      pago_em: agora,
-                      atualizado_em: agora,
-                    })
-                    .eq("id", faturaPlataforma.id);
-
-                  await supabaseAdmin
-                    .from("assinaturas")
-                    .update({
-                      status: "ativa",
-                      atualizado_em: agora,
-                    })
-                    .eq("empresa_id", faturaPlataforma.empresa_id);
-                }
+              // A RPC é a única via de liquidação: valida valor exato e atualiza
+              // fatura + assinatura atomicamente.
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              const { data: resRpc, error: errRpc } = await (supabaseAdmin.rpc as any)(
+                "liquidar_fatura_plataforma_asaas",
+                {
+                  _fatura_id: faturaPlataforma.id,
+                  _parceiro_id: parceiroId,
+                  _valor: validacao.valorConfirmado,
+                },
+              );
+              if (errRpc || !resRpc || !(resRpc as { ok?: boolean }).ok) {
+                console.error("[webhook asaas] Falha na RPC de liquidação SaaS:", errRpc ?? resRpc);
+                throw new Error("Não foi possível liquidar a fatura SaaS no banco. Evento será retentado.");
               }
             }
           }
 
-          // 2.1 Confirmação de cobrança de funding/cliente paga (Saldo operacional para repasse Pix)
+          // 2.1 Confirmação de cobrança de funding/cliente paga.
+          // Valor, referência e status são obtidos da API oficial do Asaas.
           if (PAGAS.has(evento) && corpo.payment?.id) {
-            const { data: cobranca } = await supabaseAdmin
+            const parceiroId = corpo.payment.id;
+            const { data: cobranca, error: erroBuscaCobranca } = await supabaseAdmin
               .from("cobrancas")
               .select("id, empresa_id, valor, status, descricao")
-              .eq("parceiro_cobranca_id", corpo.payment.id)
+              .eq("parceiro_cobranca_id", parceiroId)
               .maybeSingle();
 
+            if (erroBuscaCobranca) {
+              throw new Error(`Falha ao localizar cobrança local: ${erroBuscaCobranca.message}`);
+            }
+
             if (cobranca && cobranca.status !== "pago") {
-              const { data: taxaPendente } = await supabaseAdmin
+              const { obterCobrancaAsaas } = await import("@/lib/asaas.server");
+              const cobrancaOficial = await obterCobrancaAsaas(parceiroId);
+              const validacao = validarCobrancaAsaasRecebida(cobrancaOficial, {
+                id: parceiroId,
+                externalReference: cobranca.id,
+                valor: Number(cobranca.valor),
+              });
+              if (!validacao.ok) {
+                throw new Error(`Funding não creditado: ${validacao.motivo}`);
+              }
+
+              const { data: taxaPendente, error: erroBuscaTaxa } = await supabaseAdmin
                 .from("taxas_plataforma")
                 .select("id, valor")
                 .eq("cobranca_id", cobranca.id)
                 .eq("status", "pendente")
                 .maybeSingle();
+              if (erroBuscaTaxa) {
+                throw new Error(`Falha ao consultar taxa da cobrança: ${erroBuscaTaxa.message}`);
+              }
 
               const valorCredito = taxaPendente
                 ? Math.max(0, Number(cobranca.valor) - Number(taxaPendente.valor))
                 : Number(cobranca.valor);
 
-              await supabaseAdmin
+              const { error: erroAtualizarCobranca } = await supabaseAdmin
                 .from("cobrancas")
                 .update({ status: "pago", pago_em: new Date().toISOString() })
-                .eq("id", cobranca.id);
+                .eq("id", cobranca.id)
+                .neq("status", "pago");
+              if (erroAtualizarCobranca) {
+                throw new Error(`Falha ao atualizar cobrança: ${erroAtualizarCobranca.message}`);
+              }
 
-              await supabaseAdmin.from("movimentos_saldo").insert({
+              const { error: erroMovimento } = await supabaseAdmin.from("movimentos_saldo").insert({
                 empresa_id: cobranca.empresa_id,
                 tipo: "credito",
                 valor: valorCredito,
                 descricao: `Cobrança paga — ${cobranca.descricao}`,
                 cobranca_id: cobranca.id,
               });
+              if (erroMovimento) {
+                throw new Error(`Falha ao registrar crédito de funding: ${erroMovimento.message}`);
+              }
 
-              await supabaseAdmin
+              const { error: erroFunding } = await supabaseAdmin
                 .from("fundings")
                 .update({
                   status: "available",
                   valor_disponivel: valorCredito,
-                  referencia_parceiro: corpo.payment.id,
+                  referencia_parceiro: parceiroId,
                 })
                 .eq("cobranca_id", cobranca.id)
                 .eq("status", "pending");
+              if (erroFunding) {
+                throw new Error(`Falha ao liberar funding: ${erroFunding.message}`);
+              }
 
               if (taxaPendente) {
-                await supabaseAdmin
+                const { error: erroTaxa } = await supabaseAdmin
                   .from("taxas_plataforma")
                   .update({ status: "cobrada" })
-                  .eq("id", taxaPendente.id);
+                  .eq("id", taxaPendente.id)
+                  .eq("status", "pendente");
+                if (erroTaxa) {
+                  throw new Error(`Falha ao marcar taxa como cobrada: ${erroTaxa.message}`);
+                }
               }
             }
           }
-
           if (evento === "PAYMENT_OVERDUE" && corpo.payment?.id) {
             await supabaseAdmin
               .from("cobrancas")
