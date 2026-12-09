@@ -158,44 +158,82 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
         link = cobrancaRecuperada.invoiceUrl ?? null;
       }
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+      const { data: cobrancaLocalAtual, error: erroBuscarCobrancaLocal } = await supabaseAdmin
+        .from("cobrancas")
+        .select("id, status, parceiro_cobranca_id")
+        .eq("id", registro.id)
+        .maybeSingle();
 
-      // Persistir o ID remoto e o link antes de buscar o QR Code. Se a consulta
-      // do QR falhar, a recarga continua vinculada e não deve ser recriada.
+      if (erroBuscarCobrancaLocal || !cobrancaLocalAtual) {
+        throw new Error(
+          erroBuscarCobrancaLocal?.message ?? "Cobrança local não encontrada após criação no Asaas.",
+        );
+      }
+      if (
+        cobrancaLocalAtual.parceiro_cobranca_id &&
+        cobrancaLocalAtual.parceiro_cobranca_id !== cobrancaId
+      ) {
+        throw new Error(
+          "Cobrança local já está vinculada a outro pagamento do Asaas; requer reconciliação.",
+        );
+      }
+
+      // Preserva estados terminais caso o webhook tenha liquidado a cobrança
+      // enquanto esta chamada ainda aguardava a resposta do Asaas.
+      const statusPersistido =
+        cobrancaLocalAtual.status === "rascunho"
+          ? "aguardando_pagamento"
+          : cobrancaLocalAtual.status;
       const dadosCobranca = {
-        status: "aguardando_pagamento" as const,
+        status: statusPersistido,
         provedor_pagamento: "asaas",
         parceiro_cobranca_id: cobrancaId,
         link_pagamento: link,
         pix_copia_cola: null,
-        erro: null,
+        ...(cobrancaLocalAtual.status === "rascunho" ||
+        cobrancaLocalAtual.status === "aguardando_pagamento"
+          ? { erro: null }
+          : {}),
       };
-      const { data: cobrancaAtualizada, error: erroAtualizarCobranca } = await supabase
+
+      let atualizacaoCobranca = supabaseAdmin
         .from("cobrancas")
         .update(dadosCobranca)
         .eq("id", registro.id)
-        .select("id")
-        .maybeSingle();
+        .eq("status", cobrancaLocalAtual.status);
 
-      if (erroAtualizarCobranca || !cobrancaAtualizada) {
-        const { data: cobrancaAtualizadaAdmin, error: erroAtualizarAdmin } = await supabaseAdmin
+      if (cobrancaLocalAtual.parceiro_cobranca_id) {
+        atualizacaoCobranca = atualizacaoCobranca.eq(
+          "parceiro_cobranca_id",
+          cobrancaLocalAtual.parceiro_cobranca_id,
+        );
+      } else {
+        atualizacaoCobranca = atualizacaoCobranca.is("parceiro_cobranca_id", null);
+      }
+
+      const { data: cobrancaAtualizada, error: erroAtualizarCobranca } =
+        await atualizacaoCobranca.select("id").maybeSingle();
+
+      if (erroAtualizarCobranca) {
+        throw new Error(
+          `Cobrança criada no Asaas (${cobrancaId}), mas o vínculo local falhou: ${erroAtualizarCobranca.message}`,
+        );
+      }
+
+      if (!cobrancaAtualizada) {
+        const { data: estadoConcorrente, error: erroEstadoConcorrente } = await supabaseAdmin
           .from("cobrancas")
-          .update(dadosCobranca)
+          .select("status, parceiro_cobranca_id")
           .eq("id", registro.id)
-          .select("id")
           .maybeSingle();
 
-        if (erroAtualizarAdmin || !cobrancaAtualizadaAdmin) {
-          console.error(
-            "[saldo] Cobrança criada no Asaas, mas não foi possível persistir o vínculo:",
-            {
-              cobrancaAsaasId: cobrancaId,
-              erroAtualizarCobranca,
-              erroAtualizarAdmin,
-              linhaAtualizada: Boolean(cobrancaAtualizadaAdmin),
-            },
-          );
+        if (
+          erroEstadoConcorrente ||
+          !estadoConcorrente ||
+          estadoConcorrente.parceiro_cobranca_id !== cobrancaId
+        ) {
           throw new Error(
-            `Cobrança criada no Asaas (${cobrancaId}), mas o vínculo local falhou. Não crie outra recarga; solicite reconciliação.`,
+            "Cobrança criada no Asaas, mas outra atualização alterou o vínculo local. Não crie outra recarga; solicite reconciliação.",
           );
         }
       }
@@ -221,8 +259,7 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
         if (erroSalvarPix || !pixSalvo) {
           console.error(
             "[saldo] QR Code obtido, mas não foi possível persistir o payload:",
-            erroSalvarPix,
-            linhaAtualizada: Boolean(pixSalvo),
+            { erroSalvarPix, linhaAtualizada: Boolean(pixSalvo) },
           );
         }
       }
