@@ -459,6 +459,12 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                   );
                 }
 
+                if (cobrancaLocal && faturaLocal) {
+                  throw new Error(
+                    "Referência externa da cobrança está ambígua entre cobrança e fatura local.",
+                  );
+                }
+
                 if (
                   (cobrancaLocal && cobrancaOficial.externalReference !== cobrancaLocal.id) ||
                   (faturaLocal && cobrancaOficial.externalReference !== faturaLocal.id)
