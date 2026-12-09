@@ -202,20 +202,28 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
             } | null = null;
 
             if (faturaIdRef) {
-              const { data: f } = await supabaseAdmin
+              const { data: f, error: erroFaturaPorId } = await supabaseAdmin
                 .from("faturas_plataforma")
                 .select("id, status, total, empresa_id, referencia_provedor")
                 .eq("id", faturaIdRef)
                 .maybeSingle();
+              if (erroFaturaPorId) {
+                throw new Error(`Falha ao localizar fatura SaaS por ID: ${erroFaturaPorId.message}`);
+              }
               if (f) faturaPlataforma = f;
             }
 
             if (!faturaPlataforma && parceiroId) {
-              const { data: f } = await supabaseAdmin
+              const { data: f, error: erroFaturaPorReferencia } = await supabaseAdmin
                 .from("faturas_plataforma")
                 .select("id, status, total, empresa_id, referencia_provedor")
                 .eq("referencia_provedor", parceiroId)
                 .maybeSingle();
+              if (erroFaturaPorReferencia) {
+                throw new Error(
+                  `Falha ao localizar fatura SaaS por referência: ${erroFaturaPorReferencia.message}`,
+                );
+              }
               if (f) faturaPlataforma = f;
             }
 
