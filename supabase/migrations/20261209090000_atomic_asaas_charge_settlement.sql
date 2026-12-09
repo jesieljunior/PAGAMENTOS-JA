@@ -545,6 +545,13 @@ BEGIN
     RAISE EXCEPTION 'Estado final de transferência inválido.';
   END IF;
 
+  IF _transfer_id IS NULL
+     OR btrim(_transfer_id) = ''
+     OR _referencia_tentativa IS NULL
+     OR btrim(_referencia_tentativa) = '' THEN
+    RAISE EXCEPTION 'ID remoto e referência da tentativa são obrigatórios para reversão.';
+  END IF;
+
   SELECT id, valor, status, referencia_transferencia_ativa,
          parceiro_transferencia_id, txid_parceiro
     INTO v_pagamento
