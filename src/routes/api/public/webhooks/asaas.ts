@@ -362,71 +362,85 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               .neq("status", "paga");
           }
 
-          // 3. Transferências Pix: sucesso. Um evento de estorno já aplicado
-          // é terminal e não pode ser regredido por um DONE atrasado.
+          // 3. Transferências Pix: concilia o estado atual na API oficial.
+          // O evento pode chegar fora de ordem; o estado consultado prevalece
+          // sobre o rótulo do evento recebido, exceto o evento explícito de estorno.
           if (
-            (evento === "TRANSFER_DONE" || evento === "TRANSFER_CONFIRMED") &&
-            corpo.transfer?.externalReference
-          ) {
-            const pagamentoId = corpo.transfer.externalReference;
-            const { error: erroTransferenciaConcluida } = await supabaseAdmin
-              .from("pagamentos")
-              .update({
-                status: "executado",
-                executado_em: new Date().toISOString(),
-                txid_parceiro: corpo.transfer.id ?? null,
-                parceiro_transferencia_id: corpo.transfer.id ?? null,
-                erro: null,
-              })
-              .eq("id", pagamentoId)
-              .neq("status", "estornado");
-
-            if (erroTransferenciaConcluida) {
-              throw new Error(
-                `Falha ao registrar transferência concluída: ${erroTransferenciaConcluida.message}`,
-              );
-            }
-          }
-
-          // 4. Transferências Pix: falha/cancelamento/estorno exclusivamente
-          // pela RPC transacional; não existe fallback com updates separados.
-          if (
-            (evento === "TRANSFER_FAILED" ||
+            (evento === "TRANSFER_DONE" ||
+              evento === "TRANSFER_CONFIRMED" ||
+              evento === "TRANSFER_FAILED" ||
               evento === "TRANSFER_CANCELLED" ||
               evento === "TRANSFER_REVERSED") &&
             corpo.transfer?.externalReference
           ) {
-            const pagamentoId = corpo.transfer.externalReference;
-            const statusFinal = evento === "TRANSFER_REVERSED" ? "estornado" : "falhou";
-            const motivo =
-              corpo.transfer.failReason ||
-              (evento === "TRANSFER_REVERSED"
-                ? "Transferência estornada pelo banco recebedor."
-                : "Transferência cancelada/recusada pelo banco.");
-            const descricaoCredito = `Estorno de Pix (${statusFinal})`;
-
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const { data: resultadoReversao, error: erroReversao } =
-              await (supabaseAdmin.rpc as any)("reverter_transferencia_pagamento_pix", {
-                _pagamento_id: pagamentoId,
-                _status_final: statusFinal,
-                _motivo: motivo,
-                _descricao_credito: descricaoCredito,
-              });
-
-            if (
-              erroReversao ||
-              !resultadoReversao ||
-              !(resultadoReversao as { ok?: boolean }).ok
-            ) {
-              console.error(
-                "[webhook asaas] Falha na reversão transacional do Pix:",
-                erroReversao ?? resultadoReversao,
-              );
-              throw new Error(
-                "Não foi possível registrar o resultado da transferência. Evento será retentado.",
-              );
+            if (!corpo.transfer.id) {
+              throw new Error("Webhook de transferência sem ID do Asaas.");
             }
+
+            const { obterTransferenciaAsaas } = await import("@/lib/asaas.server");
+            const transferenciaAtual = await obterTransferenciaAsaas(corpo.transfer.id);
+            if (transferenciaAtual.id !== corpo.transfer.id) {
+              throw new Error("ID da transferência consultada diverge do evento.");
+            }
+
+            const pagamentoId = corpo.transfer.externalReference;
+            const statusAtual = transferenciaAtual.status.toUpperCase();
+
+            if (evento === "TRANSFER_REVERSED") {
+              const motivo =
+                corpo.transfer.failReason || "Transferência estornada pelo banco recebedor.";
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              const { data: resultado, error } = await (supabaseAdmin.rpc as any)(
+                "reverter_transferencia_pagamento_pix",
+                {
+                  _pagamento_id: pagamentoId,
+                  _status_final: "estornado",
+                  _motivo: motivo,
+                  _descricao_credito: "Estorno de Pix (estornado)",
+                },
+              );
+              if (error || !resultado || !(resultado as { ok?: boolean }).ok) {
+                throw new Error(
+                  error?.message ?? "Não foi possível registrar o estorno da transferência.",
+                );
+              }
+            } else if (statusAtual === "DONE") {
+              const { error } = await supabaseAdmin
+                .from("pagamentos")
+                .update({
+                  status: "executado",
+                  executado_em: new Date().toISOString(),
+                  txid_parceiro: transferenciaAtual.id,
+                  parceiro_transferencia_id: transferenciaAtual.id,
+                  erro: null,
+                })
+                .eq("id", pagamentoId)
+                .neq("status", "estornado");
+              if (error) {
+                throw new Error(`Falha ao registrar transferência concluída: ${error.message}`);
+              }
+            } else if (statusAtual === "FAILED" || statusAtual === "CANCELLED") {
+              const motivo =
+                transferenciaAtual.failReason ||
+                corpo.transfer.failReason ||
+                "Transferência recusada ou cancelada pelo Asaas.";
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              const { data: resultado, error } = await (supabaseAdmin.rpc as any)(
+                "reverter_transferencia_pagamento_pix",
+                {
+                  _pagamento_id: pagamentoId,
+                  _status_final: "falhou",
+                  _motivo: motivo,
+                  _descricao_credito: "Estorno de Pix (falhou)",
+                },
+              );
+              if (error || !resultado || !(resultado as { ok?: boolean }).ok) {
+                throw new Error(
+                  error?.message ?? "Não foi possível registrar a falha da transferência.",
+                );
+              }
+            }
+            // PENDING, SCHEDULED, BANK_PROCESSING e BLOCKED não são estados finais.
           }
 
           // 5. Marca o registro na tabela webhook_eventos como concluído com sucesso
