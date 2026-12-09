@@ -657,7 +657,7 @@ CREATE FUNCTION public.efetivar_pagamento_pix_db(
   _erro text,
   _chave_pix text,
   _descricao_debito text,
-  _referencia_tentativa text DEFAULT NULL
+  _referencia_tentativa text
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -671,6 +671,13 @@ DECLARE
 BEGIN
   IF auth.role() IS DISTINCT FROM 'service_role' THEN
     RAISE EXCEPTION 'Efetivação contábil de Pix permitida somente por service_role.';
+  END IF;
+
+  IF _txid IS NULL
+     OR btrim(_txid) = ''
+     OR _referencia_tentativa IS NULL
+     OR btrim(_referencia_tentativa) = '' THEN
+    RAISE EXCEPTION 'ID remoto e referência da tentativa são obrigatórios para efetivação.';
   END IF;
 
   -- 1. Consulta e validação da empresa real do pagamento
