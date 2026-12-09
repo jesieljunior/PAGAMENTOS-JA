@@ -121,9 +121,10 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
     if (errRpcTrava) {
       throw new Error(`Não foi possível adquirir o lock transacional do Pix: ${errRpcTrava.message}`);
     }
-    if (!rpcTrava || typeof rpcTrava !== "object" || !rpcTrava.ok) {
+    const resultadoTrava = rpcTrava as { ok?: boolean; erro?: string } | null;
+    if (!resultadoTrava?.ok) {
       throw new Error(
-        rpcTrava?.erro || "Pagamento já está em processamento ou não pode ser enviado.",
+        resultadoTrava?.erro || "Pagamento já está em processamento ou não pode ser enviado.",
       );
     }
     travaAdquirida = true;
