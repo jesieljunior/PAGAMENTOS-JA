@@ -387,6 +387,39 @@ BEGIN
     IF v_fatura.referencia_provedor IS DISTINCT FROM _parceiro_id THEN
       RAISE EXCEPTION 'Fatura já liquidada com outra cobrança do Asaas; requer reconciliação.';
     END IF;
+
+    -- Idempotência só é sucesso se a assinatura também estiver ativa.
+    IF v_fatura.assinatura_id IS NOT NULL THEN
+      SELECT id
+      INTO v_assinatura_id
+      FROM public.assinaturas
+      WHERE id = v_fatura.assinatura_id
+        AND empresa_id = v_fatura.empresa_id
+        AND plano_id = v_fatura.plano_id
+        AND status = 'ativa'
+      FOR UPDATE;
+
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Fatura paga sem assinatura ativa correspondente; requer reconciliação.';
+      END IF;
+    ELSE
+      SELECT count(*), (array_agg(id))[1]
+      INTO v_assinaturas_count, v_assinatura_id
+      FROM public.assinaturas
+      WHERE empresa_id = v_fatura.empresa_id
+        AND plano_id = v_fatura.plano_id
+        AND status = 'ativa';
+
+      IF v_assinaturas_count <> 1 THEN
+        RAISE EXCEPTION 'Fatura paga sem uma única assinatura ativa correspondente; requer reconciliação.';
+      END IF;
+
+      PERFORM 1
+      FROM public.assinaturas
+      WHERE id = v_assinatura_id
+      FOR UPDATE;
+    END IF;
+
     RETURN jsonb_build_object('ok', true, 'ja_paga', true, 'fatura_id', _fatura_id);
   END IF;
 
