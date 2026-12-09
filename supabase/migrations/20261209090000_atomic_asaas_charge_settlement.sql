@@ -205,6 +205,16 @@ BEGIN
     RAISE EXCEPTION 'Status local não permite liquidação: %', v_cobranca.status;
   END IF;
 
+  -- Taxas pertencem à mesma empresa da cobrança; não aceitar vínculos cruzados.
+  IF EXISTS (
+    SELECT 1
+    FROM public.taxas_plataforma
+    WHERE cobranca_id = _cobranca_id
+      AND empresa_id IS DISTINCT FROM v_cobranca.empresa_id
+  ) THEN
+    RAISE EXCEPTION 'Taxa vinculada à cobrança pertence a outra empresa.';
+  END IF;
+
   -- Pode haver mais de uma taxa vinculada à cobrança. Bloqueia todas e
   -- considera a soma das taxas pendentes/cobradas, sem escolher uma linha arbitrária.
   PERFORM id
