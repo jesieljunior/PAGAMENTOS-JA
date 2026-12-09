@@ -54,8 +54,20 @@ describe("idempotência de eventos Asaas", () => {
     ).toThrow("identificador único");
   });
 
-  it("não aceita ID vazio ou composto apenas por espaços", () => {
+  it("não aceita ID vazio, não textual ou excessivamente longo", () => {
     expect(() => gerarChaveWebhookAsaas({ id: "   " })).toThrow();
+    expect(() =>
+      gerarChaveWebhookAsaas({
+        id: 123 as unknown as string,
+        event: "PAYMENT_RECEIVED",
+      }),
+    ).toThrow();
+    expect(() =>
+      gerarChaveWebhookAsaas({
+        id: "x".repeat(201),
+        event: "PAYMENT_RECEIVED",
+      }),
+    ).toThrow();
   });
 });
 
