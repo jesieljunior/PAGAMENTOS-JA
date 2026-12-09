@@ -109,7 +109,7 @@ BEGIN
     RAISE EXCEPTION 'Valor recebido (%) diverge do valor da cobrança (%).', _valor, v_cobranca.valor;
   END IF;
 
-  IF v_cobranca.status NOT IN ('aguardando_pagamento', 'pago') THEN
+  IF v_cobranca.status NOT IN ('aguardando_pagamento', 'vencido', 'pago') THEN
     RAISE EXCEPTION 'Status local não permite liquidação: %', v_cobranca.status;
   END IF;
 
