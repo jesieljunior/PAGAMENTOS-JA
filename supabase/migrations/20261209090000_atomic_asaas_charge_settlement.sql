@@ -394,13 +394,15 @@ GRANT EXECUTE ON FUNCTION public.liquidar_fatura_plataforma_asaas(uuid, text, nu
 -- Eventos de transferência fora de ordem não podem regredir um Pix executado
 -- para falhou. Estorno é uma transição distinta e continua permitido.
 DROP FUNCTION IF EXISTS public.reverter_transferencia_pagamento_pix(uuid, text, text, text);
+DROP FUNCTION IF EXISTS public.reverter_transferencia_pagamento_pix(uuid, text, text, text, text);
 
 CREATE OR REPLACE FUNCTION public.reverter_transferencia_pagamento_pix(
   _pagamento_id uuid,
   _status_final text,
   _motivo text,
   _descricao_credito text DEFAULT NULL,
-  _transfer_id text DEFAULT NULL
+  _transfer_id text,
+  _referencia_tentativa text
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -422,7 +424,8 @@ BEGIN
     RAISE EXCEPTION 'Estado final de transferência inválido.';
   END IF;
 
-  SELECT id, valor, status
+  SELECT id, valor, status, referencia_transferencia_ativa,
+         parceiro_transferencia_id, txid_parceiro
     INTO v_pagamento
   FROM public.pagamentos
   WHERE id = _pagamento_id
@@ -435,6 +438,29 @@ BEGIN
   v_empresa_real := public.empresa_do_pagamento(_pagamento_id);
   IF v_empresa_real IS NULL THEN
     RETURN jsonb_build_object('ok', false, 'erro', 'Pagamento sem empresa vinculada.');
+  END IF;
+
+  IF _referencia_tentativa IS NULL
+     OR (
+       v_pagamento.referencia_transferencia_ativa IS DISTINCT FROM _referencia_tentativa
+       AND NOT (
+         v_pagamento.referencia_transferencia_ativa IS NULL
+         AND _referencia_tentativa = _pagamento_id::text
+       )
+     ) THEN
+    RETURN jsonb_build_object(
+      'ok', true,
+      'ignorado', true,
+      'status', v_pagamento.status::text,
+      'motivo', 'tentativa_substituida'
+    );
+  END IF;
+
+  IF (v_pagamento.parceiro_transferencia_id IS NOT NULL
+      AND v_pagamento.parceiro_transferencia_id IS DISTINCT FROM _transfer_id)
+     OR (v_pagamento.txid_parceiro IS NOT NULL
+      AND v_pagamento.txid_parceiro IS DISTINCT FROM _transfer_id) THEN
+    RAISE EXCEPTION 'ID remoto diverge da transferência já vinculada ao pagamento.';
   END IF;
 
   -- A chamada só é feita pelo webhook após consultar o estado atual no Asaas.
@@ -487,12 +513,19 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.reverter_transferencia_pagamento_pix(uuid, text, text, text, text)
+REVOKE ALL ON FUNCTION public.reverter_transferencia_pagamento_pix(uuid, text, text, text, text, text)
   FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.reverter_transferencia_pagamento_pix(uuid, text, text, text, text)
+GRANT EXECUTE ON FUNCTION public.reverter_transferencia_pagamento_pix(uuid, text, text, text, text, text)
   TO service_role;
 
-CREATE OR REPLACE FUNCTION public.efetivar_pagamento_pix_db(
+REVOKE ALL ON FUNCTION public.efetivar_pagamento_pix_db(uuid, uuid, text, text, timestamptz, text, text, text, text)
+  FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.efetivar_pagamento_pix_db(uuid, uuid, text, text, timestamptz, text, text, text, text)
+  TO authenticated, service_role;
+
+DROP FUNCTION IF EXISTS public.efetivar_pagamento_pix_db(uuid, uuid, text, text, timestamptz, text, text, text);
+
+CREATE FUNCTION public.efetivar_pagamento_pix_db(
   _pagamento_id uuid,
   _empresa_id uuid,
   _status_final text,
@@ -500,7 +533,8 @@ CREATE OR REPLACE FUNCTION public.efetivar_pagamento_pix_db(
   _executado_em timestamptz,
   _erro text,
   _chave_pix text,
-  _descricao_debito text
+  _descricao_debito text,
+  _referencia_tentativa text DEFAULT NULL
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -549,7 +583,8 @@ BEGIN
     END IF;
   END IF;
 
-  SELECT id, valor, status
+  SELECT id, valor, status, referencia_transferencia_ativa,
+         parceiro_transferencia_id, txid_parceiro
   INTO v_pagamento
   FROM public.pagamentos
   WHERE id = _pagamento_id
@@ -557,6 +592,24 @@ BEGIN
 
   IF NOT FOUND THEN
     RETURN jsonb_build_object('ok', false, 'erro', 'Pagamento não encontrado.');
+  END IF;
+
+  IF _referencia_tentativa IS NOT NULL
+     AND v_pagamento.referencia_transferencia_ativa IS DISTINCT FROM _referencia_tentativa THEN
+    RETURN jsonb_build_object(
+      'ok', true,
+      'ignorado', true,
+      'status', v_pagamento.status::text,
+      'motivo', 'tentativa_substituida'
+    );
+  END IF;
+
+  IF _txid IS NOT NULL
+     AND ((v_pagamento.parceiro_transferencia_id IS NOT NULL
+           AND v_pagamento.parceiro_transferencia_id IS DISTINCT FROM _txid)
+       OR (v_pagamento.txid_parceiro IS NOT NULL
+           AND v_pagamento.txid_parceiro IS DISTINCT FROM _txid)) THEN
+    RAISE EXCEPTION 'ID remoto diverge da transferência já vinculada ao pagamento.';
   END IF;
 
   -- Estados terminais não podem ser regredidos por uma resposta antiga do POST.
