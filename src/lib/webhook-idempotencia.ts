@@ -35,7 +35,7 @@ export function tokenWebhookAsaasConfiguracaoValida(esperado: string | undefined
     esperado.length < 32 ||
     esperado.length > 255 ||
     /\s/.test(esperado) ||
-    esperado.startsWith("$aact_") ||
+    esperado.toLowerCase().startsWith("$aact_") ||
     /(.)\1{3}/s.test(esperado)
   ) {
     return false;
