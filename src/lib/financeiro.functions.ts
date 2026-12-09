@@ -143,11 +143,14 @@ export const sincronizarCobranca = createServerFn({ method: "POST" })
     const { exigirCapacidade } = await import("./autorizacao.server");
     await exigirCapacidade(supabase, userId, "financeiro.gerenciar");
     const contextoEmpresa = requireOrganizationContext(context);
-    const { data: cobranca } = await supabase
+    const { data: cobranca, error: erroBuscaCobranca } = await supabase
       .from("cobrancas")
       .select("id, empresa_id, valor, status, parceiro_cobranca_id, descricao")
       .eq("id", data.id)
       .maybeSingle();
+    if (erroBuscaCobranca) {
+      throw new Error(`Falha ao consultar cobrança: ${erroBuscaCobranca.message}`);
+    }
     if (!cobranca) throw new Error("Cobrança não encontrada.");
     if (cobranca.empresa_id !== contextoEmpresa.empresaId) {
       throw new Error("Cobrança não pertence à sua agência.");
