@@ -340,3 +340,98 @@ $$;
 
 REVOKE ALL ON FUNCTION public.liquidar_fatura_plataforma_asaas(uuid, text, numeric) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.liquidar_fatura_plataforma_asaas(uuid, text, numeric) TO service_role;
+
+
+-- Eventos de transferência fora de ordem não podem regredir um Pix executado
+-- para falhou. Estorno é uma transição distinta e continua permitido.
+CREATE OR REPLACE FUNCTION public.reverter_transferencia_pagamento_pix(
+  _pagamento_id uuid,
+  _status_final text,
+  _motivo text,
+  _descricao_credito text DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_pagamento record;
+  v_mov_debito record;
+  v_status_enum public.status_pagamento;
+  v_empresa_real uuid;
+  v_tem_debito boolean := false;
+BEGIN
+  IF auth.role() IS DISTINCT FROM 'service_role' THEN
+    RAISE EXCEPTION 'Reversão de transferência permitida somente por service_role.';
+  END IF;
+
+  IF _status_final NOT IN ('falhou', 'estornado') THEN
+    RAISE EXCEPTION 'Estado final de transferência inválido.';
+  END IF;
+
+  SELECT id, valor, status
+    INTO v_pagamento
+  FROM public.pagamentos
+  WHERE id = _pagamento_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', false, 'erro', 'Pagamento não encontrado.');
+  END IF;
+
+  v_empresa_real := public.empresa_do_pagamento(_pagamento_id);
+  IF v_empresa_real IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'erro', 'Pagamento sem empresa vinculada.');
+  END IF;
+
+  -- Um evento FAILED/CANCELLED atrasado nunca desfaz uma confirmação DONE.
+  -- Um evento REVERSED, por outro lado, pode estornar uma transferência executada.
+  IF v_pagamento.status = 'executado' AND _status_final = 'falhou' THEN
+    RETURN jsonb_build_object('ok', true, 'ignorado', true, 'motivo', 'transferencia_ja_executada');
+  END IF;
+
+  IF v_pagamento.status = 'estornado' AND _status_final = 'falhou' THEN
+    RETURN jsonb_build_object('ok', true, 'ignorado', true, 'motivo', 'transferencia_ja_estornada');
+  END IF;
+
+  v_status_enum := _status_final::public.status_pagamento;
+
+  UPDATE public.pagamentos
+  SET status = v_status_enum,
+      erro = _motivo,
+      atualizado_em = now()
+  WHERE id = _pagamento_id;
+
+  SELECT id, valor
+    INTO v_mov_debito
+  FROM public.movimentos_saldo
+  WHERE pagamento_id = _pagamento_id AND tipo = 'debito'
+  LIMIT 1;
+  v_tem_debito := FOUND;
+
+  IF v_tem_debito THEN
+    INSERT INTO public.movimentos_saldo (
+      empresa_id, tipo, valor, descricao, pagamento_id
+    ) VALUES (
+      v_empresa_real,
+      'credito',
+      v_mov_debito.valor,
+      COALESCE(_descricao_credito, 'Estorno de Pix (' || _status_final || ')'),
+      _pagamento_id
+    )
+    ON CONFLICT DO NOTHING;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'status', v_status_enum::text,
+    'estornado', _status_final = 'estornado' AND v_tem_debito
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.reverter_transferencia_pagamento_pix(uuid, text, text, text)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.reverter_transferencia_pagamento_pix(uuid, text, text, text)
+  TO service_role;
