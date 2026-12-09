@@ -40,6 +40,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_fundings_cobranca
   ON public.fundings (cobranca_id)
   WHERE cobranca_id IS NOT NULL;
 
+-- Identifica cada tentativa de transferência separadamente. Eventos de uma
+-- tentativa anterior não podem alterar uma tentativa nova do mesmo pagamento.
+ALTER TABLE public.pagamentos
+  ADD COLUMN IF NOT EXISTS referencia_transferencia_ativa text;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_pagamentos_referencia_transferencia_ativa
+  ON public.pagamentos (referencia_transferencia_ativa)
+  WHERE referencia_transferencia_ativa IS NOT NULL;
+
 -- A RPC SaaS existente grava 'pago' e o webhook grava 'vencida',
 -- mas a constraint original aceitava apenas 'paga' e 'atrasada'.
 -- Mantém os valores legados e inclui os estados efetivamente usados.
@@ -655,17 +664,6 @@ BEGIN
 
   IF v_pagamento.status = 'processando' THEN
     RETURN jsonb_build_object('ok', false, 'erro', 'Pagamento já está sendo processado.');
-  END IF;
-
-  IF v_pagamento.status = 'falhou'
-     AND (
-       v_pagamento.parceiro_transferencia_id IS NOT NULL
-       OR v_pagamento.txid_parceiro IS NOT NULL
-     ) THEN
-    RETURN jsonb_build_object(
-      'ok', false,
-      'erro', 'A tentativa anterior possui transferência registrada no Asaas. Reconcilie antes de reenviar.'
-    );
   END IF;
 
   IF v_pagamento.status NOT IN ('pendente', 'agendado', 'falhou') THEN
