@@ -269,7 +269,13 @@ export function normalizarChavePix(chave: string): {
   return { chave: chaveFormatada, tipo };
 }
 
-export type TransferenciaAsaas = { id: string; status: string; failReason?: string };
+export type TransferenciaAsaas = {
+  id: string;
+  status: string;
+  value?: number;
+  externalReference?: string;
+  failReason?: string;
+};
 
 /** Consulta pontual do estado atual da transferência para conciliar eventos fora de ordem. */
 export async function obterTransferenciaAsaas(transferenciaId: string) {
