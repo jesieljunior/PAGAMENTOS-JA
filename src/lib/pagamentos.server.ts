@@ -114,11 +114,20 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
         "iniciar_processamento_pagamento_pix",
         { _pagamento_id: pagamento.id },
       );
-      if (!errRpcTrava && rpcTrava && typeof rpcTrava === "object") {
+      if (errRpcTrava) {
+        if (
+          !errRpcTrava.message.includes("function") &&
+          !errRpcTrava.message.includes("does not exist")
+        ) {
+          throw new Error(errRpcTrava.message);
+        }
+      } else if (rpcTrava && typeof rpcTrava === "object") {
         if (!rpcTrava.ok) {
           throw new Error(rpcTrava.erro || "Pagamento já em processamento.");
         }
         travaAdquirida = true;
+      } else {
+        throw new Error("Não foi possível confirmar o bloqueio do pagamento.");
       }
     } catch (e) {
       if (
@@ -147,18 +156,19 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
           "Pagamento já está sendo processado por outra solicitação ou não está pendente.",
         );
       }
+      travaAdquirida = true;
     }
 
     const { transferirPix, AsaasError } = await import("./asaas.server");
     tentativaTransferenciaIniciada = true;
-    let transferencia;
+    let transferencia: import("./asaas.server").TransferenciaAsaas;
     try {
       transferencia = await transferirPix({
-      valor,
-      chavePix,
-      descricao: `Já — ${freelancer?.nome ?? "freelancer"} · ${evento?.nome ?? "evento"}`,
-      referenciaExterna: pagamento.id,
-      chaveIdempotencia: pagamento.chave_idempotencia,
+        valor,
+        chavePix,
+        descricao: `Já — ${freelancer?.nome ?? "freelancer"} · ${evento?.nome ?? "evento"}`,
+        referenciaExterna: pagamento.id,
+        chaveIdempotencia: pagamento.chave_idempotencia,
       });
       transferenciaCriada = true;
     } catch (erroParceiro) {
