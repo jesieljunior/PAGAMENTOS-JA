@@ -2347,6 +2347,43 @@ export type Database = {
       [_ in never]: never;
     };
     Functions: {
+      efetivar_pagamento_pix_db: {
+        Args: {
+          _chave_pix: string | null;
+          _descricao_debito: string;
+          _empresa_id: string | null;
+          _erro: string | null;
+          _executado_em: string | null;
+          _pagamento_id: string;
+          _referencia_tentativa?: string | null;
+          _status_final: string;
+          _txid: string | null;
+        };
+        Returns: Json;
+      };
+      iniciar_processamento_pagamento_pix: {
+        Args: { _pagamento_id: string };
+        Returns: Json;
+      };
+      liquidar_cobranca_asaas: {
+        Args: { _cobranca_id: string; _parceiro_id: string; _valor: number };
+        Returns: Json;
+      };
+      liquidar_fatura_plataforma_asaas: {
+        Args: { _fatura_id: string; _parceiro_id: string; _valor?: number | null };
+        Returns: Json;
+      };
+      reverter_transferencia_pagamento_pix: {
+        Args: {
+          _descricao_credito: string;
+          _motivo: string;
+          _pagamento_id: string;
+          _referencia_tentativa: string;
+          _status_final: string;
+          _transfer_id: string;
+        };
+        Returns: Json;
+      };
       abrir_ciclo_cobranca: { Args: { _empresa_id: string }; Returns: string };
       obter_contexto_ponto_por_token: { Args: { _token: string }; Returns: Json };
       ciclo_da_empresa: {
