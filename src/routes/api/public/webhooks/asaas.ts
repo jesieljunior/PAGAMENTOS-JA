@@ -353,6 +353,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               }
             }
 
+          if (!faturaPlataforma) {
           // 2.1 Liquidação atômica de cobrança de aporte/cliente.
           // A confirmação vem sempre da consulta oficial ao Asaas; o banco
           // serializa a cobrança e efetiva razão, funding e taxa numa RPC única.
@@ -489,6 +490,8 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 }
               }
             }
+          }
+
           }
 
           // 3. Transferências Pix: concilia o estado atual na API oficial.
