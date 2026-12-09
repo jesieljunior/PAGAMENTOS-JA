@@ -168,10 +168,11 @@ export const sincronizarCobranca = createServerFn({ method: "POST" })
       throw new Error(`Cobrança não pode ser creditada: ${validacao.motivo}`);
     }
 
-    // A mesma RPC do webhook é a única via de crédito: evita que a
-    // sincronização manual contorne a atomicidade ou credite duas vezes.
+    // A RPC é restrita a service_role. A autorização e a propriedade da
+    // cobrança já foram verificadas acima com o cliente autenticado.
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const { data: resultadoLiquidacao, error: erroLiquidacao } = await (supabase.rpc as any)(
+    const { data: resultadoLiquidacao, error: erroLiquidacao } = await (supabaseAdmin.rpc as any)(
       "liquidar_cobranca_asaas",
       {
         _cobranca_id: cobranca.id,
