@@ -34,7 +34,12 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
 
         const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
         const evento = corpo.event ?? "";
-        const chaveIdempotencia = gerarChaveWebhookAsaas(corpo);
+        let chaveIdempotencia: string;
+        try {
+          chaveIdempotencia = gerarChaveWebhookAsaas(corpo);
+        } catch {
+          return new Response("Webhook sem ID único do evento", { status: 400 });
+        }
 
         // 1. Aquisição atômica da chave de idempotência no banco ANTES de qualquer efeito financeiro.
         let eventoExistente: {
@@ -101,15 +106,29 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               console.error(
                 `[webhook asaas] Evento ${chaveIdempotencia} atingiu o limite de ${tentativas} tentativas. Registrando para reconciliação manual.`,
               );
+              // A atualização do limite também usa CAS para não sobrescrever
+              // uma retomada que outra instância tenha acabado de adquirir.
               // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              await (supabaseAdmin as any)
+              const { data: limiteAtualizado, error: erroLimite } = await (supabaseAdmin as any)
                 .from("webhook_eventos")
                 .update({
                   status: "falhou",
                   erro: `Limite de tentativas excedido (${tentativas}). Requer reconciliação manual.`,
                   atualizado_em: new Date().toISOString(),
                 })
-                .eq("id", eventoExistente.id);
+                .eq("id", eventoExistente.id)
+                .eq("status", eventoExistente.status)
+                .eq("atualizado_em", eventoExistente.atualizado_em)
+                .eq("tentativas", tentativas)
+                .select("id");
+
+              if (erroLimite) {
+                console.error("[webhook asaas] Falha ao registrar limite de tentativas:", erroLimite);
+                return new Response("Erro ao atualizar estado do webhook", { status: 500 });
+              }
+              if (!limiteAtualizado || limiteAtualizado.length === 0) {
+                return new Response("ok", { status: 200 });
+              }
               return new Response(
                 "Limite de tentativas excedido para o evento. Requer reconciliação manual.",
                 { status: 500 },
@@ -123,10 +142,13 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               .update({
                 status: "processando",
                 tentativas: tentativas + 1,
+                erro: null,
                 atualizado_em: new Date().toISOString(),
               })
               .eq("id", eventoExistente.id)
               .eq("status", eventoExistente.status)
+              .eq("atualizado_em", eventoExistente.atualizado_em)
+              .eq("tentativas", tentativas)
               .select("id");
 
             if (!casUpdate || (Array.isArray(casUpdate) && casUpdate.length === 0)) {
