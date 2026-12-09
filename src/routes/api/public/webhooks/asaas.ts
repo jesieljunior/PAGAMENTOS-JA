@@ -421,6 +421,29 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
             }
 
             const pagamentoId = corpo.transfer.externalReference;
+            if (transferenciaAtual.externalReference !== pagamentoId) {
+              throw new Error("Referência externa da transferência diverge do pagamento local.");
+            }
+
+            const { data: pagamentoLocal, error: erroPagamentoLocal } = await supabaseAdmin
+              .from("pagamentos")
+              .select("id, valor")
+              .eq("id", pagamentoId)
+              .maybeSingle();
+            if (erroPagamentoLocal || !pagamentoLocal) {
+              throw new Error(
+                erroPagamentoLocal?.message ?? "Pagamento local da transferência não encontrado.",
+              );
+            }
+            if (
+              typeof transferenciaAtual.value !== "number" ||
+              !Number.isFinite(transferenciaAtual.value) ||
+              Math.round(transferenciaAtual.value * 100) !==
+                Math.round(Number(pagamentoLocal.valor) * 100)
+            ) {
+              throw new Error("Valor da transferência no Asaas diverge do pagamento local.");
+            }
+
             const statusAtual = transferenciaAtual.status.toUpperCase();
 
             if (evento === "TRANSFER_REVERSED") {
