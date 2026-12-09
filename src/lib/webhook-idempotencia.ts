@@ -1,4 +1,5 @@
 export type EventoAsaasWebhook = {
+  id?: string;
   event?: string;
   payment?: {
     id?: string;
@@ -12,25 +13,15 @@ export type EventoAsaasWebhook = {
   };
 };
 
-function normalizarValor(value: unknown): string {
-  if (value == null) return "";
-  if (typeof value === "string") return value.trim();
-  if (typeof value === "number") return Number.isFinite(value) ? value.toString() : "";
-  return JSON.stringify(value);
-}
-
+/**
+ * O Asaas fornece um identificador único por evento. Não derive a chave
+ * de status, valor ou recurso: eventos distintos sobre a mesma cobrança
+ * precisam continuar sendo processados independentemente.
+ */
 export function gerarChaveWebhookAsaas(payload: EventoAsaasWebhook): string {
-  const evento = payload.event ?? "";
-  const payment = payload.payment ?? {};
-  const transfer = payload.transfer ?? {};
-
-  const partes = [
-    "asaas-webhook",
-    evento,
-    normalizarValor(payment.id ?? payment.externalReference ?? ""),
-    normalizarValor(transfer.id ?? transfer.externalReference ?? ""),
-    normalizarValor(payment.value ?? ""),
-  ];
-
-  return partes.join(":");
+  const id = payload.id?.trim();
+  if (!id) {
+    throw new Error("Webhook Asaas sem identificador único do evento.");
+  }
+  return `asaas:${id}`;
 }
