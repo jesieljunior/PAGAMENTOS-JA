@@ -1,4 +1,10 @@
 -- Liquidação transacional de cobranças de saldo/cliente via Asaas.
+
+-- Garante que o provedor usado pela RPC exista também em bancos
+-- reconstruídos somente a partir do histórico de migrations.
+ALTER TABLE public.cobrancas
+  ADD COLUMN IF NOT EXISTS provedor_pagamento text NOT NULL DEFAULT 'asaas';
+
 -- Toda a operação ocorre em uma transação PostgreSQL: cobrança, funding,
 -- taxa e movimento contábil. A linha da cobrança serializa callbacks concorrentes.
 
