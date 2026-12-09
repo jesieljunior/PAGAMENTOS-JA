@@ -439,7 +439,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
 
             const { data: pagamentoLocal, error: erroPagamentoLocal } = await supabaseAdmin
               .from("pagamentos")
-              .select("id, valor, parceiro_transferencia_id")
+              .select("id, valor, parceiro_transferencia_id, txid_parceiro")
               .eq("id", pagamentoId)
               .maybeSingle();
             if (erroPagamentoLocal || !pagamentoLocal) {
@@ -448,8 +448,10 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               );
             }
             if (
-              pagamentoLocal.parceiro_transferencia_id &&
-              pagamentoLocal.parceiro_transferencia_id !== transferenciaAtual.id
+              (pagamentoLocal.parceiro_transferencia_id &&
+                pagamentoLocal.parceiro_transferencia_id !== transferenciaAtual.id) ||
+              (pagamentoLocal.txid_parceiro &&
+                pagamentoLocal.txid_parceiro !== transferenciaAtual.id)
             ) {
               throw new Error(
                 "Pagamento já está vinculado a outra transferência do Asaas; requer reconciliação.",
