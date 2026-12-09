@@ -156,7 +156,8 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
           ) {
             if (tentativas >= 5) {
               console.error(
-                `[webhook asaas] Evento ${chaveIdempotencia} atingiu o limite de ${tentativas} tentativas. Registrando para reconciliação manual.`,
+                `[webhook asaas] Evento ${chaveIdempotencia} atingiu o limite de ${tentativas} tentativas. ` +
+                  "Registrando para reconciliação manual.",
               );
               // A atualização do limite também usa CAS para não sobrescrever
               // uma retomada que outra instância tenha acabado de adquirir.
@@ -294,7 +295,8 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
 
               if (faturaJaPaga && faturaPlataforma.referencia_provedor !== parceiroId) {
                 console.warn(
-                  `[webhook asaas] ALERTA: cobrança duplicada ou referência ausente para a fatura ${faturaPlataforma.id}. Original: ${faturaPlataforma.referencia_provedor ?? "ausente"}, Nova: ${parceiroId}`,
+                  `[webhook asaas] ALERTA: cobrança duplicada ou referência ausente para a fatura ${faturaPlataforma.id}. ` +
+                    `Original: ${faturaPlataforma.referencia_provedor ?? "ausente"}, Nova: ${parceiroId}`,
                 );
                 const { error: erroAuditoria } = await supabaseAdmin
                   .from("logs_auditoria")
