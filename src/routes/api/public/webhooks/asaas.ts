@@ -442,19 +442,27 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 );
               }
             } else if (statusAtual === "DONE") {
-              const { error } = await supabaseAdmin
-                .from("pagamentos")
-                .update({
-                  status: "executado",
-                  executado_em: new Date().toISOString(),
-                  txid_parceiro: transferenciaAtual.id,
-                  parceiro_transferencia_id: transferenciaAtual.id,
-                  erro: null,
-                })
-                .eq("id", pagamentoId)
-                .neq("status", "estornado");
-              if (error) {
-                throw new Error(`Falha ao registrar transferência concluída: ${error.message}`);
+              // A mesma RPC usada no envio garante o débito no razão.
+              // Se o envio original criou a transferência mas falhou ao gravar
+              // o débito, o webhook repara essa lacuna sem duplicar movimento.
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              const { data: resultado, error } = await (supabaseAdmin.rpc as any)(
+                "efetivar_pagamento_pix_db",
+                {
+                  _pagamento_id: pagamentoId,
+                  _empresa_id: null,
+                  _status_final: "executado",
+                  _txid: transferenciaAtual.id,
+                  _executado_em: new Date().toISOString(),
+                  _erro: null,
+                  _chave_pix: null,
+                  _descricao_debito: "Pix confirmado via webhook Asaas",
+                },
+              );
+              if (error || !resultado || !(resultado as { ok?: boolean }).ok) {
+                throw new Error(
+                  error?.message ?? "Falha ao registrar transferência concluída no razão.",
+                );
               }
             } else if (statusAtual === "FAILED" || statusAtual === "CANCELLED") {
               const motivo =
