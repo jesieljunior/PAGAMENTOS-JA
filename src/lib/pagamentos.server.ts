@@ -272,7 +272,8 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
         .update({ status: statusConservador, erro: erroPersistido })
         .eq("id", pagamento.id)
         .neq("status", "executado")
-        .neq("status", "estornado");
+        .neq("status", "estornado")
+        .neq("status", "falhou");
 
       if (erroPersistencia) {
         console.error(
