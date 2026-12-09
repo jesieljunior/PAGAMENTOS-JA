@@ -22,8 +22,8 @@ export type EventoAsaasWebhook = {
  */
 export function gerarChaveWebhookAsaas(payload: EventoAsaasWebhook): string {
   const id = typeof payload.id === "string" ? payload.id.trim() : "";
-  if (!id) {
-    throw new Error("Webhook Asaas sem identificador único do evento.");
+  if (!id || id.length > 200 || /\\s/.test(id)) {
+    throw new Error("Webhook Asaas sem identificador único válido do evento.");
   }
   return `asaas:${id}`;
 }
