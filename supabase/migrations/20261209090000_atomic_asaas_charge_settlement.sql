@@ -400,7 +400,7 @@ CREATE OR REPLACE FUNCTION public.reverter_transferencia_pagamento_pix(
   _pagamento_id uuid,
   _status_final text,
   _motivo text,
-  _descricao_credito text DEFAULT NULL,
+  _descricao_credito text,
   _transfer_id text,
   _referencia_tentativa text
 )
@@ -517,11 +517,6 @@ REVOKE ALL ON FUNCTION public.reverter_transferencia_pagamento_pix(uuid, text, t
   FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.reverter_transferencia_pagamento_pix(uuid, text, text, text, text, text)
   TO service_role;
-
-REVOKE ALL ON FUNCTION public.efetivar_pagamento_pix_db(uuid, uuid, text, text, timestamptz, text, text, text, text)
-  FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION public.efetivar_pagamento_pix_db(uuid, uuid, text, text, timestamptz, text, text, text, text)
-  TO authenticated, service_role;
 
 DROP FUNCTION IF EXISTS public.efetivar_pagamento_pix_db(uuid, uuid, text, text, timestamptz, text, text, text);
 
@@ -665,7 +660,12 @@ BEGIN
 
   RETURN jsonb_build_object('ok', true, 'status', v_status_enum::text);
 END;
-$$;
+$;
+
+REVOKE ALL ON FUNCTION public.efetivar_pagamento_pix_db(uuid, uuid, text, text, timestamptz, text, text, text, text)
+  FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.efetivar_pagamento_pix_db(uuid, uuid, text, text, timestamptz, text, text, text, text)
+  TO authenticated, service_role;
 
 
 CREATE OR REPLACE FUNCTION public.iniciar_processamento_pagamento_pix(_pagamento_id uuid)
