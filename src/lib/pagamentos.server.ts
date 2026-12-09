@@ -89,6 +89,10 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
 
   const valor = Number(pagamento.valor);
   const empresaDestino = empresaResolvida;
+  let travaAdquirida = false;
+  let tentativaTransferenciaIniciada = false;
+  let transferenciaCriada = false;
+  let falhaAsaasConhecida = false;
   try {
     if (!Number.isFinite(valor) || valor < 0.01) {
       throw new Error("Pagamento inválido: corrija o fechamento para um valor mínimo de R$ 0,01.");
@@ -105,7 +109,6 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
       );
 
     // 1. Bloqueio atômico de concorrência antes de chamar o parceiro Asaas
-    let travaAdquirida = false;
     try {
       const { data: rpcTrava, error: errRpcTrava } = await supabase.rpc(
         "iniciar_processamento_pagamento_pix",
@@ -146,14 +149,22 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
       }
     }
 
-    const { transferirPix } = await import("./asaas.server");
-    const transferencia = await transferirPix({
+    const { transferirPix, AsaasError } = await import("./asaas.server");
+    tentativaTransferenciaIniciada = true;
+    let transferencia;
+    try {
+      transferencia = await transferirPix({
       valor,
       chavePix,
       descricao: `Já — ${freelancer?.nome ?? "freelancer"} · ${evento?.nome ?? "evento"}`,
       referenciaExterna: pagamento.id,
       chaveIdempotencia: pagamento.chave_idempotencia,
-    });
+      });
+      transferenciaCriada = true;
+    } catch (erroParceiro) {
+      falhaAsaasConhecida = erroParceiro instanceof AsaasError && erroParceiro.status >= 400 && erroParceiro.status < 500;
+      throw erroParceiro;
+    }
 
     // Avalia se o status retornado pelo Asaas é terminal ou intermediário
     const statusAsaas = (transferencia.status ?? "").toUpperCase();
@@ -232,10 +243,28 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
     };
   } catch (e) {
     const mensagem = e instanceof Error ? e.message : "Falha ao enviar o Pix.";
-    await supabase
-      .from("pagamentos")
-      .update({ status: "falhou", erro: mensagem })
-      .eq("id", pagamento.id);
+    if (travaAdquirida) {
+      // Depois de iniciar a chamada ao Asaas, timeout/rede/5xx não provam
+      // que a transferência falhou. E, se a transferência foi criada mas a
+      // RPC local falhou, também não podemos liberar nova tentativa como falha.
+      const resultadoIncerto =
+        transferenciaCriada || (tentativaTransferenciaIniciada && !falhaAsaasConhecida);
+      const statusConservador = resultadoIncerto ? "processando" : "falhou";
+      const erroPersistido = resultadoIncerto
+        ? `Resultado da transferência ainda não confirmado no Asaas. Não tente novamente até reconciliar. Detalhe: ${mensagem}`
+        : mensagem;
+
+      const { error: erroPersistencia } = await supabase
+        .from("pagamentos")
+        .update({ status: statusConservador, erro: erroPersistido })
+        .eq("id", pagamento.id)
+        .neq("status", "executado")
+        .neq("status", "estornado");
+
+      if (erroPersistencia) {
+        console.error("[pagamentos] Falha ao persistir estado conservador do Pix:", erroPersistencia);
+      }
+    }
     throw new Error(mensagem);
   }
 }
