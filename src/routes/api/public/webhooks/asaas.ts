@@ -324,8 +324,8 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                   );
                 }
               } else {
-                // Também executa a RPC no caminho idempotente: ela confirma
-                // que a assinatura continua ativa quando a fatura já está paga.
+                // Também executa a RPC no caminho idempotente para validar
+                // o vínculo histórico sem reativar uma assinatura cancelada.
                 const { obterCobrancaAsaas } = await import("@/lib/asaas.server");
                 const cobrancaOficial = await obterCobrancaAsaas(parceiroId);
                 const validacao = validarCobrancaAsaasRecebida(cobrancaOficial, {
@@ -366,8 +366,11 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               const parceiroId = corpo.payment.id;
               const { data: cobrancaPorParceiro, error: erroBuscaCobranca } = await supabaseAdmin
                 .from("cobrancas")
-                .select("id, empresa_id, valor, status, descricao, parceiro_cobranca_id")
+                .select(
+                  "id, empresa_id, valor, status, descricao, parceiro_cobranca_id, provedor_pagamento",
+                )
                 .eq("parceiro_cobranca_id", parceiroId)
+                .eq("provedor_pagamento", "asaas")
                 .maybeSingle();
 
               if (erroBuscaCobranca) {
@@ -429,8 +432,8 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
           }
 
           if (evento === "PAYMENT_OVERDUE" && corpo.payment?.id) {
-              // O rótulo do evento pode chegar fora de ordem. O estado atual da API
-              // oficial prevalece; não regride um pagamento que já foi recebido.
+            // O rótulo do evento pode chegar fora de ordem. O estado atual da API
+            // oficial prevalece; não regride um pagamento que já foi recebido.
               const { obterCobrancaAsaas } = await import("@/lib/asaas.server");
               const cobrancaOficial = await obterCobrancaAsaas(corpo.payment.id);
               if (cobrancaOficial.id !== corpo.payment.id) {
