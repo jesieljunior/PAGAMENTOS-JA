@@ -203,9 +203,25 @@ BEGIN
     END IF;
 
     IF v_cobranca.tipo = 'aporte_agencia'
-       AND (v_funding.status <> 'available'
-         OR round(v_funding.valor_disponivel, 2) <> v_valor_liquido
-         OR v_funding.referencia_parceiro IS DISTINCT FROM _parceiro_id) THEN
+       AND (
+         v_funding.status NOT IN (
+           'available',
+           'partially_reserved',
+           'reserved',
+           'consumed',
+           'refund_pending',
+           'refunded'
+         )
+         OR round(v_funding.valor_total, 2) <> round(v_cobranca.valor, 2)
+         OR round(
+           COALESCE(v_funding.valor_disponivel, 0)
+           + COALESCE(v_funding.valor_reservado, 0)
+           + COALESCE(v_funding.valor_utilizado, 0)
+           + COALESCE(v_funding.valor_devolvido, 0),
+           2
+         ) <> v_valor_liquido
+         OR v_funding.referencia_parceiro IS DISTINCT FROM _parceiro_id
+       ) THEN
       RAISE EXCEPTION 'Cobrança consta paga, mas o funding diverge; requer reconciliação.';
     END IF;
 
