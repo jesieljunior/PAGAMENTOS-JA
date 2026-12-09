@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { valoresMonetariosIguaisEmCentavos } from "./validacao-asaas";
 
 /**
  * Núcleo do Pix de saída ao freelancer sem taxa percentual da Já.
@@ -193,6 +194,15 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
         referenciaExterna: referenciaTransferencia,
       });
       transferenciaCriada = true;
+      if (
+        !transferencia.id ||
+        transferencia.externalReference !== referenciaTransferencia ||
+        !valoresMonetariosIguaisEmCentavos(transferencia.value, valor)
+      ) {
+        throw new Error(
+          "Resposta da transferência no Asaas não corresponde à tentativa enviada. Pagamento mantido em processamento para reconciliação.",
+        );
+      }
     } catch (erroParceiro) {
       falhaAsaasConhecida =
         erroParceiro instanceof AsaasError &&
