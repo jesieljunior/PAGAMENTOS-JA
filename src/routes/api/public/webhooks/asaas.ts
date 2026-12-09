@@ -520,11 +520,11 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 if (cobrancaLocal) {
                   const { error } = await supabaseAdmin
                     .from("cobrancas")
-                     .update({
-                    status: "vencido",
-                    provedor_pagamento: "asaas",
-                    parceiro_cobranca_id: corpo.payment.id,
-                  })
+                    .update({
+                      status: "vencido",
+                      provedor_pagamento: "asaas",
+                      parceiro_cobranca_id: corpo.payment.id,
+                    })
                     .eq("id", cobrancaLocal.id)
                     .in("status", ["rascunho", "aguardando_pagamento"]);
                   if (error) {
@@ -535,12 +535,12 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 if (faturaLocal) {
                   const { error } = await supabaseAdmin
                     .from("faturas_plataforma")
-                     .update({
-                    status: "vencida",
-                    provedor: "asaas",
-                    referencia_provedor: corpo.payment.id,
-                    atualizado_em: new Date().toISOString(),
-                  })
+                    .update({
+                      status: "vencida",
+                      provedor: "asaas",
+                      referencia_provedor: corpo.payment.id,
+                      atualizado_em: new Date().toISOString(),
+                    })
                     .eq("id", faturaLocal.id)
                     .in("status", ["pendente", "atrasada", "aguardando_pagamento"]);
                   if (error) {
