@@ -88,8 +88,13 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
     }
 
     try {
-      const { garantirClienteAsaas, criarCobrancaAsaas, obterPixQrCode } =
-        await import("./asaas.server");
+      const {
+        garantirClienteAsaas,
+        criarCobrancaAsaas,
+        buscarCobrancaPorReferencia,
+        obterCobrancaAsaas,
+        obterPixQrCode,
+      } = await import("./asaas.server");
 
       const clienteAsaasId = await garantirClienteAsaas({
         nome: empresa.nome,
@@ -99,15 +104,59 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
         referenciaExterna: empresaId,
       });
 
-      const cobranca = await criarCobrancaAsaas({
-        clienteAsaasId,
-        valor: data.valor,
-        forma: data.forma,
-        vencimento,
-        descricao: "Recarga de saldo Já",
-        referenciaExterna: registro.id,
-      });
-      const link = cobranca.invoiceUrl ?? cobranca.bankSlipUrl ?? null;
+      let cobrancaId: string;
+      let link: string | null;
+
+      try {
+        const cobrancaCriada = await criarCobrancaAsaas({
+          clienteAsaasId,
+          valor: data.valor,
+          forma: data.forma,
+          vencimento,
+          descricao: "Recarga de saldo Já",
+          referenciaExterna: registro.id,
+        });
+        cobrancaId = cobrancaCriada.id;
+        link = cobrancaCriada.invoiceUrl ?? cobrancaCriada.bankSlipUrl ?? null;
+      } catch (erroCriacao) {
+        // O POST pode ter sido concluído no Asaas mesmo que a resposta tenha
+        // expirado. Pesquisa pela referência local antes de considerar nova
+        // cobrança ou orientar o usuário a tentar novamente.
+        let resultadoBusca;
+        try {
+          resultadoBusca = await buscarCobrancaPorReferencia(registro.id);
+        } catch (erroBusca) {
+          const detalhe = erroBusca instanceof Error ? erroBusca.message : "falha na consulta";
+          throw new Error(
+            `Resultado da criação da recarga é desconhecido (${detalhe}). Não crie outra recarga; solicite reconciliação.`,
+          );
+        }
+
+        const idEncontrado = resultadoBusca.data[0]?.id;
+        if (!idEncontrado) {
+          const detalhe =
+            erroCriacao instanceof Error ? erroCriacao.message : "erro não identificado";
+          throw new Error(
+            `Asaas não confirmou se a cobrança foi criada (${detalhe}). Não crie outra recarga até reconciliar a referência ${registro.id}.`,
+          );
+        }
+
+        const cobrancaRecuperada = await obterCobrancaAsaas(idEncontrado);
+        if (
+          cobrancaRecuperada.id !== idEncontrado ||
+          cobrancaRecuperada.externalReference !== registro.id ||
+          typeof cobrancaRecuperada.value !== "number" ||
+          !Number.isFinite(cobrancaRecuperada.value) ||
+          Math.round(cobrancaRecuperada.value * 100) !== Math.round(data.valor * 100)
+        ) {
+          throw new Error(
+            `Cobrança encontrada no Asaas não corresponde à recarga local ${registro.id}; requer reconciliação.`,
+          );
+        }
+
+        cobrancaId = cobrancaRecuperada.id;
+        link = cobrancaRecuperada.invoiceUrl ?? null;
+      }
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
       // Persistir o ID remoto e o link antes de buscar o QR Code. Se a consulta
@@ -115,7 +164,7 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
       const dadosCobranca = {
         status: "aguardando_pagamento" as const,
         provedor_pagamento: "asaas",
-        parceiro_cobranca_id: cobranca.id,
+        parceiro_cobranca_id: cobrancaId,
         link_pagamento: link,
         pix_copia_cola: null,
         erro: null,
@@ -139,14 +188,14 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
           console.error(
             "[saldo] Cobrança criada no Asaas, mas não foi possível persistir o vínculo:",
             {
-              cobrancaAsaasId: cobranca.id,
+              cobrancaAsaasId: cobrancaId,
               erroAtualizarCobranca,
               erroAtualizarAdmin,
               linhaAtualizada: Boolean(cobrancaAtualizadaAdmin),
             },
           );
           throw new Error(
-            `Cobrança criada no Asaas (${cobranca.id}), mas o vínculo local falhou. Não crie outra recarga; solicite reconciliação.`,
+            `Cobrança criada no Asaas (${cobrancaId}), mas o vínculo local falhou. Não crie outra recarga; solicite reconciliação.`,
           );
         }
       }
@@ -154,7 +203,7 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
       let pix: Awaited<ReturnType<typeof obterPixQrCode>> | null = null;
       if (data.forma === "pix") {
         try {
-          pix = await obterPixQrCode(cobranca.id);
+          pix = await obterPixQrCode(cobrancaId);
         } catch (erroQr) {
           const mensagemQr =
             erroQr instanceof Error ? erroQr.message : "Falha ao consultar QR Code Pix.";
