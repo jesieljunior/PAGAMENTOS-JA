@@ -61,7 +61,7 @@ function createSupabaseAdminClient() {
   const rawUrl = (
     process.env["SUPABASE_URL"] ||
     process.env["VITE_SUPABASE_URL"] ||
-    "https://rutmjtmirwcyoroyjqdy.supabase.co"
+    "https://vqkpirqipvigyqxdanau.supabase.co"
   )
     .trim()
     .replace(/^["']|["']$/g, "");

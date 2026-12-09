@@ -43,7 +43,7 @@ function createSupabaseClient() {
     process.env["SUPABASE_URL"];
   const SUPABASE_URL = !isPlaceholder(rawUrl)
     ? rawUrl!
-    : "https://rutmjtmirwcyoroyjqdy.supabase.co";
+    : "https://vqkpirqipvigyqxdanau.supabase.co";
 
   const rawKey =
     (typeof import.meta !== "undefined" && import.meta?.env?.["VITE_SUPABASE_PUBLISHABLE_KEY"]) ||
@@ -51,7 +51,7 @@ function createSupabaseClient() {
     process.env["SUPABASE_PUBLISHABLE_KEY"];
   const SUPABASE_PUBLISHABLE_KEY = !isPlaceholder(rawKey)
     ? rawKey!
-    : "sb_publishable_qjse4h33OMOJeWDxd95jHg_b3fwRmrf";
+    : "sb_publishable_kSrIm2-vOW0quRfq-3KMRQ_s7sBRze9";
 
   if (
     typeof import.meta !== "undefined" &&

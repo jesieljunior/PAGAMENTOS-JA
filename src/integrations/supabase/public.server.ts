@@ -30,13 +30,13 @@ function isPlaceholder(value?: string | null): boolean {
 
 export function createSupabasePublicClient() {
   const rawUrl = process.env["SUPABASE_URL"] || process.env["VITE_SUPABASE_URL"];
-  const url = !isPlaceholder(rawUrl) ? rawUrl! : "https://rutmjtmirwcyoroyjqdy.supabase.co";
+  const url = !isPlaceholder(rawUrl) ? rawUrl! : "https://vqkpirqipvigyqxdanau.supabase.co";
 
   const rawKey =
     process.env["SUPABASE_PUBLISHABLE_KEY"] || process.env["VITE_SUPABASE_PUBLISHABLE_KEY"];
   const apiKey = !isPlaceholder(rawKey)
     ? rawKey!
-    : "sb_publishable_qjse4h33OMOJeWDxd95jHg_b3fwRmrf";
+    : "sb_publishable_kSrIm2-vOW0quRfq-3KMRQ_s7sBRze9";
 
   return createClient<Database>(url, apiKey, {
     global: { fetch: createSupabaseFetch(apiKey) },

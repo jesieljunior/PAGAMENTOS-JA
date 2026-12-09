@@ -43,13 +43,13 @@ export const requireSupabaseAuth = createMiddleware({ type: "function" }).server
     const rawUrl = process.env["SUPABASE_URL"] || process.env["VITE_SUPABASE_URL"];
     const SUPABASE_URL = !isPlaceholder(rawUrl)
       ? rawUrl!
-      : "https://rutmjtmirwcyoroyjqdy.supabase.co";
+      : "https://vqkpirqipvigyqxdanau.supabase.co";
 
     const rawKey =
       process.env["SUPABASE_PUBLISHABLE_KEY"] || process.env["VITE_SUPABASE_PUBLISHABLE_KEY"];
     const SUPABASE_PUBLISHABLE_KEY = !isPlaceholder(rawKey)
       ? rawKey!
-      : "sb_publishable_qjse4h33OMOJeWDxd95jHg_b3fwRmrf";
+      : "sb_publishable_kSrIm2-vOW0quRfq-3KMRQ_s7sBRze9";
 
     if (!SUPABASE_URL || !SUPABASE_PUBLISHABLE_KEY) {
       const missing = [
