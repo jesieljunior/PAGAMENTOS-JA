@@ -121,7 +121,9 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
       { _pagamento_id: pagamento.id },
     );
     if (errRpcTrava) {
-      throw new Error(`Não foi possível adquirir o lock transacional do Pix: ${errRpcTrava.message}`);
+      throw new Error(
+        `Não foi possível adquirir o lock transacional do Pix: ${errRpcTrava.message}`,
+      );
     }
     const resultadoTrava = rpcTrava as { ok?: boolean; erro?: string } | null;
     if (!resultadoTrava?.ok) {
@@ -275,9 +277,7 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
           status?: string;
         } | null;
         if (!resultadoReversao?.ok) {
-          throw new Error(
-            resultadoReversao?.erro || "Falha na reversão transacional do Pix.",
-          );
+          throw new Error(resultadoReversao?.erro || "Falha na reversão transacional do Pix.");
         }
         statusEfetivo = resultadoReversao.status ?? statusFinal;
         erroMsg = motivo;
