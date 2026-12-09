@@ -190,7 +190,7 @@ BEGIN
 
   v_valor_liquido := round(v_cobranca.valor - v_taxa_total, 2);
 
-  IF v_valor_liquido <= 0 THEN
+  IF v_cobranca.status <> 'pago' AND v_valor_liquido <= 0 THEN
     RAISE EXCEPTION 'Taxas da plataforma consomem todo o valor recebido ou excedem a cobrança.';
   END IF;
 
@@ -243,13 +243,16 @@ BEGIN
     FROM public.movimentos_saldo
     WHERE cobranca_id = _cobranca_id AND tipo = 'credito';
 
-    IF v_valor_liquido > 0 THEN
-      IF NOT FOUND
-         OR v_movimento.empresa_id IS DISTINCT FROM v_cobranca.empresa_id
-         OR round(v_movimento.valor, 2) <> v_valor_liquido THEN
-        RAISE EXCEPTION 'Cobrança consta paga, mas o crédito contábil diverge; requer reconciliação.';
-      END IF;
-    ELSIF FOUND THEN
+    IF NOT FOUND
+       OR v_movimento.empresa_id IS DISTINCT FROM v_cobranca.empresa_id
+       OR v_movimento.valor <= 0 THEN
+      RAISE EXCEPTION 'Cobrança consta paga, mas o crédito contábil diverge; requer reconciliação.';
+    END IF;
+
+    -- O movimento é a referência do líquido já liquidado. Não recalcular o
+    -- valor com taxas mutáveis em reentregas de um pagamento concluído.
+    v_valor_liquido := v_movimento.valor;
+    IF v_valor_liquido <= 0 THEN
       RAISE EXCEPTION 'Cobrança sem valor líquido, mas existe crédito contábil; requer reconciliação.';
     END IF;
 
