@@ -111,15 +111,36 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
       const pix = data.forma === "pix" ? await obterPixQrCode(cobranca.id) : null;
       const link = cobranca.invoiceUrl ?? cobranca.bankSlipUrl ?? null;
 
-      await supabase
+      const dadosCobranca = {
+        status: "aguardando_pagamento" as const,
+        provedor_pagamento: "asaas",
+        parceiro_cobranca_id: cobranca.id,
+        link_pagamento: link,
+        pix_copia_cola: pix?.payload ?? null,
+        erro: null,
+      };
+      const { error: erroAtualizarCobranca } = await supabase
         .from("cobrancas")
-        .update({
-          status: "aguardando_pagamento",
-          parceiro_cobranca_id: cobranca.id,
-          link_pagamento: link,
-          pix_copia_cola: pix?.payload ?? null,
-        })
+        .update(dadosCobranca)
         .eq("id", registro.id);
+
+      if (erroAtualizarCobranca) {
+        const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+        const { error: erroAtualizarAdmin } = await supabaseAdmin
+          .from("cobrancas")
+          .update(dadosCobranca)
+          .eq("id", registro.id);
+
+        if (erroAtualizarAdmin) {
+          console.error(
+            "[saldo] Cobrança criada no Asaas, mas não foi possível persistir o vínculo:",
+            { cobrancaAsaasId: cobranca.id, erroAtualizarCobranca, erroAtualizarAdmin },
+          );
+          throw new Error(
+            `Cobrança criada no Asaas (${cobranca.id}), mas o vínculo local falhou. Não crie outra recarga; solicite reconciliação.`,
+          );
+        }
+      }
 
       return {
         id: registro.id,
@@ -129,7 +150,14 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
       };
     } catch (e) {
       const mensagem = e instanceof Error ? e.message : "Falha no parceiro de pagamento.";
-      await supabase.from("cobrancas").update({ erro: mensagem }).eq("id", registro.id);
+      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+      const { error: erroPersistirFalha } = await supabaseAdmin
+        .from("cobrancas")
+        .update({ erro: mensagem })
+        .eq("id", registro.id);
+      if (erroPersistirFalha) {
+        console.error("[saldo] Não foi possível persistir o erro da recarga:", erroPersistirFalha);
+      }
       throw new Error(mensagem);
     }
   });
