@@ -148,6 +148,42 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_fundings_cobranca
   ON public.fundings (cobranca_id)
   WHERE cobranca_id IS NOT NULL;
 
+DO $
+BEGIN
+  IF EXISTS (
+    SELECT provedor_pagamento, parceiro_cobranca_id
+    FROM public.cobrancas
+    WHERE parceiro_cobranca_id IS NOT NULL
+      AND provedor_pagamento IS NOT NULL
+    GROUP BY provedor_pagamento, parceiro_cobranca_id
+    HAVING count(*) > 1
+  ) THEN
+    RAISE EXCEPTION
+      'IDs de cobrança do mesmo provedor estão associados a múltiplas cobranças locais; reconcilie antes da migration.';
+  END IF;
+
+  IF EXISTS (
+    SELECT provedor, referencia_provedor
+    FROM public.faturas_plataforma
+    WHERE referencia_provedor IS NOT NULL
+      AND provedor IS NOT NULL
+    GROUP BY provedor, referencia_provedor
+    HAVING count(*) > 1
+  ) THEN
+    RAISE EXCEPTION
+      'Referências de fatura do mesmo provedor estão duplicadas; reconcilie antes da migration.';
+  END IF;
+END;
+$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_cobrancas_provedor_parceiro
+  ON public.cobrancas (provedor_pagamento, parceiro_cobranca_id)
+  WHERE provedor_pagamento IS NOT NULL AND parceiro_cobranca_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_faturas_provedor_referencia
+  ON public.faturas_plataforma (provedor, referencia_provedor)
+  WHERE provedor IS NOT NULL AND referencia_provedor IS NOT NULL;
+
 -- Identifica cada tentativa de transferência separadamente. Eventos de uma
 -- tentativa anterior não podem alterar uma tentativa nova do mesmo pagamento.
 ALTER TABLE public.pagamentos
