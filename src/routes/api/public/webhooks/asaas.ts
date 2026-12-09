@@ -208,6 +208,22 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
         }
 
         try {
+          if (
+            PAGAS.has(evento) &&
+            (!corpo.payment?.id || !corpo.payment.externalReference)
+          ) {
+            throw new Error("Webhook de pagamento recebido sem ID ou referência externa.");
+          }
+          if (evento === "PAYMENT_OVERDUE" && !corpo.payment?.id) {
+            throw new Error("Webhook PAYMENT_OVERDUE sem ID da cobrança.");
+          }
+          if (
+            evento.startsWith("TRANSFER_") &&
+            (!corpo.transfer?.id || !corpo.transfer.externalReference)
+          ) {
+            throw new Error("Webhook de transferência sem ID ou referência externa.");
+          }
+
           // 2. Confirmação de fatura SaaS da plataforma (Planos e Assinaturas Já)
           if (PAGAS.has(evento) && (corpo.payment?.id || corpo.payment?.externalReference)) {
             const faturaIdRef = corpo.payment.externalReference;
@@ -470,18 +486,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
           // 3. Transferências Pix: concilia o estado atual na API oficial.
           // O evento pode chegar fora de ordem; o estado consultado prevalece
           // sobre o rótulo do evento recebido, exceto o evento explícito de estorno.
-          if (
-            (evento === "TRANSFER_CREATED" ||
-              evento === "TRANSFER_PENDING" ||
-              evento === "TRANSFER_IN_BANK_PROCESSING" ||
-              evento === "TRANSFER_BLOCKED" ||
-              evento === "TRANSFER_DONE" ||
-              evento === "TRANSFER_CONFIRMED" ||
-              evento === "TRANSFER_FAILED" ||
-              evento === "TRANSFER_CANCELLED" ||
-              evento === "TRANSFER_REVERSED") &&
-            corpo.transfer?.externalReference
-          ) {
+          if (evento.startsWith("TRANSFER_")) {
             if (!corpo.transfer.id) {
               throw new Error("Webhook de transferência sem ID do Asaas.");
             }
