@@ -36,7 +36,7 @@ type RpcAdminWebhook = (
 }>;
 
 // PAYMENT_CONFIRMED fica fora: o Asaas informa que o saldo ainda não está disponível nesse estado.
-const PAGAS = new Set(["PAYMENT_RECEIVED", "PAYMENT_RECEIVED_IN_CASH"]);
+const PAGAS = new Set(["PAYMENT_RECEIVED"]);
 
 export const Route = createFileRoute("/api/public/webhooks/asaas")({
   server: {
