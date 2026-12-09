@@ -354,143 +354,143 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
             }
 
           if (!faturaPlataforma) {
-          // 2.1 Liquidação atômica de cobrança de aporte/cliente.
-          // A confirmação vem sempre da consulta oficial ao Asaas; o banco
-          // serializa a cobrança e efetiva razão, funding e taxa numa RPC única.
-          if (PAGAS.has(evento) && corpo.payment?.id) {
-            const parceiroId = corpo.payment.id;
-            const { data: cobrancaPorParceiro, error: erroBuscaCobranca } = await supabaseAdmin
-              .from("cobrancas")
-              .select("id, empresa_id, valor, status, descricao, parceiro_cobranca_id")
-              .eq("parceiro_cobranca_id", parceiroId)
-              .maybeSingle();
-
-            if (erroBuscaCobranca) {
-              throw new Error(`Falha ao localizar cobrança local: ${erroBuscaCobranca.message}`);
-            }
-
-            let cobranca = cobrancaPorParceiro;
-            if (!cobranca && corpo.payment.externalReference) {
-              // O webhook pode chegar antes de persistirmos o ID do Asaas na
-              // cobrança local. A referência externa permite localizar a linha
-              // criada antes da chamada remota; a RPC fará o vínculo atômico.
-              const { data: cobrancaPorReferencia, error: erroBuscaPorReferencia } =
-                await supabaseAdmin
-                  .from("cobrancas")
-                  .select("id, empresa_id, valor, status, descricao, parceiro_cobranca_id")
-                  .eq("id", corpo.payment.externalReference)
-                  .maybeSingle();
-
-              if (erroBuscaPorReferencia) {
-                throw new Error(
-                  `Falha ao localizar cobrança pela referência externa: ${erroBuscaPorReferencia.message}`,
-                );
-              }
-              cobranca = cobrancaPorReferencia;
-            }
-
-            if (cobranca) {
-              const { obterCobrancaAsaas } = await import("@/lib/asaas.server");
-              const cobrancaOficial = await obterCobrancaAsaas(parceiroId);
-              const validacao = validarCobrancaAsaasRecebida(cobrancaOficial, {
-                id: parceiroId,
-                externalReference: cobranca.id,
-                valor: Number(cobranca.valor),
-              });
-              if (!validacao.ok) {
-                throw new Error(`Cobrança não liquidada: ${validacao.motivo}`);
-              }
-
-              const { data: resultadoLiquidacao, error: erroLiquidacao } = await rpcAdmin(
-                "liquidar_cobranca_asaas",
-                {
-                  _cobranca_id: cobranca.id,
-                  _parceiro_id: parceiroId,
-                  _valor: validacao.valorConfirmado,
-                },
-              );
-
-              if (erroLiquidacao || !resultadoLiquidacao || !resultadoLiquidacao.ok) {
-                console.error(
-                  "[webhook asaas] Falha na liquidação atômica da cobrança:",
-                  erroLiquidacao ?? resultadoLiquidacao,
-                );
-                throw new Error(
-                  "Não foi possível liquidar a cobrança no banco. Evento será retentado.",
-                );
-              }
-            }
-          }
-
-          if (evento === "PAYMENT_OVERDUE" && corpo.payment?.id) {
-            // O rótulo do evento pode chegar fora de ordem. O estado atual da API
-            // oficial prevalece; não regride um pagamento que já foi recebido.
-            const { obterCobrancaAsaas } = await import("@/lib/asaas.server");
-            const cobrancaOficial = await obterCobrancaAsaas(corpo.payment.id);
-            if (cobrancaOficial.id !== corpo.payment.id) {
-              throw new Error("ID da cobrança vencida consultada diverge do evento.");
-            }
-
-            if (cobrancaOficial.status !== "OVERDUE") {
-              console.info(
-                "[webhook asaas] Evento PAYMENT_OVERDUE antigo ignorado; estado remoto atual:",
-                cobrancaOficial.status,
-              );
-            } else {
-              const { data: cobrancaLocal, error: erroBuscaCobranca } = await supabaseAdmin
+            // 2.1 Liquidação atômica de cobrança de aporte/cliente.
+            // A confirmação vem sempre da consulta oficial ao Asaas; o banco
+            // serializa a cobrança e efetiva razão, funding e taxa numa RPC única.
+            if (PAGAS.has(evento) && corpo.payment?.id) {
+              const parceiroId = corpo.payment.id;
+              const { data: cobrancaPorParceiro, error: erroBuscaCobranca } = await supabaseAdmin
                 .from("cobrancas")
-                .select("id")
-                .eq("parceiro_cobranca_id", corpo.payment.id)
+                .select("id, empresa_id, valor, status, descricao, parceiro_cobranca_id")
+                .eq("parceiro_cobranca_id", parceiroId)
                 .maybeSingle();
+
               if (erroBuscaCobranca) {
-                throw new Error(
-                  `Falha ao localizar cobrança vencida: ${erroBuscaCobranca.message}`,
-                );
+                throw new Error(`Falha ao localizar cobrança local: ${erroBuscaCobranca.message}`);
               }
 
-              const { data: faturaLocal, error: erroBuscaFatura } = await supabaseAdmin
-                .from("faturas_plataforma")
-                .select("id")
-                .eq("referencia_provedor", corpo.payment.id)
-                .maybeSingle();
-              if (erroBuscaFatura) {
-                throw new Error(
-                  `Falha ao localizar fatura vencida: ${erroBuscaFatura.message}`,
-                );
-              }
+              let cobranca = cobrancaPorParceiro;
+              if (!cobranca && corpo.payment.externalReference) {
+                // O webhook pode chegar antes de persistirmos o ID do Asaas na
+                // cobrança local. A referência externa permite localizar a linha
+                // criada antes da chamada remota; a RPC fará o vínculo atômico.
+                const { data: cobrancaPorReferencia, error: erroBuscaPorReferencia } =
+                  await supabaseAdmin
+                    .from("cobrancas")
+                    .select("id, empresa_id, valor, status, descricao, parceiro_cobranca_id")
+                    .eq("id", corpo.payment.externalReference)
+                    .maybeSingle();
 
-              if (
-                (cobrancaLocal && cobrancaOficial.externalReference !== cobrancaLocal.id) ||
-                (faturaLocal && cobrancaOficial.externalReference !== faturaLocal.id)
-              ) {
-                throw new Error(
-                  "Referência externa da cobrança vencida diverge do registro local.",
-                );
-              }
-
-              if (cobrancaLocal) {
-                const { error } = await supabaseAdmin
-                  .from("cobrancas")
-                  .update({ status: "vencido" })
-                  .eq("id", cobrancaLocal.id)
-                  .in("status", ["rascunho", "aguardando_pagamento"]);
-                if (error) {
-                  throw new Error(`Falha ao marcar cobrança vencida: ${error.message}`);
+                if (erroBuscaPorReferencia) {
+                  throw new Error(
+                    `Falha ao localizar cobrança pela referência externa: ${erroBuscaPorReferencia.message}`,
+                  );
                 }
+                cobranca = cobrancaPorReferencia;
               }
 
-              if (faturaLocal) {
-                const { error } = await supabaseAdmin
-                  .from("faturas_plataforma")
-                  .update({ status: "vencida", atualizado_em: new Date().toISOString() })
-                  .eq("id", faturaLocal.id)
-                  .in("status", ["pendente", "atrasada", "aguardando_pagamento"]);
-                if (error) {
-                  throw new Error(`Falha ao marcar fatura SaaS vencida: ${error.message}`);
+              if (cobranca) {
+                const { obterCobrancaAsaas } = await import("@/lib/asaas.server");
+                const cobrancaOficial = await obterCobrancaAsaas(parceiroId);
+                const validacao = validarCobrancaAsaasRecebida(cobrancaOficial, {
+                  id: parceiroId,
+                  externalReference: cobranca.id,
+                  valor: Number(cobranca.valor),
+                });
+                if (!validacao.ok) {
+                  throw new Error(`Cobrança não liquidada: ${validacao.motivo}`);
+                }
+
+                const { data: resultadoLiquidacao, error: erroLiquidacao } = await rpcAdmin(
+                  "liquidar_cobranca_asaas",
+                  {
+                    _cobranca_id: cobranca.id,
+                    _parceiro_id: parceiroId,
+                    _valor: validacao.valorConfirmado,
+                  },
+                );
+
+                if (erroLiquidacao || !resultadoLiquidacao || !resultadoLiquidacao.ok) {
+                  console.error(
+                    "[webhook asaas] Falha na liquidação atômica da cobrança:",
+                    erroLiquidacao ?? resultadoLiquidacao,
+                  );
+                  throw new Error(
+                    "Não foi possível liquidar a cobrança no banco. Evento será retentado.",
+                  );
                 }
               }
             }
-          }
+
+            if (evento === "PAYMENT_OVERDUE" && corpo.payment?.id) {
+              // O rótulo do evento pode chegar fora de ordem. O estado atual da API
+              // oficial prevalece; não regride um pagamento que já foi recebido.
+              const { obterCobrancaAsaas } = await import("@/lib/asaas.server");
+              const cobrancaOficial = await obterCobrancaAsaas(corpo.payment.id);
+              if (cobrancaOficial.id !== corpo.payment.id) {
+                throw new Error("ID da cobrança vencida consultada diverge do evento.");
+              }
+
+              if (cobrancaOficial.status !== "OVERDUE") {
+                console.info(
+                  "[webhook asaas] Evento PAYMENT_OVERDUE antigo ignorado; estado remoto atual:",
+                  cobrancaOficial.status,
+                );
+              } else {
+                const { data: cobrancaLocal, error: erroBuscaCobranca } = await supabaseAdmin
+                  .from("cobrancas")
+                  .select("id")
+                  .eq("parceiro_cobranca_id", corpo.payment.id)
+                  .maybeSingle();
+                if (erroBuscaCobranca) {
+                  throw new Error(
+                    `Falha ao localizar cobrança vencida: ${erroBuscaCobranca.message}`,
+                  );
+                }
+
+                const { data: faturaLocal, error: erroBuscaFatura } = await supabaseAdmin
+                  .from("faturas_plataforma")
+                  .select("id")
+                  .eq("referencia_provedor", corpo.payment.id)
+                  .maybeSingle();
+                if (erroBuscaFatura) {
+                  throw new Error(
+                    `Falha ao localizar fatura vencida: ${erroBuscaFatura.message}`,
+                  );
+                }
+
+                if (
+                  (cobrancaLocal && cobrancaOficial.externalReference !== cobrancaLocal.id) ||
+                  (faturaLocal && cobrancaOficial.externalReference !== faturaLocal.id)
+                ) {
+                  throw new Error(
+                    "Referência externa da cobrança vencida diverge do registro local.",
+                  );
+                }
+
+                if (cobrancaLocal) {
+                  const { error } = await supabaseAdmin
+                    .from("cobrancas")
+                    .update({ status: "vencido" })
+                    .eq("id", cobrancaLocal.id)
+                    .in("status", ["rascunho", "aguardando_pagamento"]);
+                  if (error) {
+                    throw new Error(`Falha ao marcar cobrança vencida: ${error.message}`);
+                  }
+                }
+
+                if (faturaLocal) {
+                  const { error } = await supabaseAdmin
+                    .from("faturas_plataforma")
+                    .update({ status: "vencida", atualizado_em: new Date().toISOString() })
+                    .eq("id", faturaLocal.id)
+                    .in("status", ["pendente", "atrasada", "aguardando_pagamento"]);
+                  if (error) {
+                    throw new Error(`Falha ao marcar fatura SaaS vencida: ${error.message}`);
+                  }
+                }
+              }
+            }
 
           }
 
