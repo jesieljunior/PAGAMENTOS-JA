@@ -861,10 +861,9 @@ BEGIN
     RETURN jsonb_build_object('ok', true, 'ignorado', true, 'status', 'executado');
   END IF;
 
-  IF v_pagamento.status = 'falhou'
-     AND _status_final NOT IN ('falhou', 'executado') THEN
-    RETURN jsonb_build_object('ok', true, 'ignorado', true, 'status', 'falhou');
-  END IF;
+  -- Uma tentativa ativa pode sair de 'falhou' se a consulta atual ao Asaas
+  -- confirmar que ela ainda está pendente/em processamento. Tentativas antigas
+  -- já foram excluídas pela validação da referência acima.
 
   -- Status inválido é erro explícito; nunca rebaixa silenciosamente para pendente.
   BEGIN
