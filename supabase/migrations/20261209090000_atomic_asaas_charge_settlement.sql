@@ -153,8 +153,9 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'erro', 'Cobrança não encontrada.');
   END IF;
 
-  IF v_cobranca.provedor_pagamento IS DISTINCT FROM 'asaas' THEN
-    RAISE EXCEPTION 'Cobrança local não está vinculada ao provedor Asaas.';
+  IF v_cobranca.provedor_pagamento IS NOT NULL
+     AND v_cobranca.provedor_pagamento <> 'asaas' THEN
+    RAISE EXCEPTION 'Cobrança local já está vinculada a outro provedor de pagamento.';
   END IF;
 
   IF v_cobranca.parceiro_cobranca_id IS NOT NULL
@@ -312,6 +313,7 @@ BEGIN
 
   UPDATE public.cobrancas
   SET status = 'pago',
+      provedor_pagamento = 'asaas',
       parceiro_cobranca_id = _parceiro_id,
       pago_em = coalesce(pago_em, now()),
       atualizado_em = now()
