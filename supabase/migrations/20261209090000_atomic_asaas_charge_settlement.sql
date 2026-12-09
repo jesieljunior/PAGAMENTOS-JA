@@ -94,6 +94,40 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_movimentos_credito_cobranca
   ON public.movimentos_saldo (cobranca_id)
   WHERE cobranca_id IS NOT NULL AND tipo = 'credito';
 
+DO $
+BEGIN
+  IF EXISTS (
+    SELECT pagamento_id
+    FROM public.movimentos_saldo
+    WHERE pagamento_id IS NOT NULL AND tipo = 'debito'
+    GROUP BY pagamento_id
+    HAVING count(*) > 1
+  ) THEN
+    RAISE EXCEPTION
+      'Existem débitos duplicados por pagamento_id em movimentos_saldo. Reconcilie-os antes de aplicar esta migration.';
+  END IF;
+
+  IF EXISTS (
+    SELECT pagamento_id
+    FROM public.movimentos_saldo
+    WHERE pagamento_id IS NOT NULL AND tipo = 'credito'
+    GROUP BY pagamento_id
+    HAVING count(*) > 1
+  ) THEN
+    RAISE EXCEPTION
+      'Existem créditos de reversão duplicados por pagamento_id em movimentos_saldo. Reconcilie-os antes de aplicar esta migration.';
+  END IF;
+END;
+$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_movimentos_debito_pagamento
+  ON public.movimentos_saldo (pagamento_id)
+  WHERE pagamento_id IS NOT NULL AND tipo = 'debito';
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_movimentos_credito_pagamento
+  ON public.movimentos_saldo (pagamento_id)
+  WHERE pagamento_id IS NOT NULL AND tipo = 'credito';
+
 DO $$
 BEGIN
   IF EXISTS (
