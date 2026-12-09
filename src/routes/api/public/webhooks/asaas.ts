@@ -243,13 +243,14 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
             }
           }
 
-          // 2.1 Confirmação de cobrança de funding/cliente paga.
-          // Valor, referência e status são obtidos da API oficial do Asaas.
+          // 2.1 Liquidação atômica de cobrança de aporte/cliente.
+          // A confirmação vem sempre da consulta oficial ao Asaas; o banco
+          // serializa a cobrança e efetiva razão, funding e taxa numa RPC única.
           if (PAGAS.has(evento) && corpo.payment?.id) {
             const parceiroId = corpo.payment.id;
             const { data: cobranca, error: erroBuscaCobranca } = await supabaseAdmin
               .from("cobrancas")
-              .select("id, empresa_id, valor, status, descricao")
+              .select("id, empresa_id, valor, status, descricao, parceiro_cobranca_id")
               .eq("parceiro_cobranca_id", parceiroId)
               .maybeSingle();
 
@@ -257,7 +258,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               throw new Error(`Falha ao localizar cobrança local: ${erroBuscaCobranca.message}`);
             }
 
-            if (cobranca && cobranca.status !== "pago") {
+            if (cobranca) {
               const { obterCobrancaAsaas } = await import("@/lib/asaas.server");
               const cobrancaOficial = await obterCobrancaAsaas(parceiroId);
               const validacao = validarCobrancaAsaasRecebida(cobrancaOficial, {
@@ -266,68 +267,33 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 valor: Number(cobranca.valor),
               });
               if (!validacao.ok) {
-                throw new Error(`Funding não creditado: ${validacao.motivo}`);
+                throw new Error(`Cobrança não liquidada: ${validacao.motivo}`);
               }
 
-              const { data: taxaPendente, error: erroBuscaTaxa } = await supabaseAdmin
-                .from("taxas_plataforma")
-                .select("id, valor")
-                .eq("cobranca_id", cobranca.id)
-                .eq("status", "pendente")
-                .maybeSingle();
-              if (erroBuscaTaxa) {
-                throw new Error(`Falha ao consultar taxa da cobrança: ${erroBuscaTaxa.message}`);
-              }
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              const { data: resultadoLiquidacao, error: erroLiquidacao } =
+                await (supabaseAdmin.rpc as any)("liquidar_cobranca_asaas", {
+                  _cobranca_id: cobranca.id,
+                  _parceiro_id: parceiroId,
+                  _valor: validacao.valorConfirmado,
+                });
 
-              const valorCredito = taxaPendente
-                ? Math.max(0, Number(cobranca.valor) - Number(taxaPendente.valor))
-                : Number(cobranca.valor);
-
-              const { error: erroAtualizarCobranca } = await supabaseAdmin
-                .from("cobrancas")
-                .update({ status: "pago", pago_em: new Date().toISOString() })
-                .eq("id", cobranca.id)
-                .neq("status", "pago");
-              if (erroAtualizarCobranca) {
-                throw new Error(`Falha ao atualizar cobrança: ${erroAtualizarCobranca.message}`);
-              }
-
-              const { error: erroMovimento } = await supabaseAdmin.from("movimentos_saldo").insert({
-                empresa_id: cobranca.empresa_id,
-                tipo: "credito",
-                valor: valorCredito,
-                descricao: `Cobrança paga — ${cobranca.descricao}`,
-                cobranca_id: cobranca.id,
-              });
-              if (erroMovimento) {
-                throw new Error(`Falha ao registrar crédito de funding: ${erroMovimento.message}`);
-              }
-
-              const { error: erroFunding } = await supabaseAdmin
-                .from("fundings")
-                .update({
-                  status: "available",
-                  valor_disponivel: valorCredito,
-                  referencia_parceiro: parceiroId,
-                })
-                .eq("cobranca_id", cobranca.id)
-                .eq("status", "pending");
-              if (erroFunding) {
-                throw new Error(`Falha ao liberar funding: ${erroFunding.message}`);
-              }
-
-              if (taxaPendente) {
-                const { error: erroTaxa } = await supabaseAdmin
-                  .from("taxas_plataforma")
-                  .update({ status: "cobrada" })
-                  .eq("id", taxaPendente.id)
-                  .eq("status", "pendente");
-                if (erroTaxa) {
-                  throw new Error(`Falha ao marcar taxa como cobrada: ${erroTaxa.message}`);
-                }
+              if (
+                erroLiquidacao ||
+                !resultadoLiquidacao ||
+                !(resultadoLiquidacao as { ok?: boolean }).ok
+              ) {
+                console.error(
+                  "[webhook asaas] Falha na liquidação atômica da cobrança:",
+                  erroLiquidacao ?? resultadoLiquidacao,
+                );
+                throw new Error(
+                  "Não foi possível liquidar a cobrança no banco. Evento será retentado.",
+                );
               }
             }
           }
+
           if (evento === "PAYMENT_OVERDUE" && corpo.payment?.id) {
             await supabaseAdmin
               .from("cobrancas")
