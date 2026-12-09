@@ -333,6 +333,11 @@ BEGIN
     RAISE EXCEPTION 'Valor recebido (%) diverge do total da fatura (%).', _valor, v_fatura.total;
   END IF;
 
+  IF v_fatura.referencia_provedor IS NOT NULL
+     AND v_fatura.referencia_provedor IS DISTINCT FROM _parceiro_id THEN
+    RAISE EXCEPTION 'Fatura já vinculada a outra cobrança do Asaas; requer reconciliação.';
+  END IF;
+
   IF v_fatura.status IN ('pago', 'paga') THEN
     IF v_fatura.referencia_provedor IS DISTINCT FROM _parceiro_id THEN
       RAISE EXCEPTION 'Fatura já liquidada com outra cobrança do Asaas; requer reconciliação.';
