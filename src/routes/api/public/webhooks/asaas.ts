@@ -360,13 +360,14 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               .neq("status", "paga");
           }
 
-          // 3. Transferências Pix aos Freelancers: Sucesso terminal confirmado
+          // 3. Transferências Pix: sucesso. Um evento de estorno já aplicado
+          // é terminal e não pode ser regredido por um DONE atrasado.
           if (
             (evento === "TRANSFER_DONE" || evento === "TRANSFER_CONFIRMED") &&
             corpo.transfer?.externalReference
           ) {
             const pagamentoId = corpo.transfer.externalReference;
-            await supabaseAdmin
+            const { error: erroTransferenciaConcluida } = await supabaseAdmin
               .from("pagamentos")
               .update({
                 status: "executado",
@@ -376,10 +377,17 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 erro: null,
               })
               .eq("id", pagamentoId)
-              .neq("status", "executado");
+              .neq("status", "estornado");
+
+            if (erroTransferenciaConcluida) {
+              throw new Error(
+                `Falha ao registrar transferência concluída: ${erroTransferenciaConcluida.message}`,
+              );
+            }
           }
 
-          // 4. Transferências Pix aos Freelancers: Falhas, cancelamentos e estornos
+          // 4. Transferências Pix: falha/cancelamento/estorno exclusivamente
+          // pela RPC transacional; não existe fallback com updates separados.
           if (
             (evento === "TRANSFER_FAILED" ||
               evento === "TRANSFER_CANCELLED" ||
@@ -393,93 +401,29 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               (evento === "TRANSFER_REVERSED"
                 ? "Transferência estornada pelo banco recebedor."
                 : "Transferência cancelada/recusada pelo banco.");
+            const descricaoCredito = `Estorno de Pix (${statusFinal})`;
 
-            const descricaoCredito = `Estorno de Pix (${evento === "TRANSFER_REVERSED" ? "estornado" : "recusado"})`;
-            let revertidoViaRpc = false;
-            try {
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              const { data: resRpc, error: errRpc } = await (supabaseAdmin.rpc as any)(
-                "reverter_transferencia_pagamento_pix",
-                {
-                  _pagamento_id: pagamentoId,
-                  _status_final: statusFinal,
-                  _motivo: motivo,
-                  _descricao_credito: descricaoCredito,
-                },
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const { data: resultadoReversao, error: erroReversao } =
+              await (supabaseAdmin.rpc as any)("reverter_transferencia_pagamento_pix", {
+                _pagamento_id: pagamentoId,
+                _status_final: statusFinal,
+                _motivo: motivo,
+                _descricao_credito: descricaoCredito,
+              });
+
+            if (
+              erroReversao ||
+              !resultadoReversao ||
+              !(resultadoReversao as { ok?: boolean }).ok
+            ) {
+              console.error(
+                "[webhook asaas] Falha na reversão transacional do Pix:",
+                erroReversao ?? resultadoReversao,
               );
-              if (
-                !errRpc &&
-                resRpc &&
-                typeof resRpc === "object" &&
-                (resRpc as { ok?: boolean }).ok
-              ) {
-                revertidoViaRpc = true;
-              }
-            } catch {
-              revertidoViaRpc = false;
-            }
-
-            if (!revertidoViaRpc) {
-              const { error: errUpdatePag } = await supabaseAdmin
-                .from("pagamentos")
-                .update({
-                  status: statusFinal,
-                  erro: motivo,
-                })
-                .eq("id", pagamentoId);
-
-              // Fallback se o enum do banco ainda não suportar 'estornado'
-              if (errUpdatePag && statusFinal === "estornado") {
-                await supabaseAdmin
-                  .from("pagamentos")
-                  .update({
-                    status: "falhou",
-                    erro: `[estornado] ${motivo}`,
-                  })
-                  .eq("id", pagamentoId);
-              }
-
-              // Estorna o débito de saldo do Pix se já havia sido debitado e ainda não estornado
-              const { data: pagamento } = await supabaseAdmin
-                .from("pagamentos")
-                .select("id, valor, fechamento_id")
-                .eq("id", pagamentoId)
-                .maybeSingle();
-
-              if (pagamento) {
-                const { data: movimentoDebito } = await supabaseAdmin
-                  .from("movimentos_saldo")
-                  .select("id, empresa_id")
-                  .eq("pagamento_id", pagamento.id)
-                  .eq("tipo", "debito")
-                  .maybeSingle();
-
-                if (movimentoDebito) {
-                  const { data: estornoExistente } = await supabaseAdmin
-                    .from("movimentos_saldo")
-                    .select("id")
-                    .eq("pagamento_id", pagamento.id)
-                    .eq("tipo", "credito")
-                    .maybeSingle();
-
-                  if (!estornoExistente) {
-                    const { error: errEstorno } = await supabaseAdmin
-                      .from("movimentos_saldo")
-                      .insert({
-                        empresa_id: movimentoDebito.empresa_id,
-                        tipo: "credito",
-                        valor: pagamento.valor,
-                        descricao: descricaoCredito,
-                        pagamento_id: pagamento.id,
-                      });
-
-                    if (errEstorno && errEstorno.code !== "23505") {
-                      console.error("[webhook asaas] Erro ao gravar estorno contábil:", errEstorno);
-                      throw errEstorno;
-                    }
-                  }
-                }
-              }
+              throw new Error(
+                "Não foi possível registrar o resultado da transferência. Evento será retentado.",
+              );
             }
           }
 
