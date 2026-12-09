@@ -1,0 +1,200 @@
+-- Liquidação transacional de cobranças de saldo/cliente via Asaas.
+-- Toda a operação ocorre em uma transação PostgreSQL: cobrança, funding,
+-- taxa e movimento contábil. A linha da cobrança serializa callbacks concorrentes.
+
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM public.movimentos_saldo
+    WHERE cobranca_id IS NOT NULL AND tipo = 'credito'
+    GROUP BY cobranca_id
+    HAVING count(*) > 1
+  ) THEN
+    RAISE EXCEPTION
+      'Existem créditos duplicados por cobranca_id em movimentos_saldo. Reconcilie-os antes de aplicar esta migration.';
+  END IF;
+END;
+$$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_movimentos_credito_cobranca
+  ON public.movimentos_saldo (cobranca_id)
+  WHERE cobranca_id IS NOT NULL AND tipo = 'credito';
+
+CREATE OR REPLACE FUNCTION public.liquidar_cobranca_asaas(
+  _cobranca_id uuid,
+  _parceiro_id text,
+  _valor numeric
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_cobranca record;
+  v_funding record;
+  v_taxa record;
+  v_qtd_fundings integer := 0;
+  v_valor_liquido numeric(12,2);
+  v_movimento record;
+BEGIN
+  IF auth.role() IS DISTINCT FROM 'service_role' THEN
+    RAISE EXCEPTION 'Liquidação de cobrança permitida somente por service_role.';
+  END IF;
+
+  IF _cobranca_id IS NULL
+     OR _parceiro_id IS NULL
+     OR length(trim(_parceiro_id)) = 0
+     OR _valor IS NULL
+     OR _valor <= 0 THEN
+    RAISE EXCEPTION 'Identificador, referência do Asaas e valor positivo são obrigatórios.';
+  END IF;
+
+  SELECT id, empresa_id, tipo, descricao, valor, status,
+         parceiro_cobranca_id, pago_em
+    INTO v_cobranca
+  FROM public.cobrancas
+  WHERE id = _cobranca_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', false, 'erro', 'Cobrança não encontrada.');
+  END IF;
+
+  IF v_cobranca.parceiro_cobranca_id IS DISTINCT FROM _parceiro_id THEN
+    RAISE EXCEPTION 'Referência do Asaas não corresponde à cobrança local.';
+  END IF;
+
+  IF round(_valor, 2) <> round(v_cobranca.valor, 2) THEN
+    RAISE EXCEPTION 'Valor recebido (%) diverge do valor da cobrança (%).', _valor, v_cobranca.valor;
+  END IF;
+
+  IF v_cobranca.status NOT IN ('aguardando_pagamento', 'pago') THEN
+    RAISE EXCEPTION 'Status local não permite liquidação: %', v_cobranca.status;
+  END IF;
+
+  -- A taxa é única por cobrança (índice criado na migration 20260914170958).
+  SELECT id, valor, status
+    INTO v_taxa
+  FROM public.taxas_plataforma
+  WHERE cobranca_id = _cobranca_id
+  FOR UPDATE;
+
+  v_valor_liquido := round(v_cobranca.valor - CASE
+    WHEN FOUND AND v_taxa.status = 'pendente' THEN v_taxa.valor
+    ELSE 0
+  END, 2);
+
+  IF v_valor_liquido < 0 THEN
+    RAISE EXCEPTION 'Taxa da plataforma excede o valor recebido.';
+  END IF;
+
+  IF v_cobranca.tipo = 'aporte_agencia' THEN
+    SELECT count(*) INTO v_qtd_fundings
+    FROM public.fundings
+    WHERE cobranca_id = _cobranca_id;
+
+    IF v_qtd_fundings <> 1 THEN
+      RAISE EXCEPTION 'Aporte deve possuir exatamente um funding vinculado; encontrados: %.', v_qtd_fundings;
+    END IF;
+
+    SELECT id, empresa_id, valor_total, valor_disponivel,
+           valor_reservado, valor_utilizado, valor_devolvido,
+           status, referencia_parceiro
+      INTO v_funding
+    FROM public.fundings
+    WHERE cobranca_id = _cobranca_id
+    FOR UPDATE;
+
+    IF v_funding.empresa_id IS DISTINCT FROM v_cobranca.empresa_id
+       OR round(v_funding.valor_total, 2) <> round(v_cobranca.valor, 2) THEN
+      RAISE EXCEPTION 'Funding não corresponde à empresa ou ao valor da cobrança.';
+    END IF;
+
+    IF v_cobranca.status <> 'pago' AND v_funding.status <> 'pending' THEN
+      RAISE EXCEPTION 'Funding não está pendente: %.', v_funding.status;
+    END IF;
+
+    IF v_cobranca.status <> 'pago'
+       AND (v_funding.valor_disponivel <> 0
+         OR v_funding.valor_reservado <> 0
+         OR v_funding.valor_utilizado <> 0
+         OR v_funding.valor_devolvido <> 0) THEN
+      RAISE EXCEPTION 'Funding pendente já possui movimentação de saldo; requer reconciliação.';
+    END IF;
+  END IF;
+
+  IF v_cobranca.status = 'pago' THEN
+    -- Não aceitar "já pago" como sucesso se o razão contábil não estiver íntegro.
+    SELECT id, valor INTO v_movimento
+    FROM public.movimentos_saldo
+    WHERE cobranca_id = _cobranca_id AND tipo = 'credito';
+
+    IF v_valor_liquido > 0 THEN
+      IF NOT FOUND OR round(v_movimento.valor, 2) <> v_valor_liquido THEN
+        RAISE EXCEPTION 'Cobrança consta paga, mas o crédito contábil diverge; requer reconciliação.';
+      END IF;
+    ELSIF FOUND THEN
+      RAISE EXCEPTION 'Cobrança sem valor líquido, mas existe crédito contábil; requer reconciliação.';
+    END IF;
+
+    IF v_cobranca.tipo = 'aporte_agencia'
+       AND (v_funding.status <> 'available'
+         OR round(v_funding.valor_disponivel, 2) <> v_valor_liquido
+         OR v_funding.referencia_parceiro IS DISTINCT FROM _parceiro_id) THEN
+      RAISE EXCEPTION 'Cobrança consta paga, mas o funding diverge; requer reconciliação.';
+    END IF;
+
+    RETURN jsonb_build_object('ok', true, 'ja_liquidada', true, 'cobranca_id', _cobranca_id);
+  END IF;
+
+  IF v_valor_liquido > 0 THEN
+    INSERT INTO public.movimentos_saldo (
+      empresa_id, tipo, valor, descricao, cobranca_id
+    ) VALUES (
+      v_cobranca.empresa_id,
+      'credito',
+      v_valor_liquido,
+      'Cobrança paga — ' || v_cobranca.descricao,
+      _cobranca_id
+    );
+  END IF;
+
+  IF v_cobranca.tipo = 'aporte_agencia' THEN
+    UPDATE public.fundings
+    SET status = 'available',
+        valor_disponivel = v_valor_liquido,
+        referencia_parceiro = _parceiro_id,
+        atualizado_em = now()
+    WHERE id = v_funding.id;
+  END IF;
+
+  IF v_taxa.id IS NOT NULL AND v_taxa.status = 'pendente' THEN
+    UPDATE public.taxas_plataforma
+    SET status = 'cobrada',
+        atualizado_em = now()
+    WHERE id = v_taxa.id;
+  END IF;
+
+  UPDATE public.cobrancas
+  SET status = 'pago',
+      pago_em = coalesce(pago_em, now()),
+      provedor_status = 'RECEIVED',
+      atualizado_em = now()
+  WHERE id = _cobranca_id;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'cobranca_id', _cobranca_id,
+    'empresa_id', v_cobranca.empresa_id,
+    'valor_bruto', v_cobranca.valor,
+    'valor_creditado', v_valor_liquido
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.liquidar_cobranca_asaas(uuid, text, numeric)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.liquidar_cobranca_asaas(uuid, text, numeric)
+  TO service_role;
