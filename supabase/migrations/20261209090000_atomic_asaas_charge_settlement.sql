@@ -417,7 +417,12 @@ BEGIN
       PERFORM 1
       FROM public.assinaturas
       WHERE id = v_assinatura_id
+        AND status = 'ativa'
       FOR UPDATE;
+
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Assinatura deixou de estar ativa durante a reconciliação da fatura.';
+      END IF;
     END IF;
 
     RETURN jsonb_build_object('ok', true, 'ja_paga', true, 'fatura_id', _fatura_id);
