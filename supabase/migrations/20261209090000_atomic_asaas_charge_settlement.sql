@@ -612,6 +612,7 @@ AS $$
 DECLARE
   v_pagamento record;
   v_mov_debito record;
+  v_mov_credito record;
   v_status_enum public.status_pagamento;
   v_empresa_real uuid;
   v_tem_debito boolean := false;
@@ -692,14 +693,18 @@ BEGIN
       atualizado_em = now()
   WHERE id = _pagamento_id;
 
-  SELECT id, valor
+  SELECT id, valor, empresa_id
     INTO v_mov_debito
   FROM public.movimentos_saldo
   WHERE pagamento_id = _pagamento_id AND tipo = 'debito'
-  LIMIT 1;
+  FOR UPDATE;
   v_tem_debito := FOUND;
 
   IF v_tem_debito THEN
+    IF v_mov_debito.empresa_id IS DISTINCT FROM v_empresa_real OR v_mov_debito.valor <= 0 THEN
+      RAISE EXCEPTION 'Débito original do Pix pertence a outra empresa ou possui valor inválido.';
+    END IF;
+
     INSERT INTO public.movimentos_saldo (
       empresa_id, tipo, valor, descricao, pagamento_id
     ) VALUES (
@@ -710,6 +715,18 @@ BEGIN
       _pagamento_id
     )
     ON CONFLICT DO NOTHING;
+
+    SELECT id, valor, empresa_id
+      INTO v_mov_credito
+    FROM public.movimentos_saldo
+    WHERE pagamento_id = _pagamento_id AND tipo = 'credito'
+    FOR UPDATE;
+
+    IF NOT FOUND
+       OR v_mov_credito.empresa_id IS DISTINCT FROM v_empresa_real
+       OR round(v_mov_credito.valor, 2) <> round(v_mov_debito.valor, 2) THEN
+      RAISE EXCEPTION 'Crédito de reversão existente diverge do débito original; requer reconciliação.';
+    END IF;
   END IF;
 
   RETURN jsonb_build_object(
