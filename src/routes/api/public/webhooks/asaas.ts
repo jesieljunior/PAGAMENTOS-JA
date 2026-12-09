@@ -222,6 +222,10 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
           }
         }
 
+        if (!eventoProcessando) {
+          return new Response("Evento sem lease de processamento", { status: 500 });
+        }
+
         try {
           if (
             PAGAS.has(evento) &&
@@ -661,18 +665,40 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
           }
 
           // 5. Marca o registro na tabela webhook_eventos como concluído com sucesso
-          const { error: erroMarcarProcessado } = await supabaseAdmin
+          const { data: eventoConcluido, error: erroMarcarProcessado } = await supabaseAdmin
             .from("webhook_eventos")
             .update({
               status: "processado",
               erro: null,
               atualizado_em: new Date().toISOString(),
             })
-            .eq("chave_idempotencia", chaveIdempotencia);
+            .eq("id", eventoProcessando.id)
+            .eq("status", "processando")
+            .eq("tentativas", eventoProcessando.tentativas)
+            .eq("atualizado_em", eventoProcessando.atualizado_em)
+            .select("id")
+            .maybeSingle();
 
           if (erroMarcarProcessado) {
             console.error("[webhook asaas] Falha ao concluir evento:", erroMarcarProcessado);
             throw new Error("Falha ao persistir a conclusão do webhook.");
+          }
+          if (!eventoConcluido) {
+            const { data: estadoAtual, error: erroEstadoAtual } = await supabaseAdmin
+              .from("webhook_eventos")
+              .select("status")
+              .eq("id", eventoProcessando.id)
+              .maybeSingle();
+            if (erroEstadoAtual) {
+              throw new Error(
+                `Falha ao consultar estado final do webhook: ${erroEstadoAtual.message}`,
+              );
+            }
+            if (estadoAtual?.status !== "processado") {
+              return new Response("Lease do evento foi adquirido por outra instância", {
+                status: 503,
+              });
+            }
           }
 
           return new Response("ok", { status: 200 });
@@ -680,17 +706,27 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
           const msgErro =
             procErr instanceof Error ? procErr.message : "Erro no processamento do webhook";
           console.error("[webhook asaas] Erro ao processar evento:", procErr);
-          const { error: erroMarcarFalha } = await supabaseAdmin
+          const { data: eventoFalhou, error: erroMarcarFalha } = await supabaseAdmin
             .from("webhook_eventos")
             .update({
               status: "falhou",
               erro: msgErro,
               atualizado_em: new Date().toISOString(),
             })
-            .eq("chave_idempotencia", chaveIdempotencia);
+            .eq("id", eventoProcessando.id)
+            .eq("status", "processando")
+            .eq("tentativas", eventoProcessando.tentativas)
+            .eq("atualizado_em", eventoProcessando.atualizado_em)
+            .select("id")
+            .maybeSingle();
 
           if (erroMarcarFalha) {
             console.error("[webhook asaas] Falha ao persistir estado de erro:", erroMarcarFalha);
+          } else if (!eventoFalhou) {
+            console.warn(
+              "[webhook asaas] Lease de falha perdido; não sobrescrevendo o estado da outra instância.",
+              { chaveIdempotencia },
+            );
           }
 
           return new Response("Erro no processamento do webhook", { status: 500 });
