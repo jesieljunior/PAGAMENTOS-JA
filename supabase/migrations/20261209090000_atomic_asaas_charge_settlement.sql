@@ -3,7 +3,15 @@
 -- Garante que o provedor usado pela RPC exista também em bancos
 -- reconstruídos somente a partir do histórico de migrations.
 ALTER TABLE public.cobrancas
-  ADD COLUMN IF NOT EXISTS provedor_pagamento text NOT NULL DEFAULT 'asaas';
+  ADD COLUMN IF NOT EXISTS provedor_pagamento text;
+
+UPDATE public.cobrancas
+SET provedor_pagamento = 'asaas'
+WHERE provedor_pagamento IS NULL;
+
+ALTER TABLE public.cobrancas
+  ALTER COLUMN provedor_pagamento SET DEFAULT 'asaas',
+  ALTER COLUMN provedor_pagamento SET NOT NULL;
 
 -- Toda a operação ocorre em uma transação PostgreSQL: cobrança, funding,
 -- taxa e movimento contábil. A linha da cobrança serializa callbacks concorrentes.
