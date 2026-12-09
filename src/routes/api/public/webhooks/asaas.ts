@@ -320,7 +320,8 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
             await supabaseAdmin
               .from("cobrancas")
               .update({ status: "vencido" })
-              .eq("parceiro_cobranca_id", corpo.payment.id);
+              .eq("parceiro_cobranca_id", corpo.payment.id)
+              .neq("status", "pago");
 
             // Atualiza também se for fatura SaaS
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -328,7 +329,9 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               .update({ status: "vencida", atualizado_em: new Date().toISOString() })
               .or(
                 `referencia_provedor.eq.${corpo.payment.id},id.eq.${corpo.payment.externalReference ?? ""}`,
-              );
+              )
+              .neq("status", "pago")
+              .neq("status", "paga");
           }
 
           // 3. Transferências Pix aos Freelancers: Sucesso terminal confirmado
