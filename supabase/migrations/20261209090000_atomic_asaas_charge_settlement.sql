@@ -380,9 +380,10 @@ BEGIN
   END IF;
 
   INSERT INTO public.logs_auditoria (
-    empresa_id, ator_contexto, acao, recurso_tipo, recurso_id, resultado, detalhes
+    empresa_id, ator_id, ator_contexto, acao, recurso_tipo, recurso_id, resultado, detalhes
   ) VALUES (
     v_fatura.empresa_id,
+    '00000000-0000-0000-0000-000000000000',
     'sistema',
     'fatura_plataforma_liquidada_asaas',
     'fatura_plataforma',
