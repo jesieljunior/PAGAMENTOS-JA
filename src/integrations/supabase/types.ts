@@ -1756,6 +1756,7 @@ export type Database = {
           fechamento_id: string;
           id: string;
           parceiro_transferencia_id: string | null;
+          referencia_transferencia_ativa: string | null;
           provedor_pagamento: string;
           status: Database["public"]["Enums"]["status_pagamento"];
           tentativas: number;
@@ -1774,6 +1775,7 @@ export type Database = {
           fechamento_id: string;
           id?: string;
           parceiro_transferencia_id?: string | null;
+          referencia_transferencia_ativa?: string | null;
           provedor_pagamento?: string;
           status?: Database["public"]["Enums"]["status_pagamento"];
           tentativas?: number;
