@@ -668,7 +668,7 @@ BEGIN
 
   RETURN jsonb_build_object('ok', true, 'status', v_status_enum::text);
 END;
-$;
+$$;
 
 REVOKE ALL ON FUNCTION public.efetivar_pagamento_pix_db(uuid, uuid, text, text, timestamptz, text, text, text, text)
   FROM PUBLIC, anon;
