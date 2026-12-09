@@ -181,14 +181,8 @@ export const sincronizarCobranca = createServerFn({ method: "POST" })
       },
     );
 
-    if (
-      erroLiquidacao ||
-      !resultadoLiquidacao ||
-      !(resultadoLiquidacao as { ok?: boolean }).ok
-    ) {
-      throw new Error(
-        erroLiquidacao?.message ?? "Não foi possível liquidar a cobrança no banco.",
-      );
+    if (erroLiquidacao || !resultadoLiquidacao || !(resultadoLiquidacao as { ok?: boolean }).ok) {
+      throw new Error(erroLiquidacao?.message ?? "Não foi possível liquidar a cobrança no banco.");
     }
 
     return { status: "pago" as const };
