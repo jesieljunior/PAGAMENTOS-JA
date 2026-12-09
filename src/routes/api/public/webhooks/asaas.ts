@@ -82,16 +82,20 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
           // Erro 23505 = chave de idempotência já adquirida/processada
           if (erroIdempotencia.code === "23505") {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const { data: eventoDb } = await (supabaseAdmin as any)
+            const { data: eventoDb, error: erroBuscaEvento } = await (supabaseAdmin as any)
               .from("webhook_eventos")
               .select("id, status, tentativas, atualizado_em")
               .eq("chave_idempotencia", chaveIdempotencia)
               .maybeSingle();
 
+            if (erroBuscaEvento) {
+              console.error("[webhook asaas] Falha ao consultar evento existente:", erroBuscaEvento);
+              return new Response("Erro ao consultar idempotência", { status: 500 });
+            }
             if (eventoDb) {
               eventoExistente = eventoDb;
             } else {
-              return new Response("ok", { status: 200 });
+              return new Response("Evento duplicado sem registro recuperável", { status: 500 });
             }
           } else {
             console.error(
@@ -155,7 +159,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
 
             // Compare-And-Swap (CAS) atômico para impedir que instâncias concorrentes retomem simultaneamente
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const { data: casUpdate } = await (supabaseAdmin as any)
+            const { data: casUpdate, error: erroCas } = await (supabaseAdmin as any)
               .from("webhook_eventos")
               .update({
                 status: "processando",
@@ -169,6 +173,10 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               .eq("tentativas", tentativas)
               .select("id");
 
+            if (erroCas) {
+              console.error("[webhook asaas] Falha ao adquirir retomada do evento:", erroCas);
+              return new Response("Erro ao adquirir evento", { status: 500 });
+            }
             if (!casUpdate || (Array.isArray(casUpdate) && casUpdate.length === 0)) {
               // Outra instância concorrente assumiu a retomada
               return new Response("ok", { status: 200 });
@@ -477,7 +485,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
 
           // 5. Marca o registro na tabela webhook_eventos como concluído com sucesso
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          await (supabaseAdmin as any)
+          const { error: erroMarcarProcessado } = await (supabaseAdmin as any)
             .from("webhook_eventos")
             .update({
               status: "processado",
@@ -486,13 +494,18 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
             })
             .eq("chave_idempotencia", chaveIdempotencia);
 
+          if (erroMarcarProcessado) {
+            console.error("[webhook asaas] Falha ao concluir evento:", erroMarcarProcessado);
+            throw new Error("Falha ao persistir a conclusão do webhook.");
+          }
+
           return new Response("ok", { status: 200 });
         } catch (procErr) {
           const msgErro =
             procErr instanceof Error ? procErr.message : "Erro no processamento do webhook";
           console.error("[webhook asaas] Erro ao processar evento:", procErr);
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          await (supabaseAdmin as any)
+          const { error: erroMarcarFalha } = await (supabaseAdmin as any)
             .from("webhook_eventos")
             .update({
               status: "falhou",
@@ -500,6 +513,10 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               atualizado_em: new Date().toISOString(),
             })
             .eq("chave_idempotencia", chaveIdempotencia);
+
+          if (erroMarcarFalha) {
+            console.error("[webhook asaas] Falha ao persistir estado de erro:", erroMarcarFalha);
+          }
 
           return new Response("Erro no processamento do webhook", { status: 500 });
         }
