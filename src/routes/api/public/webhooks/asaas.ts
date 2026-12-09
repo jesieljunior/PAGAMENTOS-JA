@@ -529,10 +529,14 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
             } else {
               // Eventos intermediários também associam o ID remoto à operação.
               // Isso permite recuperar um POST cuja resposta original se perdeu.
+              const statusIntermediario =
+                statusAtual === "AWAITING_CRITICAL_ACTION_AUTHORIZATION"
+                  ? "aguardando_aprovacao"
+                  : "processando";
               const { error } = await supabaseAdmin
                 .from("pagamentos")
                 .update({
-                  status: "processando",
+                  status: statusIntermediario,
                   txid_parceiro: transferenciaAtual.id,
                   parceiro_transferencia_id: transferenciaAtual.id,
                   erro: null,
