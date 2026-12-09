@@ -591,7 +591,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                     error?.message ?? "Não foi possível registrar o estorno confirmado pelo Asaas.",
                   );
                 }
-              } else if (statusAtual === "DONE") {
+              } else if (statusAtual === "DONE" || statusAtual === "CONFIRMED") {
                 // A mesma RPC usada no envio garante o débito no razão.
                 // Se o envio original criou a transferência mas falhou ao gravar
                 // o débito, o webhook repara essa lacuna sem duplicar movimento.
@@ -632,34 +632,46 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                     error?.message ?? "Não foi possível registrar a falha da transferência.",
                   );
                 }
-              } else {
-                // Eventos intermediários também associam o ID remoto à operação.
-                // Isso permite recuperar um POST cuja resposta original se perdeu.
+              } else if (
+                [
+                  "PENDING",
+                  "IN_BANK_PROCESSING",
+                  "BANK_PROCESSING",
+                  "BLOCKED",
+                  "AWAITING_CRITICAL_ACTION_AUTHORIZATION",
+                ].includes(statusAtual)
+              ) {
+                // A RPC também cria o débito idempotente. Isso recupera um POST
+                // cuja resposta se perdeu antes da gravação contábil.
                 const statusIntermediario =
                   statusAtual === "AWAITING_CRITICAL_ACTION_AUTHORIZATION"
                     ? "aguardando_aprovacao"
                     : "processando";
-                const atualizacao = supabaseAdmin
-                  .from("pagamentos")
-                  .update({
-                    status: statusIntermediario,
-                    txid_parceiro: transferenciaAtual.id,
-                    parceiro_transferencia_id: transferenciaAtual.id,
-                    erro: null,
-                  })
-                  .eq("id", pagamentoId);
-                const { error } = await (referenciaLegada
-                  ? atualizacao.is("referencia_transferencia_ativa", null)
-                  : atualizacao.eq("referencia_transferencia_ativa", referenciaExterna)
-                )
-                  .neq("status", "executado")
-                  .neq("status", "estornado");
-
-                if (error) {
+                const erroIntermediario =
+                  statusIntermediario === "aguardando_aprovacao"
+                    ? "Aguardando autorização de segurança 2FA no Asaas."
+                    : null;
+                const { data: resultado, error } = await rpcAdmin("efetivar_pagamento_pix_db", {
+                  _pagamento_id: pagamentoId,
+                  _empresa_id: null,
+                  _status_final: statusIntermediario,
+                  _txid: transferenciaAtual.id,
+                  _executado_em: null,
+                  _erro: erroIntermediario,
+                  _chave_pix: null,
+                  _descricao_debito: "Pix registrado via webhook Asaas",
+                  _referencia_tentativa: referenciaExterna,
+                });
+                if (error || !resultado || !resultado.ok) {
                   throw new Error(
-                    `Falha ao registrar estado intermediário da transferência: ${error.message}`,
+                    error?.message ??
+                      "Falha ao registrar débito da transferência intermediária no razão.",
                   );
                 }
+              } else {
+                throw new Error(
+                  `Estado atual da transferência Asaas não reconhecido: ${statusAtual}.`,
+                );
               }
             }
           }
