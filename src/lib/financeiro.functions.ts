@@ -100,10 +100,15 @@ export const criarCobranca = createServerFn({ method: "POST" })
         referenciaExterna: cliente.id,
       });
 
-      await supabase
+      const { error: erroVincularCliente } = await supabase
         .from("clientes")
         .update({ parceiro_cliente_id: clienteAsaasId })
         .eq("id", cliente.id);
+      if (erroVincularCliente) {
+        throw new Error(
+          `Cliente Asaas criado, mas não foi possível persistir o vínculo local: ${erroVincularCliente.message}`,
+        );
+      }
 
       const cobranca = await criarCobrancaAsaas({
         clienteAsaasId,
@@ -208,7 +213,16 @@ export const criarCobranca = createServerFn({ method: "POST" })
       return { id: registro.id, link: cobranca.invoiceUrl ?? null, pix };
     } catch (e) {
       const mensagem = e instanceof Error ? e.message : "Falha no parceiro de pagamento.";
-      await supabase.from("cobrancas").update({ erro: mensagem }).eq("id", registro.id);
+      const { error: erroPersistirFalha } = await supabase
+        .from("cobrancas")
+        .update({ erro: mensagem })
+        .eq("id", registro.id);
+      if (erroPersistirFalha) {
+        console.error(
+          "[financeiro] Não foi possível persistir a falha da cobrança:",
+          erroPersistirFalha,
+        );
+      }
       throw new Error(mensagem);
     }
   });
