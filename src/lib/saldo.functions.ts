@@ -157,11 +157,7 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
           );
         }
 
-        if (
-          ["CANCELLED", "DELETED", "REFUNDED"].includes(
-            cobrancaRecuperada.status.toUpperCase(),
-          )
-        ) {
+        if (["CANCELLED", "DELETED", "REFUNDED"].includes(cobrancaRecuperada.status.toUpperCase())) {
           throw new Error(
             `A cobrança recuperada no Asaas está em estado terminal (${cobrancaRecuperada.status}); ` +
               "requer reconciliação antes de nova recarga.",
@@ -226,7 +222,9 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
       }
 
       const { data: cobrancaAtualizada, error: erroAtualizarCobranca } =
-        await atualizacaoCobranca.select("id").maybeSingle();
+        await atualizacaoCobranca
+          .select("id")
+          .maybeSingle();
 
       if (erroAtualizarCobranca) {
         throw new Error(
@@ -274,10 +272,10 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
           .select("id")
           .maybeSingle();
         if (erroSalvarPix || !pixSalvo) {
-          console.error(
-            "[saldo] QR Code obtido, mas não foi possível persistir o payload:",
-            { erroSalvarPix, linhaAtualizada: Boolean(pixSalvo) },
-          );
+          console.error("[saldo] QR Code obtido, mas não foi possível persistir o payload:", {
+            erroSalvarPix,
+            linhaAtualizada: Boolean(pixSalvo),
+          });
         }
       }
 
