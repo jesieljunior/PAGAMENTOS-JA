@@ -491,26 +491,8 @@ BEGIN
         RAISE EXCEPTION 'Fatura paga sem assinatura correspondente; requer reconciliação.';
       END IF;
     ELSE
-      SELECT count(*), (array_agg(id))[1]
-      INTO v_assinaturas_count, v_assinatura_id
-      FROM public.assinaturas
-      WHERE empresa_id = v_fatura.empresa_id
-        AND plano_id = v_fatura.plano_id
-        AND status = 'ativa';
-
-      IF v_assinaturas_count <> 1 THEN
-        RAISE EXCEPTION 'Fatura paga sem uma única assinatura ativa correspondente; requer reconciliação.';
-      END IF;
-
-      PERFORM 1
-      FROM public.assinaturas
-      WHERE id = v_assinatura_id
-        AND status = 'ativa'
-      FOR UPDATE;
-
-      IF NOT FOUND THEN
-        RAISE EXCEPTION 'Assinatura deixou de estar ativa durante a reconciliação da fatura.';
-      END IF;
+      RAISE EXCEPTION
+        'Fatura paga legada sem assinatura_id; não é seguro inferir a assinatura pelo estado atual. Requer reconciliação manual.';
     END IF;
 
     RETURN jsonb_build_object('ok', true, 'ja_paga', true, 'fatura_id', _fatura_id);
