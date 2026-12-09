@@ -120,21 +120,30 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
         pix_copia_cola: null,
         erro: null,
       };
-      const { error: erroAtualizarCobranca } = await supabase
+      const { data: cobrancaAtualizada, error: erroAtualizarCobranca } = await supabase
         .from("cobrancas")
         .update(dadosCobranca)
-        .eq("id", registro.id);
+        .eq("id", registro.id)
+        .select("id")
+        .maybeSingle();
 
-      if (erroAtualizarCobranca) {
-        const { error: erroAtualizarAdmin } = await supabaseAdmin
+      if (erroAtualizarCobranca || !cobrancaAtualizada) {
+        const { data: cobrancaAtualizadaAdmin, error: erroAtualizarAdmin } = await supabaseAdmin
           .from("cobrancas")
           .update(dadosCobranca)
-          .eq("id", registro.id);
+          .eq("id", registro.id)
+          .select("id")
+          .maybeSingle();
 
-        if (erroAtualizarAdmin) {
+        if (erroAtualizarAdmin || !cobrancaAtualizadaAdmin) {
           console.error(
             "[saldo] Cobrança criada no Asaas, mas não foi possível persistir o vínculo:",
-            { cobrancaAsaasId: cobranca.id, erroAtualizarCobranca, erroAtualizarAdmin },
+            {
+              cobrancaAsaasId: cobranca.id,
+              erroAtualizarCobranca,
+              erroAtualizarAdmin,
+              linhaAtualizada: Boolean(cobrancaAtualizadaAdmin),
+            },
           );
           throw new Error(
             `Cobrança criada no Asaas (${cobranca.id}), mas o vínculo local falhou. Não crie outra recarga; solicite reconciliação.`,
@@ -154,14 +163,17 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
           );
         }
 
-        const { error: erroSalvarPix } = await supabaseAdmin
+        const { data: pixSalvo, error: erroSalvarPix } = await supabaseAdmin
           .from("cobrancas")
           .update({ pix_copia_cola: pix.payload })
-          .eq("id", registro.id);
-        if (erroSalvarPix) {
+          .eq("id", registro.id)
+          .select("id")
+          .maybeSingle();
+        if (erroSalvarPix || !pixSalvo) {
           console.error(
             "[saldo] QR Code obtido, mas não foi possível persistir o payload:",
             erroSalvarPix,
+            linhaAtualizada: Boolean(pixSalvo),
           );
         }
       }
