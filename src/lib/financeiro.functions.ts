@@ -159,6 +159,15 @@ export const sincronizarCobranca = createServerFn({ method: "POST" })
     const pago = ["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"].includes(remota.status);
     if (!pago) return { status: remota.status };
 
+    const validacao = validarCobrancaAsaasRecebida(remota, {
+      id: cobranca.parceiro_cobranca_id,
+      externalReference: cobranca.id,
+      valor: Number(cobranca.valor),
+    });
+    if (!validacao.ok) {
+      throw new Error(`Cobrança não pode ser creditada: ${validacao.motivo}`);
+    }
+
     const { data: taxaPendente } = await supabase
       .from("taxas_plataforma")
       .select("id, valor")
