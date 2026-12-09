@@ -17,7 +17,8 @@ describe("validarCobrancaAsaasRecebida", () => {
     });
   });
 
-  it.each(["RECEIVED", "RECEIVED_IN_CASH"])("aceita status %s", (status) => {
+  it("aceita somente o status RECEIVED", () => {
+    const status = "RECEIVED";("aceita status %s", (status) => {
     expect(validarCobrancaAsaasRecebida({ ...cobrancaValida, status }, esperado).ok).toBe(true);
   });
 
@@ -40,7 +41,7 @@ describe("validarCobrancaAsaasRecebida", () => {
     ).toBe(false);
   });
 
-  it.each(["PENDING", "CONFIRMED", "OVERDUE", "REFUNDED"])(
+  it.each(["PENDING", "CONFIRMED", "OVERDUE", "REFUNDED", "RECEIVED_IN_CASH"])(
     "rejeita status %s que ainda não representa saldo recebido",
     (status) => {
       expect(validarCobrancaAsaasRecebida({ ...cobrancaValida, status }, esperado).ok).toBe(
