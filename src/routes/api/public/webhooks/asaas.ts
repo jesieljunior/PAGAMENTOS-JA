@@ -153,11 +153,13 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 return new Response("Erro ao atualizar estado do webhook", { status: 500 });
               }
               if (!limiteAtualizado || limiteAtualizado.length === 0) {
-                return new Response("ok", { status: 200 });
+                return new Response("Evento alterado por outra instância", { status: 503 });
               }
+              // A falha foi persistida para reconciliação manual. Encerrar a fila
+              // de retries evita que um evento irrecuperável pause o webhook no Asaas.
               return new Response(
-                "Limite de tentativas excedido para o evento. Requer reconciliação manual.",
-                { status: 500 },
+                "Evento registrado para reconciliação manual",
+                { status: 200 },
               );
             }
 
