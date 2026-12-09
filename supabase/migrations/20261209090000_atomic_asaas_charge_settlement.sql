@@ -72,7 +72,8 @@ AS $$
 DECLARE
   v_cobranca record;
   v_funding record;
-  v_taxa record;
+  v_taxa_total numeric(12,2) := 0;
+  v_tem_taxa_pendente boolean := false;
   v_qtd_fundings integer := 0;
   v_valor_liquido numeric(12,2);
   v_movimento record;
@@ -112,25 +113,24 @@ BEGIN
     RAISE EXCEPTION 'Status local não permite liquidação: %', v_cobranca.status;
   END IF;
 
-  -- A taxa é única por cobrança (índice criado na migration 20260914170958).
-  SELECT id, valor, status
-    INTO v_taxa
+  -- Pode haver mais de uma taxa vinculada à cobrança. Bloqueia todas e
+  -- considera a soma das taxas pendentes/cobradas, sem escolher uma linha arbitrária.
+  PERFORM id
   FROM public.taxas_plataforma
   WHERE cobranca_id = _cobranca_id
   FOR UPDATE;
 
-  IF FOUND THEN
-    v_valor_liquido := round(
-      v_cobranca.valor -
-      CASE
-        WHEN v_taxa.status IN ('pendente', 'cobrada') THEN v_taxa.valor
-        ELSE 0
-      END,
-      2
-    );
-  ELSE
-    v_valor_liquido := round(v_cobranca.valor, 2);
-  END IF;
+  SELECT
+    COALESCE(
+      SUM(CASE WHEN status IN ('pendente', 'cobrada') THEN valor ELSE 0 END),
+      0
+    ),
+    COALESCE(bool_or(status = 'pendente'), false)
+  INTO v_taxa_total, v_tem_taxa_pendente
+  FROM public.taxas_plataforma
+  WHERE cobranca_id = _cobranca_id;
+
+  v_valor_liquido := round(v_cobranca.valor - v_taxa_total, 2);
 
   IF v_valor_liquido < 0 THEN
     RAISE EXCEPTION 'Taxa da plataforma excede o valor recebido.';
@@ -196,10 +196,10 @@ BEGIN
       RAISE EXCEPTION 'Cobrança consta paga, mas o funding diverge; requer reconciliação.';
     END IF;
 
-    IF v_taxa.id IS NOT NULL AND v_taxa.status = 'pendente' THEN
+    IF v_tem_taxa_pendente THEN
       UPDATE public.taxas_plataforma
       SET status = 'cobrada', atualizado_em = now()
-      WHERE id = v_taxa.id;
+      WHERE cobranca_id = _cobranca_id AND status = 'pendente';
     END IF;
 
     RETURN jsonb_build_object('ok', true, 'ja_liquidada', true, 'cobranca_id', _cobranca_id);
@@ -226,11 +226,11 @@ BEGIN
     WHERE id = v_funding.id;
   END IF;
 
-  IF v_taxa.id IS NOT NULL AND v_taxa.status = 'pendente' THEN
+  IF v_tem_taxa_pendente THEN
     UPDATE public.taxas_plataforma
     SET status = 'cobrada',
         atualizado_em = now()
-    WHERE id = v_taxa.id;
+    WHERE cobranca_id = _cobranca_id AND status = 'pendente';
   END IF;
 
   UPDATE public.cobrancas
