@@ -157,6 +157,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_pagamentos_referencia_transferencia_ativa
   ON public.pagamentos (referencia_transferencia_ativa)
   WHERE referencia_transferencia_ativa IS NOT NULL;
 
+DO $
+BEGIN
+  IF EXISTS (
+    SELECT parceiro_transferencia_id
+    FROM public.pagamentos
+    WHERE parceiro_transferencia_id IS NOT NULL
+    GROUP BY parceiro_transferencia_id
+    HAVING count(*) > 1
+  ) THEN
+    RAISE EXCEPTION
+      'Existem IDs de transferência Asaas associados a mais de um pagamento. Reconcilie-os antes de aplicar esta migration.';
+  END IF;
+END;
+$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_pagamentos_parceiro_transferencia_id
+  ON public.pagamentos (parceiro_transferencia_id)
+  WHERE parceiro_transferencia_id IS NOT NULL;
+
 -- A RPC SaaS existente grava 'pago' e o webhook grava 'vencida',
 -- mas a constraint original aceitava apenas 'paga' e 'atrasada'.
 -- Mantém os valores legados e inclui os estados efetivamente usados.
