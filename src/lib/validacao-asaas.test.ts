@@ -28,9 +28,9 @@ describe("validarCobrancaAsaasRecebida", () => {
   });
 
   it("rejeita identificador e referência externa divergentes ou ausentes", () => {
-    expect(
-      validarCobrancaAsaasRecebida({ ...cobrancaValida, id: "pay_other" }, esperado).ok,
-    ).toBe(false);
+    expect(validarCobrancaAsaasRecebida({ ...cobrancaValida, id: "pay_other" }, esperado).ok).toBe(
+      false,
+    );
     expect(
       validarCobrancaAsaasRecebida({ ...cobrancaValida, externalReference: "other" }, esperado).ok,
     ).toBe(false);
