@@ -153,6 +153,10 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'erro', 'Cobrança não encontrada.');
   END IF;
 
+  IF v_cobranca.provedor_pagamento IS DISTINCT FROM 'asaas' THEN
+    RAISE EXCEPTION 'Cobrança local não está vinculada ao provedor Asaas.';
+  END IF;
+
   IF v_cobranca.parceiro_cobranca_id IS NOT NULL
      AND v_cobranca.parceiro_cobranca_id IS DISTINCT FROM _parceiro_id THEN
     RAISE EXCEPTION 'Cobrança já vinculada a outro pagamento do Asaas; requer reconciliação.';
