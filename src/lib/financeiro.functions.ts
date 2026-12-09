@@ -114,17 +114,96 @@ export const criarCobranca = createServerFn({ method: "POST" })
         referenciaExterna: registro.id,
       });
 
-      const pix = data.forma === "pix" ? await obterPixCopiaCola(cobranca.id) : null;
+      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+      const { data: cobrancaLocalAtual, error: erroBuscarCobrancaLocal } = await supabaseAdmin
+        .from("cobrancas")
+        .select("id, status, parceiro_cobranca_id, link_pagamento")
+        .eq("id", registro.id)
+        .maybeSingle();
 
-      await supabase
+      if (erroBuscarCobrancaLocal || !cobrancaLocalAtual) {
+        throw new Error(
+          erroBuscarCobrancaLocal?.message ??
+            "Cobrança local não encontrada após criação no Asaas. Requer reconciliação.",
+        );
+      }
+      if (
+        cobrancaLocalAtual.parceiro_cobranca_id &&
+        cobrancaLocalAtual.parceiro_cobranca_id !== cobranca.id
+      ) {
+        throw new Error(
+          "Cobrança local já está vinculada a outro pagamento do Asaas; requer reconciliação.",
+        );
+      }
+
+      // O webhook pode liquidar antes de a resposta da criação ser persistida.
+      // O CAS preserva o estado terminal e não permite regredir uma cobrança paga.
+      const statusPersistido =
+        cobrancaLocalAtual.status === "rascunho"
+          ? "aguardando_pagamento"
+          : cobrancaLocalAtual.status;
+      let atualizacaoCobranca = supabaseAdmin
         .from("cobrancas")
         .update({
-          status: "aguardando_pagamento",
+          status: statusPersistido,
+          provedor_pagamento: "asaas",
           parceiro_cobranca_id: cobranca.id,
-          link_pagamento: cobranca.invoiceUrl ?? cobranca.bankSlipUrl ?? null,
-          pix_copia_cola: pix,
+          link_pagamento:
+            cobranca.invoiceUrl ?? cobranca.bankSlipUrl ?? cobrancaLocalAtual.link_pagamento,
         })
-        .eq("id", registro.id);
+        .eq("id", registro.id)
+        .eq("status", cobrancaLocalAtual.status);
+
+      if (cobrancaLocalAtual.parceiro_cobranca_id) {
+        atualizacaoCobranca = atualizacaoCobranca.eq(
+          "parceiro_cobranca_id",
+          cobrancaLocalAtual.parceiro_cobranca_id,
+        );
+      } else {
+        atualizacaoCobranca = atualizacaoCobranca.is("parceiro_cobranca_id", null);
+      }
+
+      const { data: cobrancaAtualizada, error: erroAtualizarCobranca } =
+        await atualizacaoCobranca.select("id").maybeSingle();
+      if (erroAtualizarCobranca) {
+        throw new Error(
+          `Cobrança criada no Asaas (${cobranca.id}), mas o vínculo local falhou: ${erroAtualizarCobranca.message}`,
+        );
+      }
+
+      if (!cobrancaAtualizada) {
+        const { data: estadoConcorrente, error: erroEstadoConcorrente } = await supabaseAdmin
+          .from("cobrancas")
+          .select("status, parceiro_cobranca_id")
+          .eq("id", registro.id)
+          .maybeSingle();
+
+        if (
+          erroEstadoConcorrente ||
+          !estadoConcorrente ||
+          estadoConcorrente.parceiro_cobranca_id !== cobranca.id
+        ) {
+          throw new Error(
+            "Cobrança criada no Asaas, mas outra atualização alterou o vínculo local. " +
+              "Não crie outra cobrança; solicite reconciliação.",
+          );
+        }
+      }
+
+      const pix = data.forma === "pix" ? await obterPixCopiaCola(cobranca.id) : null;
+      if (pix) {
+        const { error: erroSalvarPix } = await supabaseAdmin
+          .from("cobrancas")
+          .update({ pix_copia_cola: pix })
+          .eq("id", registro.id)
+          .eq("parceiro_cobranca_id", cobranca.id);
+        if (erroSalvarPix) {
+          console.error(
+            "[financeiro] Cobrança vinculada, mas não foi possível persistir o QR Pix:",
+            erroSalvarPix,
+          );
+        }
+      }
 
       return { id: registro.id, link: cobranca.invoiceUrl ?? null, pix };
     } catch (e) {
