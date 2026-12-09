@@ -172,7 +172,10 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
       });
       transferenciaCriada = true;
     } catch (erroParceiro) {
-      falhaAsaasConhecida = erroParceiro instanceof AsaasError && erroParceiro.status >= 400 && erroParceiro.status < 500;
+      falhaAsaasConhecida =
+        erroParceiro instanceof AsaasError &&
+        erroParceiro.status >= 400 &&
+        erroParceiro.status < 500;
       throw erroParceiro;
     }
 
@@ -258,7 +261,8 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
       // que a transferência falhou. E, se a transferência foi criada mas a
       // RPC local falhou, também não podemos liberar nova tentativa como falha.
       const resultadoIncerto =
-        transferenciaCriada || (tentativaTransferenciaIniciada && !falhaAsaasConhecida);
+        transferenciaCriada ||
+        (tentativaTransferenciaIniciada && !falhaAsaasConhecida);
       const statusConservador = resultadoIncerto ? "processando" : "falhou";
       const erroPersistido = resultadoIncerto
         ? `Resultado da transferência ainda não confirmado no Asaas. Não tente novamente até reconciliar. Detalhe: ${mensagem}`
@@ -272,7 +276,10 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
         .neq("status", "estornado");
 
       if (erroPersistencia) {
-        console.error("[pagamentos] Falha ao persistir estado conservador do Pix:", erroPersistencia);
+        console.error(
+          "[pagamentos] Falha ao persistir estado conservador do Pix:",
+          erroPersistencia,
+        );
       }
     }
     throw new Error(mensagem);
