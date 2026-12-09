@@ -8,7 +8,11 @@
 
 import { createFileRoute } from "@tanstack/react-router";
 
-import { gerarChaveWebhookAsaas, type EventoAsaasWebhook } from "@/lib/webhook-idempotencia";
+import {
+  gerarChaveWebhookAsaas,
+  validarTokenWebhookAsaas,
+  type EventoAsaasWebhook,
+} from "@/lib/webhook-idempotencia";
 import { validarCobrancaAsaasRecebida } from "@/lib/validacao-asaas";
 
 type EventoAsaas = EventoAsaasWebhook;
@@ -21,7 +25,21 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
       POST: async ({ request }) => {
         const esperado = process.env["ASAAS_WEBHOOK_TOKEN"];
         const recebido = request.headers.get("asaas-access-token");
-        if (!esperado || recebido !== esperado) {
+
+        // O Asaas recomenda authToken aleatório de 32 a 255 caracteres,
+        // sem espaços e diferente da API Key. Configuração inválida é erro
+        // do servidor; token ausente/incorreto é rejeitado como não autorizado.
+        if (
+          !esperado ||
+          esperado.length < 32 ||
+          esperado.length > 255 ||
+          /\\s/.test(esperado) ||
+          esperado.startsWith("$aact_")
+        ) {
+          console.error("[webhook asaas] ASAAS_WEBHOOK_TOKEN ausente ou fora do padrão seguro.");
+          return new Response("Webhook authentication is misconfigured", { status: 500 });
+        }
+        if (!validarTokenWebhookAsaas(esperado, recebido)) {
           return new Response("Unauthorized", { status: 401 });
         }
 
