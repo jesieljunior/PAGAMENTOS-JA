@@ -2355,7 +2355,7 @@ export type Database = {
           _erro: string | null;
           _executado_em: string | null;
           _pagamento_id: string;
-          _referencia_tentativa?: string | null;
+          _referencia_tentativa: string;
           _status_final: string;
           _txid: string | null;
         };
