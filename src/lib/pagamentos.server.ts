@@ -130,6 +130,7 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
     travaAdquirida = true;
 
     const referenciaTransferencia = `${pagamento.id}:${randomUUID()}`;
+    referenciaTentativaAtiva = referenciaTransferencia;
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const { data: referenciaAtualizada, error: erroReferencia } = await supabaseAdmin
       .from("pagamentos")
@@ -149,8 +150,6 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
         erroReferencia?.message ?? "Não foi possível registrar a referência desta tentativa Pix.",
       );
     }
-    referenciaTentativaAtiva = referenciaTransferencia;
-
     const { transferirPix, AsaasError } = await import("./asaas.server");
     tentativaTransferenciaIniciada = true;
     let transferencia: import("./asaas.server").TransferenciaAsaas;
@@ -377,15 +376,30 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
         : mensagem;
 
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+      const persistirReferenciaSemEnvio =
+        Boolean(referenciaTentativaAtiva) &&
+        !tentativaTransferenciaIniciada &&
+        !transferenciaCriada;
+      const dadosAtualizacaoConservadora = {
+        status: statusConservador,
+        erro: erroPersistido,
+        ...(persistirReferenciaSemEnvio
+          ? {
+              referencia_transferencia_ativa: referenciaTentativaAtiva,
+              parceiro_transferencia_id: null,
+              txid_parceiro: null,
+            }
+          : {}),
+      };
       let atualizacaoConservadora = supabaseAdmin
         .from("pagamentos")
-        .update({ status: statusConservador, erro: erroPersistido })
+        .update(dadosAtualizacaoConservadora)
         .eq("id", pagamento.id)
         .neq("status", "executado")
         .neq("status", "estornado")
         .neq("status", "falhou");
 
-      if (referenciaTentativaAtiva) {
+      if (referenciaTentativaAtiva && !persistirReferenciaSemEnvio) {
         atualizacaoConservadora = atualizacaoConservadora.eq(
           "referencia_transferencia_ativa",
           referenciaTentativaAtiva,
