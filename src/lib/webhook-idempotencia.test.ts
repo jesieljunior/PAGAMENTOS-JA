@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { gerarChaveWebhookAsaas, type EventoAsaasWebhook } from "./webhook-idempotencia";
+import {
+  gerarChaveWebhookAsaas,
+  validarTokenWebhookAsaas,
+  type EventoAsaasWebhook,
+} from "./webhook-idempotencia";
 
 describe("idempotência de eventos Asaas", () => {
   it("usa o ID único do evento como chave", () => {
@@ -52,5 +56,21 @@ describe("idempotência de eventos Asaas", () => {
 
   it("não aceita ID vazio ou composto apenas por espaços", () => {
     expect(() => gerarChaveWebhookAsaas({ id: "   " })).toThrow();
+  });
+});
+
+describe("autenticação do webhook Asaas", () => {
+  const token = "token_de_webhook_aleatorio_com_mais_de_32_caracteres";
+
+  it("aceita somente o token configurado", () => {
+    expect(validarTokenWebhookAsaas(token, token)).toBe(true);
+    expect(validarTokenWebhookAsaas(token, "token_incorreto_com_tamanho_diferente")).toBe(false);
+    expect(validarTokenWebhookAsaas(token, null)).toBe(false);
+  });
+
+  it("rejeita configuração fora do padrão recomendado pelo Asaas", () => {
+    expect(validarTokenWebhookAsaas("curto", "curto")).toBe(false);
+    expect(validarTokenWebhookAsaas("token com espaços e comprimento suficiente 123456", "token com espaços e comprimento suficiente 123456")).toBe(false);
+    expect(validarTokenWebhookAsaas("$aact_prod_chave_de_api_que_nao_deve_ser_usada", "$aact_prod_chave_de_api_que_nao_deve_ser_usada")).toBe(false);
   });
 });
