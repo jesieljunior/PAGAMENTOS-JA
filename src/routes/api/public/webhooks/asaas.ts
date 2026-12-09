@@ -33,7 +33,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
           !esperado ||
           esperado.length < 32 ||
           esperado.length > 255 ||
-          /\\s/.test(esperado) ||
+          /\s/.test(esperado) ||
           esperado.startsWith("$aact_")
         ) {
           console.error("[webhook asaas] ASAAS_WEBHOOK_TOKEN ausente ou fora do padrão seguro.");
