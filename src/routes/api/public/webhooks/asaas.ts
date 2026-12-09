@@ -18,6 +18,19 @@ import {
 import { validarCobrancaAsaasRecebida } from "@/lib/validacao-asaas";
 
 type EventoAsaas = EventoAsaasWebhook;
+type ResultadoRpcWebhook = {
+  ok?: boolean;
+  erro?: string;
+  status?: string;
+  [key: string]: unknown;
+};
+type RpcAdminWebhook = (
+  nome: string,
+  argumentos: Record<string, unknown>,
+) => Promise<{
+  data: ResultadoRpcWebhook | null;
+  error: { message: string } | null;
+}>;
 
 const PAGAS = new Set(["PAYMENT_RECEIVED", "PAYMENT_CONFIRMED", "PAYMENT_RECEIVED_IN_CASH"]);
 
@@ -51,6 +64,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
         }
 
         const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+        const rpcAdmin = supabaseAdmin.rpc as unknown as RpcAdminWebhook;
         const evento = corpo.event ?? "";
         let chaveIdempotencia: string;
         try {
@@ -89,7 +103,10 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               .maybeSingle();
 
             if (erroBuscaEvento) {
-              console.error("[webhook asaas] Falha ao consultar evento existente:", erroBuscaEvento);
+              console.error(
+                "[webhook asaas] Falha ao consultar evento existente:",
+                erroBuscaEvento,
+              );
               return new Response("Erro ao consultar idempotência", { status: 500 });
             }
             if (eventoDb) {
@@ -145,7 +162,10 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 .select("id");
 
               if (erroLimite) {
-                console.error("[webhook asaas] Falha ao registrar limite de tentativas:", erroLimite);
+                console.error(
+                  "[webhook asaas] Falha ao registrar limite de tentativas:",
+                  erroLimite,
+                );
                 return new Response("Erro ao atualizar estado do webhook", { status: 500 });
               }
               if (!limiteAtualizado || limiteAtualizado.length === 0) {
@@ -153,10 +173,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               }
               // A falha foi persistida para reconciliação manual. Encerrar a fila
               // de retries evita que um evento irrecuperável pause o webhook no Asaas.
-              return new Response(
-                "Evento registrado para reconciliação manual",
-                { status: 200 },
-              );
+              return new Response("Evento registrado para reconciliação manual", { status: 200 });
             }
 
             // Compare-And-Swap (CAS) atômico para impedir que instâncias concorrentes retomem simultaneamente
@@ -212,7 +229,9 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 .eq("id", faturaIdRef)
                 .maybeSingle();
               if (erroFaturaPorId) {
-                throw new Error(`Falha ao localizar fatura SaaS por ID: ${erroFaturaPorId.message}`);
+                throw new Error(
+                  `Falha ao localizar fatura SaaS por ID: ${erroFaturaPorId.message}`,
+                );
               }
               if (f) faturaPlataforma = f;
             }
@@ -287,8 +306,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
 
               // A RPC é a única via de liquidação: valida valor exato e atualiza
               // fatura + assinatura atomicamente.
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              const { data: resRpc, error: errRpc } = await (supabaseAdmin.rpc as any)(
+              const { data: resRpc, error: errRpc } = await rpcAdmin(
                 "liquidar_fatura_plataforma_asaas",
                 {
                   _fatura_id: faturaPlataforma.id,
@@ -296,7 +314,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                   _valor: validacao.valorConfirmado,
                 },
               );
-              if (errRpc || !resRpc || !(resRpc as { ok?: boolean }).ok) {
+              if (errRpc || !resRpc || !resRpc.ok) {
                 console.error("[webhook asaas] Falha na RPC de liquidação SaaS:", errRpc ?? resRpc);
                 throw new Error(
                   "Não foi possível liquidar a fatura SaaS no banco. Evento será retentado.",
@@ -332,19 +350,14 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 throw new Error(`Cobrança não liquidada: ${validacao.motivo}`);
               }
 
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any
               const { data: resultadoLiquidacao, error: erroLiquidacao } =
-                await (supabaseAdmin.rpc as any)("liquidar_cobranca_asaas", {
+                await rpcAdmin("liquidar_cobranca_asaas", {
                   _cobranca_id: cobranca.id,
                   _parceiro_id: parceiroId,
                   _valor: validacao.valorConfirmado,
                 });
 
-              if (
-                erroLiquidacao ||
-                !resultadoLiquidacao ||
-                !(resultadoLiquidacao as { ok?: boolean }).ok
-              ) {
+              if (erroLiquidacao || !resultadoLiquidacao || !resultadoLiquidacao.ok) {
                 console.error(
                   "[webhook asaas] Falha na liquidação atômica da cobrança:",
                   erroLiquidacao ?? resultadoLiquidacao,
@@ -364,17 +377,14 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               .neq("status", "pago");
 
             if (erroCobrancaVencida) {
-              throw new Error(
-                `Falha ao marcar cobrança vencida: ${erroCobrancaVencida.message}`,
-              );
+              throw new Error(`Falha ao marcar cobrança vencida: ${erroCobrancaVencida.message}`);
             }
 
             // Atualiza fatura SaaS por referência do provedor e, quando
             // disponível, também por ID local. Evita interpolar dados externos
             // em filtros .or() e nunca regride uma fatura já liquidada.
-            const { error: erroFaturaPorReferencia } = await (supabaseAdmin.from(
-              "faturas_plataforma",
-            ) as any)
+            const { error: erroFaturaPorReferencia } = await supabaseAdmin
+              .from("faturas_plataforma")
               .update({ status: "vencida", atualizado_em: new Date().toISOString() })
               .eq("referencia_provedor", corpo.payment.id)
               .neq("status", "pago")
@@ -387,18 +397,15 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
             }
 
             if (corpo.payment.externalReference) {
-              const { error: erroFaturaPorId } = await (supabaseAdmin.from(
-                "faturas_plataforma",
-              ) as any)
+              const { error: erroFaturaPorId } = await supabaseAdmin
+                .from("faturas_plataforma")
                 .update({ status: "vencida", atualizado_em: new Date().toISOString() })
                 .eq("id", corpo.payment.externalReference)
                 .neq("status", "pago")
                 .neq("status", "paga");
 
               if (erroFaturaPorId) {
-                throw new Error(
-                  `Falha ao marcar fatura SaaS vencida: ${erroFaturaPorId.message}`,
-                );
+                throw new Error(`Falha ao marcar fatura SaaS vencida: ${erroFaturaPorId.message}`);
               }
             }
           }
@@ -432,8 +439,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
             if (transferenciaAtual.externalReference !== referenciaExterna) {
               throw new Error("Referência externa da transferência diverge do evento.");
             }
-            const partesReferencia =
-              extrairPagamentoDaReferenciaTransferencia(referenciaExterna);
+            const partesReferencia = extrairPagamentoDaReferenciaTransferencia(referenciaExterna);
             if (!partesReferencia) {
               throw new Error("Referência externa da transferência tem formato inválido.");
             }
@@ -492,8 +498,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               if (evento === "TRANSFER_REVERSED") {
                 const motivo =
                   corpo.transfer.failReason || "Transferência estornada pelo banco recebedor.";
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                const { data: resultado, error } = await (supabaseAdmin.rpc as any)(
+                const { data: resultado, error } = await rpcAdmin(
                   "reverter_transferencia_pagamento_pix",
                   {
                     _pagamento_id: pagamentoId,
@@ -503,7 +508,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                     _transfer_id: transferenciaAtual.id,
                   },
                 );
-                if (error || !resultado || !(resultado as { ok?: boolean }).ok) {
+                if (error || !resultado || !resultado.ok) {
                   throw new Error(
                     error?.message ?? "Não foi possível registrar o estorno da transferência.",
                   );
@@ -512,8 +517,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 // A mesma RPC usada no envio garante o débito no razão.
                 // Se o envio original criou a transferência mas falhou ao gravar
                 // o débito, o webhook repara essa lacuna sem duplicar movimento.
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                const { data: resultado, error } = await (supabaseAdmin.rpc as any)(
+                const { data: resultado, error } = await rpcAdmin(
                   "efetivar_pagamento_pix_db",
                   {
                     _pagamento_id: pagamentoId,
@@ -536,8 +540,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                   transferenciaAtual.failReason ||
                   corpo.transfer.failReason ||
                   "Transferência recusada ou cancelada pelo Asaas.";
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                const { data: resultado, error } = await (supabaseAdmin.rpc as any)(
+                const { data: resultado, error } = await rpcAdmin(
                   "reverter_transferencia_pagamento_pix",
                   {
                     _pagamento_id: pagamentoId,
