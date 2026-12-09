@@ -143,7 +143,7 @@ BEGIN
   END IF;
 
   SELECT id, empresa_id, tipo, descricao, valor, status,
-         parceiro_cobranca_id, pago_em
+         parceiro_cobranca_id, provedor_pagamento, pago_em
     INTO v_cobranca
   FROM public.cobrancas
   WHERE id = _cobranca_id
