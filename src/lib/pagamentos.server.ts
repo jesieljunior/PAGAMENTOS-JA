@@ -96,6 +96,7 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
   let tentativaTransferenciaIniciada = false;
   let transferenciaCriada = false;
   let falhaAsaasConhecida = false;
+  let referenciaTentativaAtiva: string | null = null;
   try {
     if (!Number.isFinite(valor) || valor < 0.01) {
       throw new Error("Pagamento inválido: corrija o fechamento para um valor mínimo de R$ 0,01.");
@@ -163,6 +164,7 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
     }
 
     const referenciaTransferencia = `${pagamento.id}:${randomUUID()}`;
+    referenciaTentativaAtiva = referenciaTransferencia;
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const { data: referenciaAtualizada, error: erroReferencia } = await supabaseAdmin
       .from("pagamentos")
@@ -400,13 +402,23 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
         ? `Resultado da transferência ainda não confirmado no Asaas. Não tente novamente até reconciliar. Detalhe: ${mensagem}`
         : mensagem;
 
-      const { error: erroPersistencia } = await supabase
+      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+      let atualizacaoConservadora = supabaseAdmin
         .from("pagamentos")
         .update({ status: statusConservador, erro: erroPersistido })
         .eq("id", pagamento.id)
         .neq("status", "executado")
         .neq("status", "estornado")
         .neq("status", "falhou");
+
+      if (referenciaTentativaAtiva) {
+        atualizacaoConservadora = atualizacaoConservadora.eq(
+          "referencia_transferencia_ativa",
+          referenciaTentativaAtiva,
+        );
+      }
+
+      const { error: erroPersistencia } = await atualizacaoConservadora;
 
       if (erroPersistencia) {
         console.error(
