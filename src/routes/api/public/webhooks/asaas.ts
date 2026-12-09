@@ -427,14 +427,21 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               throw new Error("ID da transferência consultada diverge do evento.");
             }
 
-            const pagamentoId = corpo.transfer.externalReference;
-            if (transferenciaAtual.externalReference !== pagamentoId) {
-              throw new Error("Referência externa da transferência diverge do pagamento local.");
+            const referenciaExterna = corpo.transfer.externalReference;
+            const partesReferencia =
+              /^([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})(?::([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}))?$/i.exec(
+                referenciaExterna,
+              );
+            if (!partesReferencia) {
+              throw new Error("Referência externa da transferência tem formato inválido.");
             }
 
+            const pagamentoId = partesReferencia[1];
             const { data: pagamentoLocal, error: erroPagamentoLocal } = await supabaseAdmin
               .from("pagamentos")
-              .select("id, valor, parceiro_transferencia_id, txid_parceiro")
+              .select(
+                "id, valor, parceiro_transferencia_id, txid_parceiro, referencia_transferencia_ativa",
+              )
               .eq("id", pagamentoId)
               .maybeSingle();
             if (erroPagamentoLocal || !pagamentoLocal) {
@@ -442,113 +449,135 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 erroPagamentoLocal?.message ?? "Pagamento local da transferência não encontrado.",
               );
             }
-            if (
-              (pagamentoLocal.parceiro_transferencia_id &&
-                pagamentoLocal.parceiro_transferencia_id !== transferenciaAtual.id) ||
-              (pagamentoLocal.txid_parceiro &&
-                pagamentoLocal.txid_parceiro !== transferenciaAtual.id)
-            ) {
-              throw new Error(
-                "Pagamento já está vinculado a outra transferência do Asaas; requer reconciliação.",
-              );
-            }
-            if (
-              typeof transferenciaAtual.value !== "number" ||
-              !Number.isFinite(transferenciaAtual.value) ||
-              Math.round(transferenciaAtual.value * 100) !==
-                Math.round(Number(pagamentoLocal.valor) * 100)
-            ) {
-              throw new Error("Valor da transferência no Asaas diverge do pagamento local.");
-            }
 
-            const statusAtual = transferenciaAtual.status.toUpperCase();
+            const referenciaLegada =
+              referenciaExterna === pagamentoId &&
+              pagamentoLocal.referencia_transferencia_ativa === null;
+            const tentativaAtual =
+              pagamentoLocal.referencia_transferencia_ativa === referenciaExterna ||
+              referenciaLegada;
 
-            if (evento === "TRANSFER_REVERSED") {
-              const motivo =
-                corpo.transfer.failReason || "Transferência estornada pelo banco recebedor.";
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              const { data: resultado, error } = await (supabaseAdmin.rpc as any)(
-                "reverter_transferencia_pagamento_pix",
-                {
-                  _pagamento_id: pagamentoId,
-                  _status_final: "estornado",
-                  _motivo: motivo,
-                  _descricao_credito: "Estorno de Pix (estornado)",
-                  _transfer_id: transferenciaAtual.id,
-                },
+            if (!tentativaAtual) {
+              // Evento válido de uma tentativa anterior. Não pode alterar a
+              // tentativa atual do mesmo pagamento; registra como ignorado.
+              console.warn(
+                "[webhook asaas] Evento de transferência de tentativa antiga ignorado.",
+                { pagamentoId, referenciaExterna },
               );
-              if (error || !resultado || !(resultado as { ok?: boolean }).ok) {
-                throw new Error(
-                  error?.message ?? "Não foi possível registrar o estorno da transferência.",
-                );
-              }
-            } else if (statusAtual === "DONE") {
-              // A mesma RPC usada no envio garante o débito no razão.
-              // Se o envio original criou a transferência mas falhou ao gravar
-              // o débito, o webhook repara essa lacuna sem duplicar movimento.
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              const { data: resultado, error } = await (supabaseAdmin.rpc as any)(
-                "efetivar_pagamento_pix_db",
-                {
-                  _pagamento_id: pagamentoId,
-                  _empresa_id: null,
-                  _status_final: "executado",
-                  _txid: transferenciaAtual.id,
-                  _executado_em: new Date().toISOString(),
-                  _erro: null,
-                  _chave_pix: null,
-                  _descricao_debito: "Pix confirmado via webhook Asaas",
-                },
-              );
-              if (error || !resultado || !(resultado as { ok?: boolean }).ok) {
-                throw new Error(
-                  error?.message ?? "Falha ao registrar transferência concluída no razão.",
-                );
-              }
-            } else if (statusAtual === "FAILED" || statusAtual === "CANCELLED") {
-              const motivo =
-                transferenciaAtual.failReason ||
-                corpo.transfer.failReason ||
-                "Transferência recusada ou cancelada pelo Asaas.";
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              const { data: resultado, error } = await (supabaseAdmin.rpc as any)(
-                "reverter_transferencia_pagamento_pix",
-                {
-                  _pagamento_id: pagamentoId,
-                  _status_final: "falhou",
-                  _motivo: motivo,
-                  _descricao_credito: "Estorno de Pix (falhou)",
-                  _transfer_id: transferenciaAtual.id,
-                },
-              );
-              if (error || !resultado || !(resultado as { ok?: boolean }).ok) {
-                throw new Error(
-                  error?.message ?? "Não foi possível registrar a falha da transferência.",
-                );
-              }
             } else {
-              // Eventos intermediários também associam o ID remoto à operação.
-              // Isso permite recuperar um POST cuja resposta original se perdeu.
-              const statusIntermediario =
-                statusAtual === "AWAITING_CRITICAL_ACTION_AUTHORIZATION"
-                  ? "aguardando_aprovacao"
-                  : "processando";
-              const { error } = await supabaseAdmin
-                .from("pagamentos")
-                .update({
-                  status: statusIntermediario,
-                  txid_parceiro: transferenciaAtual.id,
-                  parceiro_transferencia_id: transferenciaAtual.id,
-                  erro: null,
-                })
-                .eq("id", pagamentoId)
-                .neq("status", "executado")
-                .neq("status", "estornado");
+              if (transferenciaAtual.externalReference !== referenciaExterna) {
+                throw new Error("Referência externa da transferência diverge do evento.");
+              }
 
-              if (error) {
+              if (
+                (pagamentoLocal.parceiro_transferencia_id &&
+                  pagamentoLocal.parceiro_transferencia_id !== transferenciaAtual.id) ||
+                (pagamentoLocal.txid_parceiro &&
+                  pagamentoLocal.txid_parceiro !== transferenciaAtual.id)
+              ) {
                 throw new Error(
-                  `Falha ao registrar estado intermediário da transferência: ${error.message}`,
+                  "Pagamento já está vinculado a outra transferência do Asaas; requer reconciliação.",
                 );
+              }
+
+              if (
+                typeof transferenciaAtual.value !== "number" ||
+                !Number.isFinite(transferenciaAtual.value) ||
+                Math.round(transferenciaAtual.value * 100) !==
+                  Math.round(Number(pagamentoLocal.valor) * 100)
+              ) {
+                throw new Error("Valor da transferência no Asaas diverge do pagamento local.");
+              }
+
+              const statusAtual = transferenciaAtual.status.toUpperCase();
+
+              if (evento === "TRANSFER_REVERSED") {
+                const motivo =
+                  corpo.transfer.failReason || "Transferência estornada pelo banco recebedor.";
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                const { data: resultado, error } = await (supabaseAdmin.rpc as any)(
+                  "reverter_transferencia_pagamento_pix",
+                  {
+                    _pagamento_id: pagamentoId,
+                    _status_final: "estornado",
+                    _motivo: motivo,
+                    _descricao_credito: "Estorno de Pix (estornado)",
+                    _transfer_id: transferenciaAtual.id,
+                  },
+                );
+                if (error || !resultado || !(resultado as { ok?: boolean }).ok) {
+                  throw new Error(
+                    error?.message ?? "Não foi possível registrar o estorno da transferência.",
+                  );
+                }
+              } else if (statusAtual === "DONE") {
+                // A mesma RPC usada no envio garante o débito no razão.
+                // Se o envio original criou a transferência mas falhou ao gravar
+                // o débito, o webhook repara essa lacuna sem duplicar movimento.
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                const { data: resultado, error } = await (supabaseAdmin.rpc as any)(
+                  "efetivar_pagamento_pix_db",
+                  {
+                    _pagamento_id: pagamentoId,
+                    _empresa_id: null,
+                    _status_final: "executado",
+                    _txid: transferenciaAtual.id,
+                    _executado_em: new Date().toISOString(),
+                    _erro: null,
+                    _chave_pix: null,
+                    _descricao_debito: "Pix confirmado via webhook Asaas",
+                  },
+                );
+                if (error || !resultado || !(resultado as { ok?: boolean }).ok) {
+                  throw new Error(
+                    error?.message ?? "Falha ao registrar transferência concluída no razão.",
+                  );
+                }
+              } else if (statusAtual === "FAILED" || statusAtual === "CANCELLED") {
+                const motivo =
+                  transferenciaAtual.failReason ||
+                  corpo.transfer.failReason ||
+                  "Transferência recusada ou cancelada pelo Asaas.";
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                const { data: resultado, error } = await (supabaseAdmin.rpc as any)(
+                  "reverter_transferencia_pagamento_pix",
+                  {
+                    _pagamento_id: pagamentoId,
+                    _status_final: "falhou",
+                    _motivo: motivo,
+                    _descricao_credito: "Estorno de Pix (falhou)",
+                    _transfer_id: transferenciaAtual.id,
+                  },
+                );
+                if (error || !resultado || !(resultado as { ok?: boolean }).ok) {
+                  throw new Error(
+                    error?.message ?? "Não foi possível registrar a falha da transferência.",
+                  );
+                }
+              } else {
+                // Eventos intermediários também associam o ID remoto à operação.
+                // Isso permite recuperar um POST cuja resposta original se perdeu.
+                const statusIntermediario =
+                  statusAtual === "AWAITING_CRITICAL_ACTION_AUTHORIZATION"
+                    ? "aguardando_aprovacao"
+                    : "processando";
+                const { error } = await supabaseAdmin
+                  .from("pagamentos")
+                  .update({
+                    status: statusIntermediario,
+                    txid_parceiro: transferenciaAtual.id,
+                    parceiro_transferencia_id: transferenciaAtual.id,
+                    erro: null,
+                  })
+                  .eq("id", pagamentoId)
+                  .neq("status", "executado")
+                  .neq("status", "estornado");
+
+                if (error) {
+                  throw new Error(
+                    `Falha ao registrar estado intermediário da transferência: ${error.message}`,
+                  );
+                }
               }
             }
           }
