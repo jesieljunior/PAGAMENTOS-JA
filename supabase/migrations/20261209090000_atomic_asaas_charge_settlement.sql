@@ -381,6 +381,8 @@ GRANT EXECUTE ON FUNCTION public.liquidar_fatura_plataforma_asaas(uuid, text, nu
 
 -- Eventos de transferência fora de ordem não podem regredir um Pix executado
 -- para falhou. Estorno é uma transição distinta e continua permitido.
+DROP FUNCTION IF EXISTS public.reverter_transferencia_pagamento_pix(uuid, text, text, text);
+
 CREATE OR REPLACE FUNCTION public.reverter_transferencia_pagamento_pix(
   _pagamento_id uuid,
   _status_final text,
