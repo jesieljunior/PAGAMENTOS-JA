@@ -9,6 +9,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 
 import {
+  extrairPagamentoDaReferenciaTransferencia,
   gerarChaveWebhookAsaas,
   tokenWebhookAsaasConfiguracaoValida,
   validarTokenWebhookAsaas,
@@ -432,14 +433,12 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               throw new Error("Referência externa da transferência diverge do evento.");
             }
             const partesReferencia =
-              /^([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})(?::([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}))?$/i.exec(
-                referenciaExterna,
-              );
+              extrairPagamentoDaReferenciaTransferencia(referenciaExterna);
             if (!partesReferencia) {
               throw new Error("Referência externa da transferência tem formato inválido.");
             }
 
-            const pagamentoId = partesReferencia[1];
+            const pagamentoId = partesReferencia.pagamentoId;
             const { data: pagamentoLocal, error: erroPagamentoLocal } = await supabaseAdmin
               .from("pagamentos")
               .select(
