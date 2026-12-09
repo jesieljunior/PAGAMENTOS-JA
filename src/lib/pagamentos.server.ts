@@ -168,7 +168,8 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
         !valoresMonetariosIguaisEmCentavos(transferencia.value, valor)
       ) {
         throw new Error(
-          "Resposta da transferência no Asaas não corresponde à tentativa enviada. Pagamento mantido em processamento para reconciliação.",
+          "Resposta da transferência no Asaas não corresponde à tentativa enviada. " +
+            "Pagamento mantido em processamento para reconciliação.",
         );
       }
 
@@ -187,7 +188,8 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
 
       if (erroAssociarTransferencia) {
         throw new Error(
-          `Transferência criada, mas o ID remoto não pôde ser persistido: ${erroAssociarTransferencia.message}`,
+          "Transferência criada, mas o ID remoto não pôde ser persistido: " +
+            erroAssociarTransferencia.message,
         );
       }
     } catch (erroParceiro) {
@@ -210,7 +212,8 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
       !valoresMonetariosIguaisEmCentavos(transferenciaAtual.value, valor)
     ) {
       throw new Error(
-        "Estado atual da transferência no Asaas não corresponde à tentativa local. Pagamento mantido em processamento para reconciliação.",
+        "Estado atual da transferência no Asaas não corresponde à tentativa local. " +
+          "Pagamento mantido em processamento para reconciliação.",
       );
     }
 
@@ -238,7 +241,8 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
       !statusIntermediario
     ) {
       throw new Error(
-        `Estado de transferência Asaas não reconhecido (${statusAsaas}); pagamento mantido em processamento para reconciliação.`,
+        `Estado de transferência Asaas não reconhecido (${statusAsaas}); ` +
+          "pagamento mantido em processamento para reconciliação.",
       );
     }
 
@@ -329,7 +333,9 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
         const { error: erroRegistroCritico } = await supabaseAdmin
           .from("pagamentos")
           .update({
-            erro: `Atenção crítica: Transferência criada no parceiro (${transferenciaAtual.id}), mas falhou na liquidação contábil transacional: ${e.message}`,
+            erro:
+              `Atenção crítica: Transferência criada no parceiro (${transferenciaAtual.id}), ` +
+              `mas falhou na liquidação contábil transacional: ${e.message}`,
           })
           .eq("id", pagamento.id);
         if (erroRegistroCritico) {
@@ -345,7 +351,8 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
     if (!efetivadoViaRpc) {
       // Fail closed: não permite split-write inconsistente
       throw new Error(
-        `Falha crítica na efetivação contábil do pagamento: a função RPC transacional não está disponível ou falhou. Transferência Asaas: ${transferenciaAtual.id}`,
+        "Falha crítica na efetivação contábil do pagamento: a função RPC transacional " +
+          `não está disponível ou falhou. Transferência Asaas: ${transferenciaAtual.id}`,
       );
     }
 
@@ -365,7 +372,8 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
         transferenciaCriada || (tentativaTransferenciaIniciada && !falhaAsaasConhecida);
       const statusConservador = resultadoIncerto ? "processando" : "falhou";
       const erroPersistido = resultadoIncerto
-        ? `Resultado da transferência ainda não confirmado no Asaas. Não tente novamente até reconciliar. Detalhe: ${mensagem}`
+        ? `Resultado da transferência ainda não confirmado no Asaas. ` +
+          `Não tente novamente até reconciliar. Detalhe: ${mensagem}`
         : mensagem;
 
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
