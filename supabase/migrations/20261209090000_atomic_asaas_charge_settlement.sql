@@ -119,10 +119,18 @@ BEGIN
   WHERE cobranca_id = _cobranca_id
   FOR UPDATE;
 
-  v_valor_liquido := round(v_cobranca.valor - CASE
-    WHEN FOUND AND v_taxa.status IN ('pendente', 'cobrada') THEN v_taxa.valor
-    ELSE 0
-  END, 2);
+  IF FOUND THEN
+    v_valor_liquido := round(
+      v_cobranca.valor -
+      CASE
+        WHEN v_taxa.status IN ('pendente', 'cobrada') THEN v_taxa.valor
+        ELSE 0
+      END,
+      2
+    );
+  ELSE
+    v_valor_liquido := round(v_cobranca.valor, 2);
+  END IF;
 
   IF v_valor_liquido < 0 THEN
     RAISE EXCEPTION 'Taxa da plataforma excede o valor recebido.';
