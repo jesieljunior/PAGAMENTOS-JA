@@ -13,6 +13,26 @@ ALTER TABLE public.cobrancas
   ALTER COLUMN provedor_pagamento SET DEFAULT 'asaas',
   ALTER COLUMN provedor_pagamento SET NOT NULL;
 
+-- Alinha colunas que já existem no schema/tipos atuais, mas não estavam
+-- presentes nas migrations históricas do repositório.
+ALTER TABLE public.fundings
+  ADD COLUMN IF NOT EXISTS provedor_pagamento text;
+
+UPDATE public.fundings
+SET provedor_pagamento = 'asaas'
+WHERE provedor_pagamento IS NULL;
+
+ALTER TABLE public.fundings
+  ALTER COLUMN provedor_pagamento SET DEFAULT 'asaas',
+  ALTER COLUMN provedor_pagamento SET NOT NULL;
+
+ALTER TABLE public.taxas_plataforma
+  ADD COLUMN IF NOT EXISTS cobranca_id uuid
+  REFERENCES public.cobrancas(id) ON DELETE SET NULL;
+
+CREATE INDEX IF NOT EXISTS idx_taxas_plataforma_cobranca
+  ON public.taxas_plataforma (cobranca_id);
+
 -- Toda a operação ocorre em uma transação PostgreSQL: cobrança, funding,
 -- taxa e movimento contábil. A linha da cobrança serializa callbacks concorrentes.
 
@@ -219,7 +239,7 @@ BEGIN
 
     SELECT id, empresa_id, valor_total, valor_disponivel,
            valor_reservado, valor_utilizado, valor_devolvido,
-           status, referencia_parceiro
+           status, referencia_parceiro, provedor_pagamento
       INTO v_funding
     FROM public.fundings
     WHERE cobranca_id = _cobranca_id
@@ -227,6 +247,10 @@ BEGIN
 
     IF NOT FOUND THEN
       RAISE EXCEPTION 'Funding vinculado à cobrança não foi encontrado.';
+    END IF;
+
+    IF v_funding.provedor_pagamento IS DISTINCT FROM 'asaas' THEN
+      RAISE EXCEPTION 'Funding vinculado a outro provedor ou sem provedor Asaas confirmado.';
     END IF;
 
     IF v_funding.empresa_id IS DISTINCT FROM v_cobranca.empresa_id
