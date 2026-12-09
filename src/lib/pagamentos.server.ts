@@ -223,6 +223,7 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
 
     // 2. Efetivação transacional atômica via RPC no PostgreSQL
     let efetivadoViaRpc = false;
+    let statusEfetivo: string = statusFinal;
     try {
       const { data: resEfetivacao, error: errEfetivacao } = await supabase.rpc(
         "efetivar_pagamento_pix_db",
@@ -243,6 +244,9 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
       if (resEfetivacao && typeof resEfetivacao === "object") {
         if (!resEfetivacao.ok) {
           throw new Error(resEfetivacao.erro || "Falha na liquidação contábil transacional.");
+        }
+        if (typeof resEfetivacao.status === "string") {
+          statusEfetivo = resEfetivacao.status;
         }
         efetivadoViaRpc = true;
       }
@@ -273,7 +277,7 @@ export async function enviarPix(supabase: any, pagamentoId: string, empresaId?: 
     return {
       ok: true,
       txid: transferencia.id as string,
-      status: statusFinal,
+      status: statusEfetivo,
       taxa: 0,
     };
   } catch (e) {
