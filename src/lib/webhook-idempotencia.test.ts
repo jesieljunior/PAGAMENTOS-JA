@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  extrairPagamentoDaReferenciaTransferencia,
   gerarChaveWebhookAsaas,
   tokenWebhookAsaasConfiguracaoValida,
   validarTokenWebhookAsaas,
@@ -91,5 +92,27 @@ describe("autenticação do webhook Asaas", () => {
     expect(
       tokenWebhookAsaasConfiguracaoValida("token_seguro_com_AAAA_repetido_mais_caracteres"),
     ).toBe(false);
+  });
+});
+
+describe("referência de tentativa de transferência", () => {
+  const pagamentoId = "123e4567-e89b-42d3-a456-426614174000";
+  const tentativaId = "123e4567-e89b-42d3-a456-426614174001";
+
+  it("aceita referências legadas compostas apenas pelo ID do pagamento", () => {
+    expect(extrairPagamentoDaReferenciaTransferencia(pagamentoId)).toEqual({
+      pagamentoId,
+      tentativaId: null,
+    });
+  });
+
+  it("separa o pagamento da tentativa nova", () => {
+    expect(
+      extrairPagamentoDaReferenciaTransferencia(`${pagamentoId}:${tentativaId}`),
+    ).toEqual({ pagamentoId, tentativaId });
+  });
+
+  it("rejeita referências que não contenham UUIDs válidos", () => {
+    expect(extrairPagamentoDaReferenciaTransferencia("pagamento:tentativa")).toBeNull();
   });
 });
