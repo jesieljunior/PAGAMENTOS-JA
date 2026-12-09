@@ -437,9 +437,9 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                   cobrancaOficial.status,
                 );
               } else {
-                const { data: cobrancaLocal, error: erroBuscaCobranca } = await supabaseAdmin
+                const { data: cobrancaPorParceiro, error: erroBuscaCobranca } = await supabaseAdmin
                   .from("cobrancas")
-                  .select("id")
+                  .select("id, parceiro_cobranca_id")
                   .eq("parceiro_cobranca_id", corpo.payment.id)
                   .maybeSingle();
                 if (erroBuscaCobranca) {
@@ -447,10 +447,25 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                     `Falha ao localizar cobrança vencida: ${erroBuscaCobranca.message}`,
                   );
                 }
+                let cobrancaLocal = cobrancaPorParceiro;
+                if (!cobrancaLocal && cobrancaOficial.externalReference) {
+                  const { data: cobrancaPorReferencia, error: erroBuscaPorReferencia } =
+                    await supabaseAdmin
+                      .from("cobrancas")
+                      .select("id, parceiro_cobranca_id")
+                      .eq("id", cobrancaOficial.externalReference)
+                      .maybeSingle();
+                  if (erroBuscaPorReferencia) {
+                    throw new Error(
+                      `Falha ao localizar cobrança vencida pela referência externa: ${erroBuscaPorReferencia.message}`,
+                    );
+                  }
+                  cobrancaLocal = cobrancaPorReferencia;
+                }
 
-                const { data: faturaLocal, error: erroBuscaFatura } = await supabaseAdmin
+                const { data: faturaPorParceiro, error: erroBuscaFatura } = await supabaseAdmin
                   .from("faturas_plataforma")
-                  .select("id")
+                  .select("id, referencia_provedor")
                   .eq("referencia_provedor", corpo.payment.id)
                   .maybeSingle();
                 if (erroBuscaFatura) {
@@ -458,10 +473,38 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                     `Falha ao localizar fatura vencida: ${erroBuscaFatura.message}`,
                   );
                 }
+                let faturaLocal = faturaPorParceiro;
+                if (!faturaLocal && cobrancaOficial.externalReference) {
+                  const { data: faturaPorReferencia, error: erroBuscaPorReferencia } =
+                    await supabaseAdmin
+                      .from("faturas_plataforma")
+                      .select("id, referencia_provedor")
+                      .eq("id", cobrancaOficial.externalReference)
+                      .maybeSingle();
+                  if (erroBuscaPorReferencia) {
+                    throw new Error(
+                      `Falha ao localizar fatura vencida pela referência externa: ${erroBuscaPorReferencia.message}`,
+                    );
+                  }
+                  faturaLocal = faturaPorReferencia;
+                }
 
                 if (cobrancaLocal && faturaLocal) {
                   throw new Error(
                     "Referência externa da cobrança está ambígua entre cobrança e fatura local.",
+                  );
+                }
+
+                if (
+                  (cobrancaLocal &&
+                    cobrancaLocal.parceiro_cobranca_id &&
+                    cobrancaLocal.parceiro_cobranca_id !== corpo.payment.id) ||
+                  (faturaLocal &&
+                    faturaLocal.referencia_provedor &&
+                    faturaLocal.referencia_provedor !== corpo.payment.id)
+                ) {
+                  throw new Error(
+                    "Registro local já está vinculado a outro pagamento do Asaas.",
                   );
                 }
 
@@ -477,7 +520,11 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 if (cobrancaLocal) {
                   const { error } = await supabaseAdmin
                     .from("cobrancas")
-                    .update({ status: "vencido" })
+                     .update({
+                    status: "vencido",
+                    provedor_pagamento: "asaas",
+                    parceiro_cobranca_id: corpo.payment.id,
+                  })
                     .eq("id", cobrancaLocal.id)
                     .in("status", ["rascunho", "aguardando_pagamento"]);
                   if (error) {
@@ -488,7 +535,12 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 if (faturaLocal) {
                   const { error } = await supabaseAdmin
                     .from("faturas_plataforma")
-                    .update({ status: "vencida", atualizado_em: new Date().toISOString() })
+                     .update({
+                    status: "vencida",
+                    provedor: "asaas",
+                    referencia_provedor: corpo.payment.id,
+                    atualizado_em: new Date().toISOString(),
+                  })
                     .eq("id", faturaLocal.id)
                     .in("status", ["pendente", "atrasada", "aguardando_pagamento"]);
                   if (error) {
