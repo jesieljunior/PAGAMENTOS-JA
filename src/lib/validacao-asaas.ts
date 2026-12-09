@@ -58,7 +58,10 @@ export function validarCobrancaAsaasRecebida(
     return { ok: false, motivo: "Referência externa da cobrança diverge do registro local." };
   }
   if (!valoresMonetariosIguaisEmCentavos(cobranca.value, esperado.valor)) {
-    return { ok: false, motivo: "Valor recebido ausente, inválido ou divergente do valor esperado." };
+    return {
+      ok: false,
+      motivo: "Valor recebido ausente, inválido ou divergente do valor esperado.",
+    };
   }
   return { ok: true, valorConfirmado: cobranca.value };
 }
