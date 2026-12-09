@@ -83,8 +83,13 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
           tentativas?: number | null;
           atualizado_em?: string | null;
         } | null = null;
+        let eventoProcessando: {
+          id: string;
+          tentativas: number;
+          atualizado_em: string;
+        } | null = null;
 
-        const { error: erroIdempotencia } = await supabaseAdmin
+        const { data: eventoInserido, error: erroIdempotencia } = await supabaseAdmin
           .from("webhook_eventos")
           .insert({
             chave_idempotencia: chaveIdempotencia,
@@ -92,7 +97,10 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
             payload: corpo,
             status: "processando",
             tentativas: 1,
-          });
+            atualizado_em: new Date().toISOString(),
+          })
+          .select("id, tentativas, atualizado_em")
+          .single();
 
         if (erroIdempotencia) {
           // Erro 23505 = chave de idempotência já adquirida/processada
@@ -122,6 +130,10 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
             );
             return new Response("Erro interno de concorrência", { status: 500 });
           }
+        } else if (eventoInserido) {
+          eventoProcessando = eventoInserido;
+        } else {
+          return new Response("Não foi possível adquirir o evento", { status: 500 });
         }
 
         // Política de recuperação e retomada segura para eventos previamente registrados
@@ -159,7 +171,8 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 .eq("status", eventoExistente.status)
                 .eq("atualizado_em", eventoExistente.atualizado_em)
                 .eq("tentativas", tentativas)
-                .select("id");
+                .select("id")
+                .maybeSingle();
 
               if (erroLimite) {
                 console.error(
@@ -168,7 +181,7 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 );
                 return new Response("Erro ao atualizar estado do webhook", { status: 500 });
               }
-              if (!limiteAtualizado || limiteAtualizado.length === 0) {
+              if (!limiteAtualizado) {
                 return new Response("Evento alterado por outra instância", { status: 503 });
               }
               // A falha foi persistida para reconciliação manual. Encerrar a fila
@@ -189,17 +202,19 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               .eq("status", eventoExistente.status)
               .eq("atualizado_em", eventoExistente.atualizado_em)
               .eq("tentativas", tentativas)
-              .select("id");
+              .select("id, tentativas, atualizado_em")
+              .maybeSingle();
 
             if (erroCas) {
               console.error("[webhook asaas] Falha ao adquirir retomada do evento:", erroCas);
               return new Response("Erro ao adquirir evento", { status: 500 });
             }
-            if (!casUpdate || (Array.isArray(casUpdate) && casUpdate.length === 0)) {
+            if (!casUpdate) {
               // Não confirmar a entrega enquanto a outra instância ainda processa:
               // se ela cair antes de concluir, o Asaas precisa tentar novamente.
               return new Response("Evento já está sendo retomado", { status: 503 });
             }
+            eventoProcessando = casUpdate;
           } else {
             // A outra instância ainda pode falhar antes de concluir. Retorna
             // erro transitório para o Asaas reenviar após o processamento/timeout.
