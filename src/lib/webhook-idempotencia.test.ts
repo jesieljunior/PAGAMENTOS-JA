@@ -85,7 +85,11 @@ describe("autenticação do webhook Asaas", () => {
         "$aact_prod_chave_de_api_que_nao_deve_ser_usada",
       ),
     ).toBe(false);
-    expect(tokenWebhookAsaasConfiguracaoValida("token_seguro_com_sequencia_12345_mais_caracteres")).toBe(false);
-    expect(tokenWebhookAsaasConfiguracaoValida("token_seguro_com_AAAA_repetido_mais_caracteres")).toBe(false);
+    expect(
+      tokenWebhookAsaasConfiguracaoValida("token_seguro_com_sequencia_12345_mais_caracteres"),
+    ).toBe(false);
+    expect(
+      tokenWebhookAsaasConfiguracaoValida("token_seguro_com_AAAA_repetido_mais_caracteres"),
+    ).toBe(false);
   });
 });
