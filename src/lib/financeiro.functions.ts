@@ -152,7 +152,6 @@ export const sincronizarCobranca = createServerFn({ method: "POST" })
     if (cobranca.empresa_id !== contextoEmpresa.empresaId) {
       throw new Error("Cobrança não pertence à sua agência.");
     }
-    if (cobranca.status === "pago") return { status: "pago" as const };
     if (!cobranca.parceiro_cobranca_id) throw new Error("Cobrança sem registro no parceiro.");
 
     const { obterCobrancaAsaas } = await import("./asaas.server");
