@@ -265,17 +265,15 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               if (f) faturaPlataforma = f;
             }
 
-            // Tratamento de pagamentos duplicados/inconsistentes para a mesma fatura.
-            // Não retornar daqui: o evento ainda precisa ser marcado como processado.
-            if (
-              faturaPlataforma &&
-              (faturaPlataforma.status === "pago" || faturaPlataforma.status === "paga")
-            ) {
+            if (faturaPlataforma) {
+              const faturaJaPaga =
+                faturaPlataforma.status === "pago" || faturaPlataforma.status === "paga";
+
               if (!parceiroId) {
-                throw new Error("Webhook de fatura já paga sem identificador da cobrança no Asaas.");
+                throw new Error("Webhook de fatura SaaS sem identificador da cobrança no Asaas.");
               }
 
-              if (faturaPlataforma.referencia_provedor !== parceiroId) {
+              if (faturaJaPaga && faturaPlataforma.referencia_provedor !== parceiroId) {
                 console.warn(
                   `[webhook asaas] ALERTA: cobrança duplicada ou referência ausente para a fatura ${faturaPlataforma.id}. Original: ${faturaPlataforma.referencia_provedor ?? "ausente"}, Nova: ${parceiroId}`,
                 );
@@ -302,48 +300,39 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                     `Falha ao registrar alerta de cobrança SaaS duplicada: ${erroAuditoria.message}`,
                   );
                 }
-              }
-            }
+              } else {
+                // Também executa a RPC no caminho idempotente: ela confirma
+                // que a assinatura continua ativa quando a fatura já está paga.
+                const { obterCobrancaAsaas } = await import("@/lib/asaas.server");
+                const cobrancaOficial = await obterCobrancaAsaas(parceiroId);
+                const validacao = validarCobrancaAsaasRecebida(cobrancaOficial, {
+                  id: parceiroId,
+                  externalReference: faturaPlataforma.id,
+                  valor: Number(faturaPlataforma.total),
+                });
+                if (!validacao.ok) {
+                  throw new Error(`Fatura SaaS não liquidada: ${validacao.motivo}`);
+                }
 
-            if (
-              faturaPlataforma &&
-              faturaPlataforma.status !== "pago" &&
-              faturaPlataforma.status !== "paga"
-            ) {
-              if (!parceiroId) {
-                throw new Error("Webhook de fatura SaaS sem identificador da cobrança no Asaas.");
-              }
-
-              // Fail-closed: somente a consulta oficial do Asaas pode confirmar o pagamento.
-              const { obterCobrancaAsaas } = await import("@/lib/asaas.server");
-              const cobrancaOficial = await obterCobrancaAsaas(parceiroId);
-              const validacao = validarCobrancaAsaasRecebida(cobrancaOficial, {
-                id: parceiroId,
-                externalReference: faturaPlataforma.id,
-                valor: Number(faturaPlataforma.total),
-              });
-              if (!validacao.ok) {
-                throw new Error(`Fatura SaaS não liquidada: ${validacao.motivo}`);
-              }
-
-              // A RPC é a única via de liquidação: valida valor exato e atualiza
-              // fatura + assinatura atomicamente.
-              const { data: resRpc, error: errRpc } = await rpcAdmin(
-                "liquidar_fatura_plataforma_asaas",
-                {
-                  _fatura_id: faturaPlataforma.id,
-                  _parceiro_id: parceiroId,
-                  _valor: validacao.valorConfirmado,
-                },
-              );
-              if (errRpc || !resRpc || !resRpc.ok) {
-                console.error("[webhook asaas] Falha na RPC de liquidação SaaS:", errRpc ?? resRpc);
-                throw new Error(
-                  "Não foi possível liquidar a fatura SaaS no banco. Evento será retentado.",
+                const { data: resRpc, error: errRpc } = await rpcAdmin(
+                  "liquidar_fatura_plataforma_asaas",
+                  {
+                    _fatura_id: faturaPlataforma.id,
+                    _parceiro_id: parceiroId,
+                    _valor: validacao.valorConfirmado,
+                  },
                 );
+                if (errRpc || !resRpc || !resRpc.ok) {
+                  console.error(
+                    "[webhook asaas] Falha na RPC de liquidação SaaS:",
+                    errRpc ?? resRpc,
+                  );
+                  throw new Error(
+                    "Não foi possível liquidar a fatura SaaS no banco. Evento será retentado.",
+                  );
+                }
               }
             }
-          }
 
           // 2.1 Liquidação atômica de cobrança de aporte/cliente.
           // A confirmação vem sempre da consulta oficial ao Asaas; o banco
