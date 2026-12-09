@@ -64,13 +64,25 @@ describe("autenticação do webhook Asaas", () => {
 
   it("aceita somente o token configurado", () => {
     expect(validarTokenWebhookAsaas(token, token)).toBe(true);
-    expect(validarTokenWebhookAsaas(token, "token_incorreto_com_tamanho_diferente")).toBe(false);
+    expect(
+      validarTokenWebhookAsaas(token, "token_incorreto_com_tamanho_diferente"),
+    ).toBe(false);
     expect(validarTokenWebhookAsaas(token, null)).toBe(false);
   });
 
   it("rejeita configuração fora do padrão recomendado pelo Asaas", () => {
     expect(validarTokenWebhookAsaas("curto", "curto")).toBe(false);
-    expect(validarTokenWebhookAsaas("token com espaços e comprimento suficiente 123456", "token com espaços e comprimento suficiente 123456")).toBe(false);
-    expect(validarTokenWebhookAsaas("$aact_prod_chave_de_api_que_nao_deve_ser_usada", "$aact_prod_chave_de_api_que_nao_deve_ser_usada")).toBe(false);
+    expect(
+      validarTokenWebhookAsaas(
+        "token com espaços e comprimento suficiente 123456",
+        "token com espaços e comprimento suficiente 123456",
+      ),
+    ).toBe(false);
+    expect(
+      validarTokenWebhookAsaas(
+        "$aact_prod_chave_de_api_que_nao_deve_ser_usada",
+        "$aact_prod_chave_de_api_que_nao_deve_ser_usada",
+      ),
+    ).toBe(false);
   });
 });
