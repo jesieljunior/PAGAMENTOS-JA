@@ -115,7 +115,8 @@ BEGIN
     HAVING count(*) > 1
   ) THEN
     RAISE EXCEPTION
-      'Existem créditos de reversão duplicados por pagamento_id em movimentos_saldo. Reconcilie-os antes de aplicar esta migration.';
+      'Existem créditos de reversão duplicados por pagamento_id em movimentos_saldo. ' ||
+      'Reconcilie-os antes de aplicar esta migration.';
   END IF;
 END;
 $;
@@ -583,7 +584,12 @@ BEGIN
     jsonb_build_object('provedor', 'asaas', 'parceiro_id', _parceiro_id, 'valor', _valor)
   );
 
-  RETURN jsonb_build_object('ok', true, 'fatura_id', _fatura_id, 'empresa_id', v_fatura.empresa_id, 'total', v_fatura.total);
+  RETURN jsonb_build_object(
+    'ok', true,
+    'fatura_id', _fatura_id,
+    'empresa_id', v_fatura.empresa_id,
+    'total', v_fatura.total
+  );
 END;
 $$;
 
@@ -1002,7 +1008,10 @@ BEGIN
   END IF;
 
   IF v_pagamento.status NOT IN ('pendente', 'agendado', 'falhou') THEN
-    RETURN jsonb_build_object('ok', false, 'erro', 'Status do pagamento não permite processamento: ' || v_pagamento.status::text);
+    RETURN jsonb_build_object(
+      'ok', false,
+      'erro', 'Status do pagamento não permite processamento: ' || v_pagamento.status::text
+    );
   END IF;
 
   -- Transição atômica
