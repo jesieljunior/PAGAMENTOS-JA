@@ -42,9 +42,7 @@ describe("idempotência de eventos Asaas", () => {
       event: "PAYMENT_CONFIRMED",
       payment: { id: "pay_1", value: 100 },
     };
-    expect(gerarChaveWebhookAsaas(recebido)).not.toBe(
-      gerarChaveWebhookAsaas(confirmado),
-    );
+    expect(gerarChaveWebhookAsaas(recebido)).not.toBe(gerarChaveWebhookAsaas(confirmado));
   });
 
   it("rejeita payload sem ID único em vez de criar chave ambígua", () => {
@@ -66,9 +64,9 @@ describe("autenticação do webhook Asaas", () => {
 
   it("aceita somente o token configurado", () => {
     expect(validarTokenWebhookAsaas(token, token)).toBe(true);
-    expect(
-      validarTokenWebhookAsaas(token, "token_incorreto_com_tamanho_diferente"),
-    ).toBe(false);
+    expect(validarTokenWebhookAsaas(token, "token_incorreto_com_tamanho_diferente")).toBe(
+      false,
+    );
     expect(validarTokenWebhookAsaas(token, null)).toBe(false);
   });
 
@@ -105,7 +103,10 @@ describe("referência de tentativa de transferência", () => {
   it("separa o pagamento da tentativa nova", () => {
     expect(
       extrairPagamentoDaReferenciaTransferencia(`${pagamentoId}:${tentativaId}`),
-    ).toEqual({ pagamentoId, tentativaId });
+    ).toEqual({
+      pagamentoId,
+      tentativaId,
+    });
   });
 
   it("rejeita referências que não contenham UUIDs válidos", () => {
