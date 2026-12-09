@@ -21,6 +21,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_movimentos_credito_cobranca
   ON public.movimentos_saldo (cobranca_id)
   WHERE cobranca_id IS NOT NULL AND tipo = 'credito';
 
+-- A RPC SaaS existente grava 'pago' e o webhook grava 'vencida',
+-- mas a constraint original aceitava apenas 'paga' e 'atrasada'.
+-- Mantém os valores legados e inclui os estados efetivamente usados.
+ALTER TABLE public.faturas_plataforma
+  DROP CONSTRAINT IF EXISTS faturas_plataforma_status_check;
+
+ALTER TABLE public.faturas_plataforma
+  ADD CONSTRAINT faturas_plataforma_status_check
+  CHECK (status IN (
+    'pendente',
+    'paga',
+    'pago',
+    'atrasada',
+    'vencida',
+    'cancelada',
+    'falha',
+    'aguardando_pagamento'
+  ));
+
 CREATE OR REPLACE FUNCTION public.liquidar_cobranca_asaas(
   _cobranca_id uuid,
   _parceiro_id text,
