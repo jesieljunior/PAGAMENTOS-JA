@@ -36,7 +36,7 @@ export function tokenWebhookAsaasConfiguracaoValida(esperado: string | undefined
     esperado.length > 255 ||
     /\s/.test(esperado) ||
     esperado.startsWith("$aact_") ||
-    /([a-zA-Z])\1{3}/i.test(esperado)
+    /(.)\1{3}/s.test(esperado)
   ) {
     return false;
   }
@@ -44,9 +44,18 @@ export function tokenWebhookAsaasConfiguracaoValida(esperado: string | undefined
   for (let i = 0; i <= esperado.length - 5; i += 1) {
     const trecho = esperado.slice(i, i + 5);
     if (!/^\d{5}$/.test(trecho)) continue;
-    const digitos = trecho.split("").map(Number);
-    const crescente = digitos.every((n, index) => index === 0 || n === digitos[index - 1] + 1);
-    const decrescente = digitos.every((n, index) => index === 0 || n === digitos[index - 1] - 1);
+    const caracteres = [...trecho];
+    const codigos = caracteres.map((caractere) => caractere.charCodeAt(0));
+    const sequenciaNumerica = /^\d{5}$/.test(trecho);
+    const sequenciaAlfabetica = /^[a-z]{5}$/i.test(trecho);
+    if (!sequenciaNumerica && !sequenciaAlfabetica) continue;
+
+    const crescente = codigos.every(
+      (codigo, index) => index === 0 || codigo === codigos[index - 1] + 1,
+    );
+    const decrescente = codigos.every(
+      (codigo, index) => index === 0 || codigo === codigos[index - 1] - 1,
+    );
     if (crescente || decrescente) return false;
   }
 
