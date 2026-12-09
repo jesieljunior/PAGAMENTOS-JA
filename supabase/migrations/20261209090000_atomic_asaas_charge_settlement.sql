@@ -82,7 +82,7 @@ BEGIN
   FOR UPDATE;
 
   v_valor_liquido := round(v_cobranca.valor - CASE
-    WHEN FOUND AND v_taxa.status = 'pendente' THEN v_taxa.valor
+    WHEN FOUND AND v_taxa.status IN ('pendente', 'cobrada') THEN v_taxa.valor
     ELSE 0
   END, 2);
 
@@ -180,7 +180,6 @@ BEGIN
   UPDATE public.cobrancas
   SET status = 'pago',
       pago_em = coalesce(pago_em, now()),
-      provedor_status = 'RECEIVED',
       atualizado_em = now()
   WHERE id = _cobranca_id;
 
