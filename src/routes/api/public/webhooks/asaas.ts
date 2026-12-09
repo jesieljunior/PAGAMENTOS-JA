@@ -350,12 +350,14 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 throw new Error(`Cobrança não liquidada: ${validacao.motivo}`);
               }
 
-              const { data: resultadoLiquidacao, error: erroLiquidacao } =
-                await rpcAdmin("liquidar_cobranca_asaas", {
+              const { data: resultadoLiquidacao, error: erroLiquidacao } = await rpcAdmin(
+                "liquidar_cobranca_asaas",
+                {
                   _cobranca_id: cobranca.id,
                   _parceiro_id: parceiroId,
                   _valor: validacao.valorConfirmado,
-                });
+                },
+              );
 
               if (erroLiquidacao || !resultadoLiquidacao || !resultadoLiquidacao.ok) {
                 console.error(
@@ -517,19 +519,16 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
                 // A mesma RPC usada no envio garante o débito no razão.
                 // Se o envio original criou a transferência mas falhou ao gravar
                 // o débito, o webhook repara essa lacuna sem duplicar movimento.
-                const { data: resultado, error } = await rpcAdmin(
-                  "efetivar_pagamento_pix_db",
-                  {
-                    _pagamento_id: pagamentoId,
-                    _empresa_id: null,
-                    _status_final: "executado",
-                    _txid: transferenciaAtual.id,
-                    _executado_em: new Date().toISOString(),
-                    _erro: null,
-                    _chave_pix: null,
-                    _descricao_debito: "Pix confirmado via webhook Asaas",
-                  },
-                );
+                const { data: resultado, error } = await rpcAdmin("efetivar_pagamento_pix_db", {
+                  _pagamento_id: pagamentoId,
+                  _empresa_id: null,
+                  _status_final: "executado",
+                  _txid: transferenciaAtual.id,
+                  _executado_em: new Date().toISOString(),
+                  _erro: null,
+                  _chave_pix: null,
+                  _descricao_debito: "Pix confirmado via webhook Asaas",
+                });
                 if (error || !resultado || !resultado.ok) {
                   throw new Error(
                     error?.message ?? "Falha ao registrar transferência concluída no razão.",
