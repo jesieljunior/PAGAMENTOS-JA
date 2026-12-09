@@ -122,7 +122,7 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
         // O POST pode ter sido concluído no Asaas mesmo que a resposta tenha
         // expirado. Pesquisa pela referência local antes de considerar nova
         // cobrança ou orientar o usuário a tentar novamente.
-        let resultadoBusca;
+        let resultadoBusca: Awaited<ReturnType<typeof buscarCobrancaPorReferencia>>;
         try {
           resultadoBusca = await buscarCobrancaPorReferencia(registro.id);
         } catch (erroBusca) {
@@ -157,7 +157,11 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
           );
         }
 
-        if (["CANCELLED", "DELETED", "REFUNDED"].includes(cobrancaRecuperada.status.toUpperCase())) {
+        if (
+          ["CANCELLED", "DELETED", "REFUNDED"].includes(
+            cobrancaRecuperada.status.toUpperCase(),
+          )
+        ) {
           throw new Error(
             `A cobrança recuperada no Asaas está em estado terminal (${cobrancaRecuperada.status}); ` +
               "requer reconciliação antes de nova recarga.",
@@ -176,7 +180,8 @@ export const iniciarRecarga = createServerFn({ method: "POST" })
 
       if (erroBuscarCobrancaLocal || !cobrancaLocalAtual) {
         throw new Error(
-          erroBuscarCobrancaLocal?.message ?? "Cobrança local não encontrada após criação no Asaas.",
+          erroBuscarCobrancaLocal?.message ??
+            "Cobrança local não encontrada após criação no Asaas.",
         );
       }
       if (
