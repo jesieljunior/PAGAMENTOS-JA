@@ -15,7 +15,10 @@ import {
   validarTokenWebhookAsaas,
   type EventoAsaasWebhook,
 } from "@/lib/webhook-idempotencia";
-import { validarCobrancaAsaasRecebida } from "@/lib/validacao-asaas";
+import {
+  validarCobrancaAsaasRecebida,
+  valoresMonetariosIguaisEmCentavos,
+} from "@/lib/validacao-asaas";
 
 type EventoAsaas = EventoAsaasWebhook;
 type ResultadoRpcWebhook = {
@@ -483,10 +486,10 @@ export const Route = createFileRoute("/api/public/webhooks/asaas")({
               }
 
               if (
-                typeof transferenciaAtual.value !== "number" ||
-                !Number.isFinite(transferenciaAtual.value) ||
-                Math.round(transferenciaAtual.value * 100) !==
-                  Math.round(Number(pagamentoLocal.valor) * 100)
+                !valoresMonetariosIguaisEmCentavos(
+                  transferenciaAtual.value,
+                  Number(pagamentoLocal.valor),
+                )
               ) {
                 throw new Error("Valor da transferência no Asaas diverge do pagamento local.");
               }
