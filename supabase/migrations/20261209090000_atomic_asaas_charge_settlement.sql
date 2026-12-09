@@ -603,13 +603,8 @@ DECLARE
   v_status_enum public.status_pagamento;
   v_empresa_real uuid;
 BEGIN
-  IF auth.role() IS DISTINCT FROM 'authenticated'
-     AND auth.role() IS DISTINCT FROM 'service_role' THEN
-    RAISE EXCEPTION 'Operação permitida somente para usuário autenticado ou serviço.';
-  END IF;
-
-  IF auth.role() = 'authenticated' AND auth.uid() IS NULL THEN
-    RAISE EXCEPTION 'Sessão autenticada sem identificador de usuário.';
+  IF auth.role() IS DISTINCT FROM 'service_role' THEN
+    RAISE EXCEPTION 'Efetivação contábil de Pix permitida somente por service_role.';
   END IF;
 
   -- 1. Consulta e validação da empresa real do pagamento
@@ -733,9 +728,9 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION public.efetivar_pagamento_pix_db(uuid, uuid, text, text, timestamptz, text, text, text, text)
-  FROM PUBLIC, anon;
+  FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.efetivar_pagamento_pix_db(uuid, uuid, text, text, timestamptz, text, text, text, text)
-  TO authenticated, service_role;
+  TO service_role;
 
 
 CREATE OR REPLACE FUNCTION public.iniciar_processamento_pagamento_pix(_pagamento_id uuid)
