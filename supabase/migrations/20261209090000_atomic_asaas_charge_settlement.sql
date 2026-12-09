@@ -145,8 +145,8 @@ BEGIN
 
   v_valor_liquido := round(v_cobranca.valor - v_taxa_total, 2);
 
-  IF v_valor_liquido < 0 THEN
-    RAISE EXCEPTION 'Taxa da plataforma excede o valor recebido.';
+  IF v_valor_liquido <= 0 THEN
+    RAISE EXCEPTION 'Taxas da plataforma consomem todo o valor recebido ou excedem a cobrança.';
   END IF;
 
   IF v_cobranca.tipo = 'aporte_agencia' THEN
