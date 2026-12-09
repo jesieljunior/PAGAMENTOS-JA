@@ -90,6 +90,21 @@ BEGIN
 END;
 $$;
 
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT cobranca_id
+    FROM public.movimentos_saldo
+    WHERE cobranca_id IS NOT NULL AND tipo = 'credito'
+    GROUP BY cobranca_id
+    HAVING count(*) > 1
+  ) THEN
+    RAISE EXCEPTION
+      'Existem créditos contábeis duplicados por cobrança. Reconcilie-os antes de aplicar esta migration.';
+  END IF;
+END;
+$$;
+
 CREATE UNIQUE INDEX IF NOT EXISTS uq_movimentos_credito_cobranca
   ON public.movimentos_saldo (cobranca_id)
   WHERE cobranca_id IS NOT NULL AND tipo = 'credito';
