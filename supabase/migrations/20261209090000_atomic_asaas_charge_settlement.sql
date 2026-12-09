@@ -727,6 +727,16 @@ BEGIN
        OR round(v_mov_credito.valor, 2) <> round(v_mov_debito.valor, 2) THEN
       RAISE EXCEPTION 'Crédito de reversão existente diverge do débito original; requer reconciliação.';
     END IF;
+  ELSE
+    SELECT id, valor, empresa_id
+      INTO v_mov_credito
+    FROM public.movimentos_saldo
+    WHERE pagamento_id = _pagamento_id AND tipo = 'credito'
+    FOR UPDATE;
+
+    IF FOUND THEN
+      RAISE EXCEPTION 'Existe crédito de reversão sem débito original; requer reconciliação.';
+    END IF;
   END IF;
 
   RETURN jsonb_build_object(
