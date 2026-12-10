@@ -499,3 +499,61 @@ Se `public.auditoria_inconsistencias_financeiras` contiver linhas com `resolvido
 - [ ] Separação Billing V2 verificada (faturas SaaS separadas de funding/Pix, zero taxa percentual legada).
 - [ ] Homologação real executada em Staging Supabase + Asaas Sandbox (nota: os testes automatizados em PGlite/Vitest validam código e PostgreSQL real localmente, mas **não substituem** a execução dos roteiros da Seção 7 em Staging + Asaas Sandbox antes de produção).
 - [ ] Plano de rollback revisado (sem `DELETE` de histórico, sem restaurar `ON DELETE CASCADE`, sem `DROP` de `tentativas_transferencia_pix`/`reservas_saldo` e sem reescrita de histórico git).
+
+---
+
+## 11. Relatório de Execução — Homologação Controlada (Staging + Asaas Sandbox)
+
+### A. Identificação
+
+- **Data e horário da execução:** `2026-12-10 09:42–09:45 PST` (`2026-12-10T17:42Z`).
+- **Branch / Commit:** diretório `.git` ausente neste ambiente de execução (`/app/applet`); branch `main` e SHA do commit não puderam ser consultados localmente via `git`.
+- **Ambiente utilizado:** contêiner local de diagnóstico/regressão (`Node.js v22.23.5`, `TypeScript 5.8.3`, `Vitest 5.0.3`, `Vite 8.1.5`, `@electric-sql/pglite 0.6.3`, `@supabase/supabase-js 2.112.3`). Sem credenciais nem conectividade configurada para Supabase staging ou Asaas Sandbox neste ambiente.
+
+### B. Diagnóstico de Banco de Dados e Migrations
+
+- **Total de arquivos em `supabase/migrations/`:** **33 migrations** (`20260824183704` a `20261209235000`), sendo **7 migrations financeiras críticas** (`20261105130000` a `20261209235000`).
+- **Validação transacional local (PostgreSQL real via PGlite com `BEGIN; ... COMMIT;` por arquivo):** todas as 7 migrations financeiras executaram sem erros de sintaxe, conflito de assinatura ou `55P04` em `ALTER TYPE`, preservando RLS, ACLs (`service_role` exclusivo), `ON DELETE RESTRICT`, trigger `BEFORE DELETE` em `tentativas_transferencia_pix`, constraint `CHECK` única com `BLOCKED` e zero overloads.
+- **Aplicação e inspeção no Supabase staging hospedado:** **BLOQUEADO** — ausentes `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ACCESS_TOKEN`, `SUPABASE_DB_URL`, CLI `supabase` e `psql`. Além disso, `supabase/config.toml` e `src/integrations/supabase/config.ts` referenciam `project_id = "vqkpirqipvigyqxdanau"` sem confirmação formal no repositório de que esse projeto seja de staging (e não produção), impedindo qualquer operação remota por segurança.
+
+### C. Integração Asaas Sandbox
+
+- **Endpoint verificado no código:** `/api/public/webhooks/asaas` (`src/routes/api/public/webhooks/asaas.ts` → `src/lib/webhook-asaas.server.ts`).
+- **URL base Sandbox configurada no cliente:** `https://api-sandbox.asaas.com/v3`, com timeout explícito de `25_000 ms` (`AbortSignal.timeout`) e tratamento de HTTP 503/504 (`src/lib/asaas.server.ts`).
+- **Configuração e disparos no Asaas Sandbox real:** **BLOQUEADO** — ausentes `ASAAS_AMBIENTE=sandbox`, `ASAAS_API_KEY` (Sandbox) e `ASAAS_WEBHOOK_TOKEN` no ambiente, bem como URL pública de staging configurada no painel do Asaas Sandbox.
+- **Limitações documentadas do Asaas Sandbox (docs oficiais `docs.asaas.com`):**
+  1. Transferências Pix em Sandbox exigem saldo fictício prévio na conta de testes (criado via cobrança de teste recebida) e chaves Pix fictícias de homologação (ex.: chaves do BCB de homologação ou outra conta Sandbox).
+  2. O estado `BLOCKED` (`TRANSFER_BLOCKED`) decorre de travas preventivas/compliance ou fluxos de validação externa de saque (Authorization/Critical Action), não havendo gatilho simples garantido para todas as contas Sandbox sem configuração específica de validação de saque.
+  3. O Asaas aplica penalização de fila de webhooks após respostas diferentes de HTTP `200`, pausando a fila após 15 falhas consecutivas.
+
+### D. Resultados por Cenário (Homologação Externa Staging + Sandbox)
+
+| Cenário | Classificação | Justificativa / Evidência |
+| --- | --- | --- |
+| **Etapa 2 — Aplicação de migrations e testes RLS/ACL no Supabase staging** | **BLOQUEADO** | Ausência de acesso/credenciais de staging, CLI `supabase`/`psql` e confirmação formal de que `vqkpirqipvigyqxdanau` não é produção. Validado apenas localmente em PGlite. |
+| **Cenário A — Fluxo nominal Sandbox (`TRANSFER_CREATED` → `DONE`)** | **BLOQUEADO** | Ausência de `ASAAS_API_KEY` (Sandbox), `ASAAS_WEBHOOK_TOKEN`, conta Sandbox com saldo e instância de staging conectada. |
+| **Cenário B — Transferência bloqueada (`TRANSFER_BLOCKED`)** | **BLOQUEADO** *(com restrição parcial no Sandbox)* | Bloqueado por falta de credenciais/ambiente de staging; mesmo em Sandbox, depende de validação externa de saque ou trava preventiva da conta para ocorrência natural. |
+| **Cenário C — Eventos fora de ordem (`TRANSFER_CREATED`/`PENDING`/`BLOCKED` após estados avançados)** | **BLOQUEADO** | Sem ambiente staging + Sandbox conectado. Coberto em regressão local (Vitest + PGlite ponta a ponta). |
+| **Cenário D — Eventos duplicados (Sandbox → staging)** | **BLOQUEADO** | Sem ambiente staging + Sandbox conectado. Coberto em regressão local (Vitest + PGlite). |
+| **Cenário E — Tentativa antiga após rotação de TXID (Sandbox → staging)** | **BLOQUEADO** | Sem ambiente staging + Sandbox conectado. Coberto em regressão local (Vitest + PGlite). |
+| **Cenário F — Falhas e segurança (Sandbox → staging)** | **BLOQUEADO** | Sem ambiente staging + Sandbox conectado. Coberto em regressão local (Vitest). |
+| **Etapa 5 — Conciliação direta no banco de staging vs extrato Sandbox** | **BLOQUEADO** | Depende da execução das Etapas 2–4 no ambiente real de staging + Sandbox. |
+| **Etapa 6 — Regressão automatizada local (`lint`, `typecheck`, `build`, `test`, `scan:secrets`)** | **APROVADO** | `typecheck`: 0 erros; `lint`: 0 erros (6 avisos pré-existentes de UI); `build`: sucesso; `test`: **30/30 arquivos, 258/258 testes aprovados** (0 ignorados, incluindo PostgreSQL/PGlite); `scan:secrets`: 0 segredos/PII. |
+
+### E. Defeitos e Riscos Concretos Encontrados no Diagnóstico (Sem Alteração Automática)
+
+1. **Risco Alto — Falha de bloqueio fail-closed entre `ASAAS_AMBIENTE=sandbox` e chave `$aact_prod_` (`src/lib/asaas.server.ts`, `validarAmbienteCredencialAsaas` linhas 65–70 e `baseUrl` linhas 82–86):**
+   - **Evidência:** o bloqueio para chave `$aact_prod_` com `ASAAS_AMBIENTE=sandbox` só executa quando `nodeEnv === "production"`. Quando `NODE_ENV` é `"development"`, `"staging"` ou indefinido, `baseUrl()` cai na linha 82 (`if (chave.startsWith("$aact_prod_")) return "https://api.asaas.com/v3"`) e redireciona silenciosamente para a **API de produção** mesmo com `ASAAS_AMBIENTE=sandbox`.
+   - **Correção mínima proposta (pendente de aprovação):** bloquear `$aact_prod_` sempre que `amb !== "producao"` independentemente de `NODE_ENV`, e remover o override silencioso para produção na linha 82 quando o ambiente configurado não for produção.
+2. **Risco Médio — Fallback silencioso de URL/chave do Supabase para projeto fixo (`src/integrations/supabase/config.ts` linhas 3–4 e `src/integrations/supabase/client.server.ts` linha 69):**
+   - **Evidência:** quando `SUPABASE_URL`/`VITE_SUPABASE_URL` não está definido, o código assume `DEFAULT_SUPABASE_URL = "https://vqkpirqipvigyqxdanau.supabase.co"` sem validar se o projeto pertence ao ambiente atual.
+   - **Correção mínima proposta (pendente de aprovação):** exigir `SUPABASE_URL` explícito no servidor (`client.server.ts`) sem fallback silencioso em staging/produção e documentar separadamente os `project_id` de staging e produção.
+3. **Atenção Operacional — Prefixo de 8 dígitos em 2 migrations históricas (`supabase/migrations/20261027_ponto_publico_policies.sql` e `20261028_ponto_publico_rpc_definer.sql`):**
+   - **Evidência:** ambas usam formato `YYYYMMDD_` em vez do padrão `YYYYMMDDHHMMSS_` da CLI do Supabase.
+   - **Ação segura antes de aplicar em staging:** conferir `SELECT version, name FROM supabase_migrations.schema_migrations ORDER BY version;` e rodar `supabase db push --dry-run` no projeto de staging antes da aplicação definitiva (sem renomear migrations já registradas).
+
+### F. Parecer
+
+- **Classificação:** **2. Homologação parcial** (bloqueada para etapas externas por ausência de acesso/credenciais de Supabase staging e Asaas Sandbox neste ambiente, além dos 2 riscos de isolamento de ambiente identificados no diagnóstico).
+- **Status para produção:** **NÃO autorizado para produção.** É obrigatório: (1) corrigir o bloqueio fail-closed em `src/lib/asaas.server.ts`, (2) disponibilizar credenciais exclusivas de staging/Sandbox via secrets seguros (nunca no chat), (3) confirmar formalmente o `project_id` de staging, e (4) executar as Etapas 2–5 ponta a ponta em Supabase staging + Asaas Sandbox.
+
