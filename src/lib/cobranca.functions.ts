@@ -1210,21 +1210,21 @@ export const confirmarPagamentoFaturaPlano = createServerFn({ method: "POST" })
           const limpa = (val.justificativa ?? "").trim();
           if (limpa.length < 5) {
             ctx.addIssue({
-              code: z.ZodIssueCode.custom,
+              code: "custom",
               path: ["justificativa"],
               message:
                 "Justificativa obrigatória com ao menos 5 caracteres para conciliação manual.",
             });
           } else if (limpa.length > 500) {
             ctx.addIssue({
-              code: z.ZodIssueCode.custom,
+              code: "custom",
               path: ["justificativa"],
               message: "Justificativa para conciliação manual deve ter no máximo 500 caracteres.",
             });
           }
         } else if (val.justificativa !== undefined && val.justificativa.trim().length > 500) {
           ctx.addIssue({
-            code: z.ZodIssueCode.custom,
+            code: "custom",
             path: ["justificativa"],
             message: "Justificativa deve ter no máximo 500 caracteres.",
           });

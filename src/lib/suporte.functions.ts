@@ -40,9 +40,10 @@ export const localizarEmpresasSuporte = createServerFn({ method: "GET" })
     }
 
     // Sem atendimento aberto: nunca expõe a lista global de organizações.
-    // Exige busca ativa com ao menos 3 caracteres e limita resultados.
-    const termo = data?.busca?.trim();
-    if (!termo || termo.length < 3) {
+    // Exige busca ativa com ao menos 3 caracteres e sanitiza metacaracteres PostgREST.
+    const termoBruto = data?.busca?.trim() ?? "";
+    const termo = termoBruto.replace(/[,()%*\\'"`]/g, "").trim();
+    if (termo.length < 3) {
       return { empresas: [], atendimento: null };
     }
 

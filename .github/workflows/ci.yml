@@ -23,13 +23,8 @@ jobs:
         with:
           node-version: 22
 
-      - name: Instalar Dependências
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci || npm install
-          else
-            npm install
-          fi
+      - name: Instalar Dependências (Reproduzível e Estrito)
+        run: npm ci
 
       - name: Análise Estática de Código (ESLint)
         run: npm run lint

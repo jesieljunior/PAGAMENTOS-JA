@@ -504,59 +504,92 @@ Se `public.auditoria_inconsistencias_financeiras` contiver linhas com `resolvido
 
 ---
 
-## 11. Relatório de Execução — Prontidão para Produção e Homologação Controlada
+## 11. Relatório de Execução — Auditoria Final e Homologação Financeira
 
-### A. Identificação
+- **Data e horário da última rodada:** `2026-12-10 11:51 PST` (`2026-12-10T19:51Z`).
+- **Estado do repositório neste ambiente:** diretório `.git` ausente em `/app/applet`; branch `main`, SHA de commit e push remoto não puderam ser consultados nem executados a partir deste contêiner.
+- **Stack validada localmente:** `Node.js v22.23.5`, `TypeScript 5.8.3`, `Vitest 5.0.3`, `Vite 8.4.2`, `rolldown 1.4.0`, `zod 4.6.7`, `@electric-sql/pglite 0.6.3`, `@supabase/supabase-js 2.112.3`.
 
-- **Data e horário da última rodada:** `2026-12-10 10:41 PST` (`2026-12-10T18:41Z`).
-- **Branch / Commit:** diretório `.git` ausente neste ambiente de execução (`/app/applet`); branch `main` e SHA do commit não puderam ser consultados ou publicados via `git` a partir deste contêiner.
-- **Ambiente utilizado:** contêiner local de engenharia/regressão (`Node.js v22.23.5`, `TypeScript 5.8.3`, `Vitest 5.0.3`, `Vite 8.1.5`, `@electric-sql/pglite 0.6.3`, `@supabase/supabase-js 2.112.3`). Sem credenciais nem conectividade configurada para Supabase staging ou Asaas Sandbox neste ambiente.
+### A. Testes locais
 
-### B. Diagnóstico de Banco de Dados e Migrations
+> **Nota de escopo:** os resultados abaixo comprovam integridade de código, build, lockfile, dependências, segurança estática e execução das migrations em PostgreSQL local (PGlite). **Não substituem** a homologação externa em Supabase Staging e Asaas Sandbox.
 
-- **Total de arquivos em `supabase/migrations/`:** **33 migrations** (`20260824183704` a `20261209235000`), sendo **7 migrations financeiras críticas** (`20261105130000` a `20261209235000`). Nenhuma migration antiga foi modificada ou renomeada.
-- **Validação transacional local (PostgreSQL real via PGlite):** todas as 7 migrations financeiras executaram sem erros de sintaxe, conflito de assinatura ou `55P04` em `ALTER TYPE`, preservando RLS, ACLs (`service_role` exclusivo), `ON DELETE RESTRICT`, trigger `BEFORE DELETE` em `tentativas_transferencia_pix`, constraint `CHECK` única com `BLOCKED` e zero overloads.
-- **Aplicação e inspeção no Supabase staging hospedado:** **BLOQUEADO** — ausentes `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ACCESS_TOKEN`, `SUPABASE_DB_URL`, CLI `supabase` e `psql`.
-
-### C. Integração Asaas Sandbox
-
-- **Endpoint verificado no código:** `/api/public/webhooks/asaas` (`src/routes/api/public/webhooks/asaas.ts` → `src/lib/webhook-asaas.server.ts`).
-- **Isolamento de URL base e credencial (`src/lib/asaas.server.ts`):** corrigido em política estritamente fail-closed (`resolverAmbienteAsaasConfigurado`, `validarAmbienteCredencialAsaas`, `resolverBaseUrlAsaas`), totalmente independente de `NODE_ENV`, sem override silencioso para `https://api.asaas.com/v3`, validado **antes** do `fetch` (zero requisições HTTP em qualquer configuração bloqueada).
-- **Configuração e disparos no Asaas Sandbox real:** **BLOQUEADO** — ausentes `ASAAS_AMBIENTE=sandbox`, `ASAAS_API_KEY` (Sandbox) e `ASAAS_WEBHOOK_TOKEN` no ambiente, bem como URL pública de staging configurada no painel do Asaas Sandbox.
-- **Limitações documentadas do Asaas Sandbox (docs oficiais `docs.asaas.com`):**
-  1. Transferências Pix em Sandbox exigem saldo fictício prévio na conta de testes (criado via cobrança de teste recebida) e chaves Pix fictícias de homologação (ex.: chaves do BCB de homologação ou outra conta Sandbox).
-  2. O estado `BLOCKED` (`TRANSFER_BLOCKED`) decorre de travas preventivas/compliance ou fluxos de validação externa de saque (Authorization/Critical Action), não havendo gatilho simples garantido para todas as contas Sandbox sem configuração específica de validação de saque.
-  3. O Asaas aplica penalização de fila de webhooks após respostas diferentes de HTTP `200`, pausando a fila após 15 falhas consecutivas.
-
-### D. Resultados por Cenário (Local vs Homologação Externa Staging + Sandbox)
-
-| Cenário | Classificação | Justificativa / Evidência |
+| Verificação local | Comando executado | Resultado |
 | --- | --- | --- |
-| **Correção P0 — Isolamento Asaas Sandbox vs Produção (`src/lib/asaas.server.ts` + `src/lib/plataforma.functions.ts`)** | **CORRIGIDO E VALIDADO LOCALMENTE** | Matriz completa de combinações ambiente × credencial + aliases + conflito + prova de zero chamadas HTTP externas (`src/lib/asaas.server.test.ts` — 16/16 testes aprovados). |
-| **Correção P1 — Eliminação de fallback silencioso Supabase no servidor (`src/integrations/supabase/config.ts`, `client.server.ts`, `auth-middleware.ts`, `authenticated.server.ts`, `public.server.ts`, `client.ts`)** | **CORRIGIDO E VALIDADO LOCALMENTE** | `resolveSupabaseAdminConfig` proíbe fallback para `DEFAULT_SUPABASE_URL` em qualquer ambiente, valida `service_role`, projeto aposentado e coerência URL × JWT `ref` × `SUPABASE_PROJECT_ID`; `resolveSupabasePublicConfig` bloqueia fallback em staging/produção e rejeita chaves administrativas (`src/integrations/supabase/config.test.ts` — 13/13 testes aprovados). |
-| **Auditoria Complementar — Autorização de troca de plano e autenticação timing-safe de cron (`src/lib/cobranca.functions.ts`, `src/routes/api/internal/processar-pagamentos.ts`)** | **CORRIGIDO E VALIDADO LOCALMENTE** | `selecionarPlanoEmpresa` agora exige capacidade `financeiro.gerenciar` antes de alterar assinaturas/emitir cobranças e reutiliza `getAdminClientSafe()` de `client.server.ts`; `/api/internal/processar-pagamentos` passou a usar `authenticateCronRequest` (SHA-256 + `timingSafeEqual`). |
-| **Etapa 2 — Aplicação de migrations e testes RLS/ACL no Supabase staging** | **BLOQUEADO** | Ausência de acesso/credenciais de staging, CLI `supabase`/`psql`. Validado apenas localmente em PGlite. |
-| **Cenários A–F — Fluxos reais no Asaas Sandbox + Staging** | **BLOQUEADO** | Ausência de `ASAAS_API_KEY` (Sandbox), `ASAAS_WEBHOOK_TOKEN`, conta Sandbox com saldo e instância de staging conectada. Cobertos em regressão automatizada local (Vitest + PGlite). |
-| **Etapa 5 — Conciliação direta no banco de staging vs extrato Sandbox** | **BLOQUEADO** | Depende da execução das Etapas 2–4 no ambiente real de staging + Sandbox. |
-| **Etapa 6 — Regressão automatizada local (`lint`, `typecheck`, `build`, `test`, `scan:secrets`)** | **APROVADO** | `typecheck`: 0 erros; `lint`: 0 erros; `build`: sucesso; `test`: **31/31 arquivos, 283/283 testes aprovados** (0 ignorados, incluindo PostgreSQL/PGlite); `scan:secrets`: 0 segredos/PII. |
+| Instalação limpa e determinística | `npm ci` | **APROVADO** (exit `0`; `package-lock.json` ressincronizado após correção de drift de `@electric-sql/pglite@0.6.3`) |
+| Lint | `npm run lint` | **APROVADO** (`0` erros, `6` warnings pré-existentes de `react-refresh` em componentes UI) |
+| TypeScript | `npm run typecheck` | **APROVADO** (`0` erros) |
+| Build de produção | `npm run build` | **APROVADO** (`vite@8.4.2` + `rolldown@1.4.0`) |
+| Suíte automatizada (inclui PGlite) | `npm run test` | **APROVADO** (**31/31 arquivos**, **283/283 testes aprovados**, `0` falhas, `0` ignorados) |
+| Varredura de segredos/PII | `npm run scan:secrets` | **APROVADO** (`0` achados) |
+| Auditoria de dependências | `npm audit` | **REDUZIDO DE 19 PARA 5** (`0` críticas, `1` alta client-side sem patch publicado, `4` moderadas dev-only) |
 
-### E. Estado dos Riscos e Atenções Operacionais
+#### Endurecimentos de código e segurança validados localmente
 
-1. **Risco P0 — Isolamento Asaas Sandbox vs Produção (`src/lib/asaas.server.ts` e `src/lib/plataforma.functions.ts`):** **CORRIGIDO.**
-   - `validarAmbienteCredencialAsaas` tornou-se 100% independente de `NODE_ENV`, bloqueando qualquer combinação incompatível (`sandbox` + `$aact_prod_`, `producao` + chave sandbox/malformada, ambiente ausente/inválido/conflitante).
-   - Removido o override silencioso para produção (`if (chave.startsWith("$aact_prod_"))`) em `baseUrl()` e em `obterStatusApiAsaas`.
-   - Validação executada antes do `fetch` em `chamar()`, propagando `AsaasError` status `500` com zero requisições HTTP externas.
-2. **Risco P1 — Fallback silencioso do Supabase para projeto fixo (`src/integrations/supabase/config.ts` e `client.server.ts`):** **CORRIGIDO.**
-   - `client.server.ts` passou a usar exclusivamente `resolveSupabaseAdminConfig`, proibindo qualquer fallback para `DEFAULT_SUPABASE_URL` em todos os ambientes, exigindo URL explícita válida, chave `service_role` válida e coerência entre URL, JWT `ref`, `VITE_SUPABASE_URL` e `SUPABASE_PROJECT_ID`.
-   - `resolveSupabasePublicConfig` passou a rejeitar chaves secretas (`sb_secret_*` / JWT `service_role`), validar coerência URL × JWT `ref` e proibir fallback silencioso em staging/produção (`APP_ENV`, `VERCEL_ENV`, `VITE_APP_ENV`, `ENVIRONMENT`, `NODE_ENV=production`), preservando o fallback apenas em preview/desenvolvimento local do cliente público.
-3. **Atenção Operacional — Prefixo de 8 dígitos em 2 migrations históricas (`supabase/migrations/20261027_ponto_publico_policies.sql` e `20261028_ponto_publico_rpc_definer.sql`):** **MONITORAR EM STAGING (não renomear).**
-   - Conferir `SELECT version, name FROM supabase_migrations.schema_migrations ORDER BY version;` e rodar `supabase db push --dry-run` em staging antes da aplicação definitiva.
-4. **Atenção Operacional — Auditoria de dependências (`npm audit --omit=dev --audit-level=high`):**
-   - Reportados 4 alertas `high` em dependências transitivas/de terceiros (`source-map-js`, `vite` 8.1.5, `xlsx`, `zod` < 4.6.6 — sendo `vite@8.4.2` e `zod@4.6.7` marcados como atualização major/fora da faixa e `xlsx` sem correção publicada). Avaliar atualização planejada de `vite`/`zod` e substituição de `xlsx` em janela própria de engenharia com regressão completa.
+1. **Isolamento Asaas (P0 — `src/lib/asaas.server.ts`, `src/lib/plataforma.functions.ts`):** validação fail-closed 100% independente de `NODE_ENV`, sem override silencioso para produção e executada antes do `fetch` (`src/lib/asaas.server.test.ts` — 16/16 aprovados).
+2. **Isolamento Supabase no servidor (P1 — `src/integrations/supabase/config.ts`, `client.server.ts`, `auth-middleware.ts`, `authenticated.server.ts`, `public.server.ts`, `client.ts`):** proibição total de fallback silencioso para projeto padrão no servidor (`resolveSupabaseAdminConfig`) e em ambientes `staging`/`production`, rejeição de chaves administrativas no cliente público e verificação de coerência URL × JWT `ref` × `SUPABASE_PROJECT_ID` (`src/integrations/supabase/config.test.ts` — 13/13 aprovados).
+3. **Autorização financeira e cron timing-safe (`src/lib/cobranca.functions.ts`, `src/routes/api/internal/processar-pagamentos.ts`):** `selecionarPlanoEmpresa` exige `financeiro.gerenciar`; `/api/internal/processar-pagamentos` usa `authenticateCronRequest` (SHA-256 + `timingSafeEqual`).
+4. **Sanitização de filtros compostos PostgREST `.or()` (`src/lib/suporte.functions.ts`, `src/lib/webhook-asaas.server.ts`):**
+   - `localizarEmpresasSuporte` remove metacaracteres de sintaxe PostgREST (`[,()%*\\'"\`]`) antes de montar o filtro `.or(...)`.
+   - `PAYMENT_OVERDUE` em `src/lib/webhook-asaas.server.ts` valida `payment.id` contra `/^[a-zA-Z0-9_-]{1,120}$/` e `externalReference` contra formato estrito de UUID antes de montar `.or(...)`, evitando injeção de cláusulas de filtro e falhas `22P02` de cast UUID.
+5. **Auditoria estática das 33 migrations SQL (`supabase/migrations/`):**
+   - **42/42 tabelas** possuem `ENABLE ROW LEVEL SECURITY` (`0` tabelas sem RLS).
+   - **0 funções `SECURITY DEFINER`** sem `SET search_path`.
+   - As **7 migrations financeiras críticas** (`20261105130000` a `20261209235000`) executam integralmente em PostgreSQL local (PGlite), validando `service_role` exclusivo nas RPCs financeiras, `ON DELETE RESTRICT`, trigger `BEFORE DELETE` em `tentativas_transferencia_pix`, reserva de saldo e monotonicidade de status Pix (incluindo `BLOCKED` e eventos atrasados `TRANSFER_CREATED`).
 
-### F. Parecer Final de Prontidão para Produção
+#### Auditoria de dependências (`npm audit`) — Antes e Depois
 
-- **Veredicto:** **BLOQUEADO PARA PRODUÇÃO.**
-- **Justificativa objetiva:** os bloqueios de código identificados no diagnóstico anterior (**P0 Asaas** e **P1 Supabase servidor**) e os achados complementares de autorização/cron foram **corrigidos e validados localmente** (31/31 arquivos, 283/283 testes, 0 erros de lint/typecheck/build/secrets). Entretanto, **a homologação externa obrigatória em Supabase Staging + Asaas Sandbox** (aplicação real das 7 migrations, testes RLS/ACL contra PostgREST real, fluxo Pix ponta a ponta com webhooks reais e conciliação contra o extrato Sandbox) **e a verificação do workflow no GitHub Actions após push** permanecem **pendentes/bloqueadas** por ausência de credenciais, CLI e acesso externo neste ambiente. Nenhuma liberação em produção deve ocorrer antes da conclusão comprovada dessas etapas externas.
+- **Antes:** **19 vulnerabilidades** (`2` críticas, `6` altas, `11` moderadas) e `npm ci` quebrado por drift de `@electric-sql/pglite@0.6.3` no `package-lock.json`.
+- **Correções controladas aplicadas (sem `npm audit fix --force`):**
+  - Dependências diretas atualizadas: `zod` → `^4.6.7` (com ajuste de `z.ZodIssueCode.custom` → `"custom"` em `src/lib/cobranca.functions.ts`), `vite` → `8.4.2` (removido override obsoleto `rolldown: 1.2.1` para resolver `rolldown@1.4.0`), `typescript-eslint` → `^8.75.0`.
+  - Overrides SemVer compatíveis adicionados em `package.json`: `cross-spawn@^7.1.2`, `shell-quote@^1.12.0`, `launch-editor@^2.14.2`, `source-map-js@^1.3.0`, `ws@^8.23.2`.
+  - Chave duplicada `"description"` removida de `package.json` e `package-lock.json` regenerado com verificação estrita via `npm ci`.
+- **Vulnerabilidades eliminadas (14 no total):** `cross-spawn` (Crítica → `7.1.2`), `shell-quote` (Crítica → `1.12.0`), `launch-editor` (Alta → `2.14.2`), `source-map-js` (Alta → `1.3.0`), `ws` (Alta → `8.23.2`), `vite` (Alta → `8.4.2`), `zod` (Alta → `4.6.7`), `typescript-eslint` / `minimatch` (Moderada → `8.75.0`).
+- **Vulnerabilidades residuais (5 no total — `0` críticas, `1` alta, `4` moderadas):**
+
+| Pacote | Severidade | Versão instalada | Versão corrigida | Caminho | Exposição / Impacto financeiro | Decisão |
+| --- | --- | --- | --- | --- | --- | --- |
+| `xlsx` (`GHSA-4r6h-8v6p-xvw6`, `GHSA-5pgg-2g8v-p4x9`) | **Alta** | `0.18.5` | **Nenhuma no registro npm** | Direta (`xlsx`) | Uso **exclusivamente client-side** em `src/routes/_authenticated/freelancers.tsx` (importação/exportação de planilhas por usuário autenticado com recurso `importacao_excel`). Sem execução no servidor, sem acesso a razão contábil, webhooks, Pix ou credenciais. | **Risco residual documentado** — planejar substituição dedicada (ex.: `exceljs`) em PR específico sem regressão funcional. |
+| `esbuild` via `@esbuild-kit/*` (`GHSA-67mh-4wv8-2f99`) | **Moderada** (4 nós na cadeia) | `0.18.20` | Sem patch não-destrutivo (`drizzle-kit` sugeriria downgrade breaking para `0.18.1`) | `drizzle-kit@0.31.11 > @esbuild-kit/esm-loader > @esbuild-kit/core-utils > esbuild` | **Apenas `devDependencies` (CLI de dev/migração)**; não empacotado nem executado em produção; alerta refere-se ao dev server local do `esbuild`. | **Aceito como residual dev-only** — não aplicar `--force` destrutivo; atualizar quando `drizzle-kit` migrar o loader. |
+
+### B. CI
+
+- **Alteração aplicada em `.github/workflows/ci.yml`:** substituído o bloco permissivo `if [ -f package-lock.json ]; then npm ci || npm install; else npm install; fi` por `run: npm ci` estrito, garantindo que qualquer drift entre `package.json` e `package-lock.json` quebre o pipeline imediatamente.
+- **Etapas configuradas no workflow:** `npm ci` → `npm run lint` → `npm run build` → `npm run typecheck` → `npm run scan:secrets` → `npm run test` (incluindo testes de integração PostgreSQL/PGlite).
+- **Validação local equivalente ao CI:** **APROVADA** (todas as 6 etapas executadas com sucesso local e `exit 0`).
+- **Execução real no GitHub Actions após commit/push:** **PENDENTE** — diretório `.git`, credenciais de push e CLI `gh` não estão disponíveis neste contêiner; deve ser conferida no GitHub Actions imediatamente após o commit e push na branch `main`.
+
+### C. Supabase Staging
+
+- **Status:** **NÃO EXECUTADO / BLOQUEADO POR AUSÊNCIA DE ACESSO E IDENTIFICAÇÃO DE STAGING.**
+- **Diagnóstico do ambiente:** `SUPABASE_URL`, `VITE_SUPABASE_URL`, `SUPABASE_PROJECT_ID`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ACCESS_TOKEN` e `SUPABASE_DB_URL` encontram-se ausentes (`UNSET`); CLIs `supabase` e `psql` não estão instalados neste contêiner.
+- **Ações respeitadas:** nenhuma migration foi aplicada remotamente, nenhum projeto foi acessado sem confirmação inequívoca de staging e nenhuma evidência externa foi simulada ou inferida a partir de testes locais.
+- **Pendências obrigatórias em Staging:**
+  1. Confirmar `project_ref` exclusivo de Staging (distinto de produção).
+  2. Executar `supabase db push --dry-run` e validar `supabase_migrations.schema_migrations` (atenção especial aos 2 arquivos históricos de 8 dígitos `20261027_ponto_publico_policies.sql` e `20261028_ponto_publico_rpc_definer.sql`, sem renomeá-los).
+  3. Aplicar as 33 migrations em Staging, verificar catálogo (`pg_tables`, `pg_proc`, `pg_trigger`, `pg_constraint`) e executar os testes reais de RLS/ACL via PostgREST (`anon`/`authenticated` vs `service_role`).
+
+### D. Asaas Sandbox
+
+- **Status:** **NÃO EXECUTADO / BLOQUEADO POR AUSÊNCIA DE CREDENCIAIS SANDBOX E ENDPOINT DE STAGING.**
+- **Diagnóstico do ambiente:** `ASAAS_AMBIENTE`, `ASAAS_ENVIRONMENT`, `ASAAS_API_KEY`, `ASAAS_WEBHOOK_TOKEN`, `CRON_SECRET` e `APP_ENV` encontram-se ausentes (`UNSET`).
+- **Ações respeitadas:** nenhuma chamada externa foi executada contra Asaas (nem produção nem Sandbox) e nenhum ID de cobrança, transferência ou webhook foi fabricado.
+- **Pendências obrigatórias em Sandbox:**
+  1. Configurar `ASAAS_AMBIENTE=sandbox`, chave `$aact_hmlg_*` válida e `ASAAS_WEBHOOK_TOKEN` exclusivo em Staging.
+  2. Registrar URL pública de Staging (`/api/public/webhooks/asaas`) no painel do Asaas Sandbox.
+  3. Executar os Cenários A–F da Seção 7 com cobrança de funding real em Sandbox, transferência Pix real em Sandbox, webhooks reais (`PAYMENT_RECEIVED`, `TRANSFER_CREATED`, `TRANSFER_PENDING`, `TRANSFER_IN_BANK_PROCESSING`, `TRANSFER_DONE`, falha/cancelamento, duplicados e atrasados) e conciliação direta entre extrato Sandbox e tabelas do Staging.
+  4. Documentar a limitação de gatilho artificial de `TRANSFER_BLOCKED` em Sandbox caso a conta de testes não possua fluxo de validação externa de saque habilitado.
+
+### E. Pendências e Veredicto Final
+
+1. **Publicar alterações e verificar CI remoto:** realizar commit e push das alterações locais (`.github/workflows/ci.yml`, `package.json`, `package-lock.json`, `src/lib/cobranca.functions.ts`, `src/lib/suporte.functions.ts`, `src/lib/webhook-asaas.server.ts`, `docs/HOMOLOGACAO_FINANCEIRA.md`) na branch `main` e confirmar execução verde do GitHub Actions com `npm ci` estrito.
+2. **Executar homologação controlada em Supabase Staging:** aplicar e validar migrations, RLS, ACLs `service_role`, triggers e retenção de histórico no banco real de Staging.
+3. **Executar homologação controlada no Asaas Sandbox:** validar cobrança de funding, transferência Pix, entrega real de webhooks e conciliação ponta a ponta contra o banco de Staging.
+4. **Planejar substituição de `xlsx@0.18.5` (Severidade Alta, sem patch npm):** substituir SheetJS npm no componente client-side `src/routes/_authenticated/freelancers.tsx` (ex.: `exceljs`) em PR dedicado com testes de importação/exportação.
+5. **Monitorar alerta dev-only `drizzle-kit -> esbuild` (Severidade Moderada):** atualizar quando o ecossistema `drizzle-kit` remover a dependência transitiva de `esbuild@0.18.20`.
+
+- **VEREDITO FINAL:** **NÃO HOMOLOGADO**
+- **Justificativa objetiva:** todas as verificações técnicas locais (hardening do CI para `npm ci` estrito, redução de vulnerabilidades de 19 para 5 com **0 críticas**, endurecimento de filtros PostgREST `.or()`, auditoria RLS/`search_path` das 33 migrations, `npm ci`, `lint`, `typecheck`, `build`, `scan:secrets` e 283/283 testes incluindo PostgreSQL via PGlite) foram aprovadas. Contudo, **faltam acessos, credenciais e evidências reais de integração externa** em Supabase Staging, Asaas Sandbox e execução remota do GitHub Actions para comprovar o funcionamento ponta a ponta fora do ambiente local.
+
 
 

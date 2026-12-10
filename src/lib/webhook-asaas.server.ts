@@ -624,23 +624,31 @@ export async function processarWebhookAsaasRequest(
 
     // 2.2 Eventos de vencimento — nunca rebaixam cobranças ou faturas já pagas/canceladas (ACH-05)
     if (evento === "PAYMENT_OVERDUE" && corpo.payment?.id) {
-      const { error: errVencCobranca } = await supabaseAdmin
-        .from("cobrancas")
-        .update({ status: "vencido" })
-        .eq("parceiro_cobranca_id", corpo.payment.id)
-        .not("status", "in", "(pago,cancelado)");
-      exigirSemErro(errVencCobranca, "atualizar vencimento de cobranca");
+      const paymentIdLimpo = corpo.payment.id.trim();
+      const paymentIdSeguro = /^[a-zA-Z0-9_-]{1,120}$/.test(paymentIdLimpo);
+      if (paymentIdSeguro) {
+        const { error: errVencCobranca } = await supabaseAdmin
+          .from("cobrancas")
+          .update({ status: "vencido" })
+          .eq("parceiro_cobranca_id", paymentIdLimpo)
+          .not("status", "in", "(pago,cancelado)");
+        exigirSemErro(errVencCobranca, "atualizar vencimento de cobranca");
 
-      const filtroFatura = corpo.payment.externalReference
-        ? `referencia_provedor.eq.${corpo.payment.id},id.eq.${corpo.payment.externalReference}`
-        : `referencia_provedor.eq.${corpo.payment.id}`;
+        const refLimpa = (corpo.payment.externalReference ?? "").trim();
+        const refEhUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+          refLimpa,
+        );
+        const filtroFatura = refEhUuid
+          ? `referencia_provedor.eq.${paymentIdLimpo},id.eq.${refLimpa}`
+          : `referencia_provedor.eq.${paymentIdLimpo}`;
 
-      const { error: errVencFatura } = await supabaseAdmin
-        .from("faturas_plataforma")
-        .update({ status: "vencida", atualizado_em: new Date().toISOString() })
-        .or(filtroFatura)
-        .not("status", "in", "(pago,paga,cancelada)");
-      exigirSemErro(errVencFatura, "atualizar vencimento de fatura_plataforma");
+        const { error: errVencFatura } = await supabaseAdmin
+          .from("faturas_plataforma")
+          .update({ status: "vencida", atualizado_em: new Date().toISOString() })
+          .or(filtroFatura)
+          .not("status", "in", "(pago,paga,cancelada)");
+        exigirSemErro(errVencFatura, "atualizar vencimento de fatura_plataforma");
+      }
     }
 
     // 2.5 Eventos intermediários oficiais de transferência Asaas:
