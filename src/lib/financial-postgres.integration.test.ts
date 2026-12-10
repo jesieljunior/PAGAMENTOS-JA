@@ -12,7 +12,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { PGlite } from "@electric-sql/pglite";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { processarWebhookAsaasRequest } from "./webhook-asaas.server";
 
 const EMPRESA_A = "11111111-1111-4111-8111-111111111111";
 const EMPRESA_B = "22222222-2222-4222-8222-222222222222";
@@ -2504,5 +2505,561 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
       [PAG_A16],
     );
     expect(firstRow(res16).status).toBe("ativa");
+  });
+
+  it("Rodada Final de Fechamento (ponta a ponta Webhook + PostgreSQL real): TRANSFER_CREATED atrasado nunca regride BANK_PROCESSING, BLOCKED, DONE nem altera tentativa atual após rotação", async () => {
+    const WEBHOOK_TOKEN = "tok_pg_e2e_seguro_1234567890";
+    const API_KEY = "asaas_key_pg_e2e_diferente_0987654321";
+
+    const criarRequest = (payload: Record<string, unknown>) =>
+      new Request("http://localhost/api/public/webhooks/asaas", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "asaas-access-token": WEBHOOK_TOKEN,
+        },
+        body: JSON.stringify(payload),
+      });
+
+    // Adaptador fino que liga processarWebhookAsaasRequest diretamente ao PostgreSQL real (PGlite)
+    const criarSupabaseAdminPGlite = () => ({
+      from(table: string) {
+        return {
+          select() {
+            return {
+              eq(col: string, val: unknown) {
+                return {
+                  async maybeSingle() {
+                    if (table !== "pagamentos") {
+                      return { data: null, error: null };
+                    }
+                    if (col !== "id" && col !== "txid_parceiro") {
+                      return { data: null, error: null };
+                    }
+                    try {
+                      const q = await execComoRole<{
+                        id: string;
+                        valor: number;
+                        status: string;
+                        txid_parceiro: string | null;
+                      }>(
+                        db,
+                        "service_role",
+                        null,
+                        `SELECT id, valor::float8 AS valor, status::text AS status, txid_parceiro
+                         FROM public.pagamentos
+                         WHERE ${col} = $1
+                         LIMIT 1`,
+                        [val],
+                      );
+                      return { data: q.rows[0] ?? null, error: null };
+                    } catch (err) {
+                      return {
+                        data: null,
+                        error: { message: err instanceof Error ? err.message : String(err) },
+                      };
+                    }
+                  },
+                };
+              },
+            };
+          },
+        };
+      },
+      async rpc(fn: string, args: Record<string, unknown>) {
+        try {
+          if (fn === "adquirir_lease_webhook") {
+            const q = await execComoRole(
+              db,
+              "service_role",
+              null,
+              `SELECT public.adquirir_lease_webhook($1::text, $2::text, $3::jsonb, $4::int, $5::int, $6::text) AS res`,
+              [
+                args["_chave_idempotencia"],
+                args["_evento"],
+                JSON.stringify(args["_payload"] ?? {}),
+                args["_lease_segundos"] ?? 300,
+                args["_max_tentativas"] ?? 5,
+                args["_evento_provedor_id"] ?? null,
+              ],
+            );
+            return { data: firstRow(q).res, error: null };
+          }
+          if (fn === "concluir_lease_webhook") {
+            const q = await execComoRole(
+              db,
+              "service_role",
+              null,
+              `SELECT public.concluir_lease_webhook($1::text, $2::uuid, $3::text, $4::text) AS res`,
+              [
+                args["_chave_idempotencia"],
+                args["_lease_token"],
+                args["_status"],
+                args["_erro"] ?? null,
+              ],
+            );
+            return { data: firstRow(q).res, error: null };
+          }
+          if (fn === "efetivar_pagamento_pix_db") {
+            const q = await execComoRole(
+              db,
+              "service_role",
+              null,
+              `SELECT public.efetivar_pagamento_pix_db(
+                 $1::uuid, $2::uuid, $3::text, $4::text, $5::timestamptz,
+                 $6::text, $7::text, $8::text, $9::bigint, $10::text
+               ) AS res`,
+              [
+                args["_pagamento_id"],
+                args["_empresa_id"] ?? null,
+                args["_status_final"],
+                args["_txid"] ?? null,
+                args["_executado_em"] ?? null,
+                args["_erro"] ?? null,
+                args["_chave_pix"] ?? null,
+                args["_descricao_debito"] ?? null,
+                args["_valor_confirmado_centavos"] ?? null,
+                args["_status_oficial_asaas"],
+              ],
+            );
+            return { data: firstRow(q).res, error: null };
+          }
+          if (fn === "registrar_divergencia_financeira") {
+            const q = await execComoRole(
+              db,
+              "service_role",
+              null,
+              `SELECT public.registrar_divergencia_financeira(
+                 $1::text, $2::text, $3::text, $4::jsonb, $5::uuid, $6::text
+               ) AS res`,
+              [
+                args["_tipo_inconsistencia"],
+                args["_recurso_tipo"],
+                args["_recurso_id"],
+                JSON.stringify(args["_detalhes"] ?? {}),
+                args["_empresa_id"] ?? null,
+                args["_acao_auditoria"] ?? null,
+              ],
+            );
+            return { data: firstRow(q).res, error: null };
+          }
+          if (fn === "marcar_pagamento_reconciliacao_pendente") {
+            const q = await execComoRole(
+              db,
+              "service_role",
+              null,
+              `SELECT public.marcar_pagamento_reconciliacao_pendente($1::uuid, $2::text, $3::text) AS res`,
+              [args["_pagamento_id"], args["_motivo"], args["_txid"] ?? null],
+            );
+            return { data: firstRow(q).res, error: null };
+          }
+          throw new Error(`RPC não mapeada no adaptador PGlite: ${fn}`);
+        } catch (err) {
+          return {
+            data: null,
+            error: { message: err instanceof Error ? err.message : String(err) },
+          };
+        }
+      },
+    });
+
+    const supabaseAdminPg = criarSupabaseAdminPGlite();
+
+    // Cria 2 pagamentos isolados dentro deste teste (sem afetar fixtures anteriores)
+    const fechA = await db.query<{ id: string }>(
+      `SELECT id FROM public.fechamentos WHERE empresa_id = $1 LIMIT 1`,
+      [EMPRESA_A],
+    );
+    const fechamentoA = firstRow(fechA).id;
+    const PAG_TC_FLOW = "30000000-0000-4000-8000-000000000017";
+    const PAG_TC_ROT = "30000000-0000-4000-8000-000000000018";
+
+    await db.query(
+      `INSERT INTO public.pagamentos (id, fechamento_id, valor, status)
+       VALUES ($1, $3, 1.00, 'pendente'), ($2, $3, 1.00, 'pendente')`,
+      [PAG_TC_FLOW, PAG_TC_ROT, fechamentoA],
+    );
+
+    // -------------------------------------------------------------------------
+    // A) Ciclo PAG_TC_FLOW: BANK_PROCESSING -> BLOCKED -> DONE com TRANSFER_CREATED atrasado em cada etapa
+    // -------------------------------------------------------------------------
+    await execComoRole(
+      db,
+      "authenticated",
+      USER_FIN_A,
+      `SELECT public.iniciar_processamento_pagamento_pix($1) AS res`,
+      [PAG_TC_FLOW],
+    );
+    await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.registrar_txid_pagamento_pix($1, 'tr_pg_tc_flow') AS res`,
+      [PAG_TC_FLOW],
+    );
+    await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'processando', 'tr_pg_tc_flow', null, null, 'k', null, 100, 'BANK_PROCESSING') AS res`,
+      [PAG_TC_FLOW, EMPRESA_A],
+    );
+
+    // A.1) TRANSFER_CREATED atrasado sobre BANK_PROCESSING (mesmo com API defasada em PENDING e SCHEDULED)
+    for (const [idx, statusDefasado] of (["PENDING", "SCHEDULED"] as const).entries()) {
+      const resLateBank = await processarWebhookAsaasRequest(
+        criarRequest({
+          id: `evt_pg_tc_late_bank_${idx}`,
+          event: "TRANSFER_CREATED",
+          transfer: { id: "tr_pg_tc_flow", externalReference: PAG_TC_FLOW, status: statusDefasado },
+        }),
+        {
+          supabaseAdmin: supabaseAdminPg,
+          obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+            id: "tr_pg_tc_flow",
+            status: statusDefasado,
+            value: 1,
+            externalReference: PAG_TC_FLOW,
+          }),
+          webhookToken: WEBHOOK_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+      expect(resLateBank.status).toBe(200);
+      expect(await resLateBank.text()).toBe("ok");
+    }
+
+    const stAfterBank = await db.query<{
+      status_transferencia: string;
+      ativa: boolean;
+      concluida_em: string | null;
+    }>(
+      `SELECT status_transferencia, ativa, concluida_em FROM public.tentativas_transferencia_pix WHERE txid_parceiro = 'tr_pg_tc_flow'`,
+    );
+    expect(firstRow(stAfterBank)).toEqual({
+      status_transferencia: "BANK_PROCESSING",
+      ativa: true,
+      concluida_em: null,
+    });
+
+    // Reenvio duplicado de evt_pg_tc_late_bank_0 -> idempotência real no PostgreSQL sem chamar API
+    const getApiDupBank = vi.fn();
+    const resDupBank = await processarWebhookAsaasRequest(
+      criarRequest({
+        id: "evt_pg_tc_late_bank_0",
+        event: "TRANSFER_CREATED",
+        transfer: { id: "tr_pg_tc_flow", externalReference: PAG_TC_FLOW },
+      }),
+      {
+        supabaseAdmin: supabaseAdminPg,
+        obterCobrancaAsaas: vi.fn(),
+        obterTransferenciaAsaas: getApiDupBank,
+        webhookToken: WEBHOOK_TOKEN,
+        asaasApiKey: API_KEY,
+      },
+    );
+    expect(resDupBank.status).toBe(200);
+    expect(getApiDupBank).not.toHaveBeenCalled();
+
+    // A.2) Evolui para BLOCKED e envia TRANSFER_CREATED atrasado (API defasada em PENDING)
+    await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'processando', 'tr_pg_tc_flow', null, 'Bloqueio preventivo em análise', 'k', null, 100, 'BLOCKED') AS res`,
+      [PAG_TC_FLOW, EMPRESA_A],
+    );
+
+    const resLateBlocked = await processarWebhookAsaasRequest(
+      criarRequest({
+        id: "evt_pg_tc_late_blocked",
+        event: "TRANSFER_CREATED",
+        transfer: { id: "tr_pg_tc_flow", externalReference: PAG_TC_FLOW, status: "PENDING" },
+      }),
+      {
+        supabaseAdmin: supabaseAdminPg,
+        obterCobrancaAsaas: vi.fn(),
+        obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+          id: "tr_pg_tc_flow",
+          status: "PENDING",
+          value: 1,
+          externalReference: PAG_TC_FLOW,
+        }),
+        webhookToken: WEBHOOK_TOKEN,
+        asaasApiKey: API_KEY,
+      },
+    );
+    expect(resLateBlocked.status).toBe(200);
+    expect(await resLateBlocked.text()).toBe("ok");
+
+    const pagAfterBlocked = await db.query<{
+      status: string;
+      erro: string | null;
+      txid_parceiro: string;
+    }>(`SELECT status::text, erro, txid_parceiro FROM public.pagamentos WHERE id = $1`, [
+      PAG_TC_FLOW,
+    ]);
+    expect(firstRow(pagAfterBlocked)).toEqual({
+      status: "processando",
+      erro: "Bloqueio preventivo em análise",
+      txid_parceiro: "tr_pg_tc_flow",
+    });
+
+    const tentAfterBlocked = await db.query<{
+      status_transferencia: string;
+      ativa: boolean;
+      concluida_em: string | null;
+    }>(
+      `SELECT status_transferencia, ativa, concluida_em FROM public.tentativas_transferencia_pix WHERE txid_parceiro = 'tr_pg_tc_flow'`,
+    );
+    expect(firstRow(tentAfterBlocked)).toEqual({
+      status_transferencia: "BLOCKED",
+      ativa: true,
+      concluida_em: null,
+    });
+
+    const resAtivaBlk = await db.query<{ status: string }>(
+      `SELECT status FROM public.reservas_saldo WHERE pagamento_id = $1`,
+      [PAG_TC_FLOW],
+    );
+    expect(firstRow(resAtivaBlk).status).toBe("ativa");
+
+    const movsAntesDone = await db.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM public.movimentos_saldo WHERE pagamento_id = $1`,
+      [PAG_TC_FLOW],
+    );
+    expect(firstRow(movsAntesDone).total).toBe(0);
+
+    // A.3) Conclui BLOCKED -> DONE e envia TRANSFER_CREATED atrasado (tanto com API = DONE quanto API defasada = PENDING)
+    await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_pg_tc_flow', now(), null, 'k', 'Pix TC Flow', 100, 'DONE') AS res`,
+      [PAG_TC_FLOW, EMPRESA_A],
+    );
+
+    for (const [evtId, statusApi] of [
+      ["evt_pg_tc_late_done_api_done", "DONE"],
+      ["evt_pg_tc_late_done_api_pending", "PENDING"],
+    ] as const) {
+      const resLateDone = await processarWebhookAsaasRequest(
+        criarRequest({
+          id: evtId,
+          event: "TRANSFER_CREATED",
+          transfer: { id: "tr_pg_tc_flow", externalReference: PAG_TC_FLOW, status: "PENDING" },
+        }),
+        {
+          supabaseAdmin: supabaseAdminPg,
+          obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+            id: "tr_pg_tc_flow",
+            status: statusApi,
+            value: 1,
+            externalReference: PAG_TC_FLOW,
+          }),
+          webhookToken: WEBHOOK_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+      expect(resLateDone.status).toBe(200);
+      expect(await resLateDone.text()).toBe("ok");
+    }
+
+    const pagFinalFlow = await db.query<{
+      status: string;
+      erro: string | null;
+      txid_parceiro: string;
+    }>(`SELECT status::text, erro, txid_parceiro FROM public.pagamentos WHERE id = $1`, [
+      PAG_TC_FLOW,
+    ]);
+    expect(firstRow(pagFinalFlow)).toEqual({
+      status: "executado",
+      erro: null,
+      txid_parceiro: "tr_pg_tc_flow",
+    });
+
+    const tentFinalFlow = await db.query<{ status_transferencia: string }>(
+      `SELECT status_transferencia FROM public.tentativas_transferencia_pix WHERE txid_parceiro = 'tr_pg_tc_flow'`,
+    );
+    expect(firstRow(tentFinalFlow).status_transferencia).toBe("DONE");
+
+    const movsFinalFlow = await db.query<{ tipo: string; total: number }>(
+      `SELECT tipo::text, COUNT(*)::int AS total FROM public.movimentos_saldo WHERE pagamento_id = $1 GROUP BY tipo`,
+      [PAG_TC_FLOW],
+    );
+    expect(movsFinalFlow.rows).toEqual([{ tipo: "debito", total: 1 }]);
+
+    const resFinalFlow = await db.query<{ status: string }>(
+      `SELECT status FROM public.reservas_saldo WHERE pagamento_id = $1`,
+      [PAG_TC_FLOW],
+    );
+    expect(firstRow(resFinalFlow).status).toBe("consolidada");
+
+    // -------------------------------------------------------------------------
+    // B) PAG_TC_ROT: Tentativa #1 rotacionada -> TRANSFER_CREATED atrasado na janela e após Tentativa #2
+    // -------------------------------------------------------------------------
+    await execComoRole(
+      db,
+      "authenticated",
+      USER_FIN_A,
+      `SELECT public.iniciar_processamento_pagamento_pix($1) AS res`,
+      [PAG_TC_ROT],
+    );
+    await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.registrar_txid_pagamento_pix($1, 'tr_pg_tc_rot_t1') AS res`,
+      [PAG_TC_ROT],
+    );
+    await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.rotacionar_tentativa_pagamento_pix($1::uuid, 'tr_pg_tc_rot_t1', 'FAILED', $2::text, 100, 'Falha T1') AS res`,
+      [PAG_TC_ROT, PAG_TC_ROT],
+    );
+
+    // B.1) Na janela pós-rotação (txid_parceiro = NULL): TRANSFER_CREATED da tentativa #1 é bloqueado pela RPC
+    const resRotWindow = await processarWebhookAsaasRequest(
+      criarRequest({
+        id: "evt_pg_tc_rot_window",
+        event: "TRANSFER_CREATED",
+        transfer: { id: "tr_pg_tc_rot_t1", externalReference: PAG_TC_ROT },
+      }),
+      {
+        supabaseAdmin: supabaseAdminPg,
+        obterCobrancaAsaas: vi.fn(),
+        obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+          id: "tr_pg_tc_rot_t1",
+          status: "PENDING",
+          value: 1,
+          externalReference: PAG_TC_ROT,
+        }),
+        webhookToken: WEBHOOK_TOKEN,
+        asaasApiKey: API_KEY,
+      },
+    );
+    expect(resRotWindow.status).toBe(200);
+    expect(await resRotWindow.text()).toBe("revisao_manual");
+
+    const pagWindow = await db.query<{ status: string; txid_parceiro: string | null }>(
+      `SELECT status::text, txid_parceiro FROM public.pagamentos WHERE id = $1`,
+      [PAG_TC_ROT],
+    );
+    expect(firstRow(pagWindow)).toEqual({ status: "processando", txid_parceiro: null });
+
+    // B.2) Registra Tentativa #2 em BANK_PROCESSING -> TRANSFER_CREATED da Tentativa #1 não toca Tentativa #2
+    await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.registrar_txid_pagamento_pix($1, 'tr_pg_tc_rot_t2') AS res`,
+      [PAG_TC_ROT],
+    );
+    await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'processando', 'tr_pg_tc_rot_t2', null, null, 'k', null, 100, 'BANK_PROCESSING') AS res`,
+      [PAG_TC_ROT, EMPRESA_A],
+    );
+
+    const resRotAfterT2 = await processarWebhookAsaasRequest(
+      criarRequest({
+        id: "evt_pg_tc_rot_after_t2",
+        event: "TRANSFER_CREATED",
+        transfer: { id: "tr_pg_tc_rot_t1", externalReference: PAG_TC_ROT },
+      }),
+      {
+        supabaseAdmin: supabaseAdminPg,
+        obterCobrancaAsaas: vi.fn(),
+        obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+          id: "tr_pg_tc_rot_t1",
+          status: "PENDING",
+          value: 1,
+          externalReference: PAG_TC_ROT,
+        }),
+        webhookToken: WEBHOOK_TOKEN,
+        asaasApiKey: API_KEY,
+      },
+    );
+    expect(resRotAfterT2.status).toBe(200);
+    expect(await resRotAfterT2.text()).toBe("revisao_manual");
+
+    // Reenvio duplicado de evt_pg_tc_rot_after_t2 (já em revisao_manual) -> idempotência real sem chamar API
+    const getApiDupRot = vi.fn();
+    const resDupRot = await processarWebhookAsaasRequest(
+      criarRequest({
+        id: "evt_pg_tc_rot_after_t2",
+        event: "TRANSFER_CREATED",
+        transfer: { id: "tr_pg_tc_rot_t1", externalReference: PAG_TC_ROT },
+      }),
+      {
+        supabaseAdmin: supabaseAdminPg,
+        obterCobrancaAsaas: vi.fn(),
+        obterTransferenciaAsaas: getApiDupRot,
+        webhookToken: WEBHOOK_TOKEN,
+        asaasApiKey: API_KEY,
+      },
+    );
+    expect(resDupRot.status).toBe(200);
+    expect(getApiDupRot).not.toHaveBeenCalled();
+
+    // Verifica integridade completa da Tentativa #2, reserva, movimentos e lease no banco real
+    const pagRotFinal = await db.query<{ status: string; txid_parceiro: string }>(
+      `SELECT status::text, txid_parceiro FROM public.pagamentos WHERE id = $1`,
+      [PAG_TC_ROT],
+    );
+    expect(firstRow(pagRotFinal)).toEqual({
+      status: "processando",
+      txid_parceiro: "tr_pg_tc_rot_t2",
+    });
+
+    const histRot = await db.query<{
+      numero_tentativa: number;
+      txid_parceiro: string;
+      status_transferencia: string;
+      ativa: boolean;
+    }>(
+      `SELECT numero_tentativa, txid_parceiro, status_transferencia, ativa
+       FROM public.tentativas_transferencia_pix
+       WHERE pagamento_id = $1
+       ORDER BY numero_tentativa ASC`,
+      [PAG_TC_ROT],
+    );
+    expect(histRot.rows).toEqual([
+      {
+        numero_tentativa: 1,
+        txid_parceiro: "tr_pg_tc_rot_t1",
+        status_transferencia: "FAILED",
+        ativa: false,
+      },
+      {
+        numero_tentativa: 2,
+        txid_parceiro: "tr_pg_tc_rot_t2",
+        status_transferencia: "BANK_PROCESSING",
+        ativa: true,
+      },
+    ]);
+
+    const resRot = await db.query<{ status: string }>(
+      `SELECT status FROM public.reservas_saldo WHERE pagamento_id = $1`,
+      [PAG_TC_ROT],
+    );
+    expect(firstRow(resRot).status).toBe("ativa");
+
+    const movsRot = await db.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM public.movimentos_saldo WHERE pagamento_id = $1`,
+      [PAG_TC_ROT],
+    );
+    expect(firstRow(movsRot).total).toBe(0);
+
+    const leaseRot = await db.query<{ status: string }>(
+      `SELECT status FROM public.webhook_eventos WHERE chave_idempotencia = 'asaas-evt:evt_pg_tc_rot_after_t2'`,
+    );
+    expect(firstRow(leaseRot).status).toBe("revisao_manual");
   });
 });

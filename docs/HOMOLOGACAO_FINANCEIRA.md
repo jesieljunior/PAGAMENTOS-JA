@@ -405,10 +405,19 @@ curl -i -X POST "$SUPABASE_URL/rest/v1/movimentos_saldo" \
 2. **Fluxo nominal completo com eventos intermediários:** disparar uma transferência Pix em Sandbox e validar nos logs/PostgreSQL que `TRANSFER_CREATED` / `TRANSFER_PENDING` / `TRANSFER_IN_BANK_PROCESSING` consultaram `GET /v3/transfers/{id}`, atualizaram `tentativas_transferencia_pix.status_transferencia` (`PENDING` → `BANK_PROCESSING`), mantiveram 0 débitos e reserva `ativa`, e encerraram `webhook_eventos.status = 'processado'` somente após persistência; por fim, `TRANSFER_DONE` consolidou 1 débito único e reserva `consolidada`.
 3. **Fluxo `BLOCKED`:** simular/receber `TRANSFER_BLOCKED` com `GET /v3/transfers/{id}` retornando `status = 'BLOCKED'` → confirmar `pagamentos.status = 'processando'`, `tentativas_transferencia_pix.status_transferencia = 'BLOCKED'` (`ativa = true`, `concluida_em IS NULL`), 0 débitos/créditos/estornos, reserva `ativa`, bloqueio de rotação de TXID e bloqueio de novo `POST`; em seguida validar transição `BLOCKED → DONE` (ou `BLOCKED → FAILED`) conforme resolução oficial.
 4. **Eventos fora de ordem e atrasados:**
-   - Reenviar `TRANSFER_PENDING` após `BANK_PROCESSING` → confirmar que `status_transferencia` permanece `BANK_PROCESSING`.
-   - Reenviar `TRANSFER_PENDING` e `TRANSFER_BLOCKED` após `TRANSFER_DONE` → confirmar que `pagamentos.status` permanece `executado`, `status_transferencia` permanece `DONE`, 0 novos débitos.
-   - Reenviar `TRANSFER_PENDING`/`TRANSFER_BLOCKED` da Tentativa #1 após rotação para Tentativa #2 → confirmar Tentativa #2 e reserva intactas, divergência em `auditoria_inconsistencias_financeiras` e lease em `revisao_manual`.
+   - Reenviar `TRANSFER_CREATED` e `TRANSFER_PENDING` após `BANK_PROCESSING` ou `BLOCKED` → confirmar que `status_transferencia` permanece `BANK_PROCESSING`/`BLOCKED` (sem apagar `pagamentos.erro` nem liberar reserva).
+   - Reenviar `TRANSFER_CREATED`, `TRANSFER_PENDING`, `TRANSFER_IN_BANK_PROCESSING` e `TRANSFER_BLOCKED` após `TRANSFER_DONE` → confirmar que `pagamentos.status` permanece `executado`, `status_transferencia` permanece `DONE`, 0 novos débitos/estornos e reserva permanece `consolidada`.
+   - Reenviar `TRANSFER_CREATED`/`TRANSFER_PENDING`/`TRANSFER_IN_BANK_PROCESSING`/`TRANSFER_BLOCKED` da Tentativa #1 após rotação para Tentativa #2 (tanto na janela `txid_parceiro IS NULL` quanto com Tentativa #2 ativa) → confirmar Tentativa #2 e reserva intactas, divergência em `auditoria_inconsistencias_financeiras` e lease em `revisao_manual`.
 5. **Evento não reconhecido:** enviar um payload autenticado com `event = "TRANSFER_FUTURE_UNKNOWN"` → confirmar HTTP 200, 0 efeitos financeiros, registro em `auditoria_inconsistencias_financeiras` (`webhook_evento_nao_reconhecido`) e lease em `revisao_manual`.
+
+#### Separação de Escopo das Evidências (Local vs Homologação Externa)
+
+| Camada de Validação | Escopo Efetivamente Coberto | Substitui Homologação Externa? |
+| --- | --- | --- |
+| **Testes unitários locais** (`src/lib/webhook-asaas.server.test.ts`, `src/lib/pagamentos.server.test.ts`) | Matriz completa dos 4 eventos intermediários (`TRANSFER_CREATED`, `TRANSFER_PENDING`, `TRANSFER_IN_BANK_PROCESSING`, `TRANSFER_BLOCKED`): recebimento normal, duplicado (idempotência de lease), fora de ordem (`DONE`, `BANK_PROCESSING`, `BLOCKED`), tentativa antiga pós-rotação (ativa e janela `txid_parceiro = null`), divergência de identidade/valor, falha de persistência, perda de lease e preservação de estado/TXID. | **Não** |
+| **Testes de integração PostgreSQL/PGlite** (`src/lib/financial-postgres.integration.test.ts`) | Execução real das 7 migrations SQL em PostgreSQL local (PGlite), incluindo `processarWebhookAsaasRequest` ponta a ponta com `TRANSFER_CREATED` atrasado sobre `BANK_PROCESSING`, `BLOCKED`, `DONE` e tentativa antiga pós-rotação contra as RPCs reais (`adquirir_lease_webhook`, `concluir_lease_webhook`, `efetivar_pagamento_pix_db`, `registrar_divergencia_financeira`), verificando tabela `pagamentos`, `tentativas_transferencia_pix`, `reservas_saldo`, `movimentos_saldo` e `webhook_eventos`. | **Não** |
+| **Homologação real no Asaas Sandbox** *(etapa externa pendente)* | Envio real de transferências e recebimento real de webhooks assinados pelo Asaas Sandbox (roteiros 7.1–7.6). | **Obrigatória antes de produção** |
+| **Validação no Supabase hospedado** *(etapa externa pendente)* | Aplicação e verificação das 7 migrations, RLS, ACLs, triggers e índices no projeto Supabase de staging/produção. | **Obrigatória antes de produção** |
 
 ---
 
