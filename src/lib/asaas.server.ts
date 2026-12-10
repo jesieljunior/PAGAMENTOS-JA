@@ -352,22 +352,159 @@ export function normalizarChavePix(chave: string): {
   return { chave: chaveFormatada, tipo };
 }
 
+/**
+ * Status oficiais atuais de transferências na API v3 do Asaas
+ * (`GET /v3/transfers/{id}` — https://docs.asaas.com/reference/recuperar-uma-unica-transferencia
+ * e https://docs.asaas.com/docs/transferencias).
+ *
+ * Não mistura nomes de eventos de webhook (ex.: `TRANSFER_IN_BANK_PROCESSING`),
+ * valores legados de compatibilidade nem marcadores internos do banco (ex.: `UNKNOWN`).
+ */
 export const STATUS_TRANSFERENCIA_OFICIAL_ASAAS = [
   "PENDING",
-  "BANK_PROCESSING",
-  "IN_PROCESSING",
   "SCHEDULED",
-  "AWAITING_CRITICAL_ACTION_AUTHORIZATION",
+  "BANK_PROCESSING",
+  "BLOCKED",
   "DONE",
-  "CONFIRMED",
-  "FAILED",
   "CANCELLED",
-  "REVERSED",
-  "REFUNDED",
-  "UNKNOWN",
+  "FAILED",
 ] as const;
 
 export type StatusTransferenciaOficialAsaas = (typeof STATUS_TRANSFERENCIA_OFICIAL_ASAAS)[number];
+
+/**
+ * Camada separada de compatibilidade defensiva e autorização crítica de segurança:
+ * - `AWAITING_CRITICAL_ACTION_AUTHORIZATION`: autorização de ação crítica (2FA/Token)
+ *   documentada no Asaas, fora do enum base de 7 status de `GET /v3/transfers/{id}`.
+ * - `IN_PROCESSING`, `CONFIRMED`, `REVERSED`, `REFUNDED`: compatibilidade legada para
+ *   preservar rastreabilidade de registros/payloads históricos sem declará-los parte
+ *   do enum oficial atual de transferências.
+ */
+export const STATUS_TRANSFERENCIA_COMPATIBILIDADE_ASAAS = [
+  "AWAITING_CRITICAL_ACTION_AUTHORIZATION",
+  "IN_PROCESSING",
+  "CONFIRMED",
+  "REVERSED",
+  "REFUNDED",
+] as const;
+
+export type StatusTransferenciaCompatibilidadeAsaas =
+  (typeof STATUS_TRANSFERENCIA_COMPATIBILIDADE_ASAAS)[number];
+
+export type StatusTransferenciaSuportadoAsaas =
+  StatusTransferenciaOficialAsaas | StatusTransferenciaCompatibilidadeAsaas;
+
+/**
+ * Marcador interno exclusivo da camada de persistência (`tentativas_transferencia_pix`)
+ * quando o status oficial no Asaas ainda não pôde ser confirmado.
+ * NUNCA é considerado um status oficial do Asaas.
+ */
+export const STATUS_TENTATIVA_INTERNO_DESCONHECIDO = "UNKNOWN" as const;
+
+export type StatusTentativaInternoDesconhecido = typeof STATUS_TENTATIVA_INTERNO_DESCONHECIDO;
+
+export const STATUS_TENTATIVA_TRANSFERENCIA_PIX = [
+  ...STATUS_TRANSFERENCIA_OFICIAL_ASAAS,
+  ...STATUS_TRANSFERENCIA_COMPATIBILIDADE_ASAAS,
+  STATUS_TENTATIVA_INTERNO_DESCONHECIDO,
+] as const;
+
+export type StatusTentativaTransferenciaPix = (typeof STATUS_TENTATIVA_TRANSFERENCIA_PIX)[number];
+
+/**
+ * Eventos oficiais atuais de webhook para transferências do Asaas
+ * (https://docs.asaas.com/docs/webhook-para-transferencias).
+ * Observação da documentação oficial: a ordem de entrega não é garantida e a entrega
+ * segue semântica at-least-once.
+ */
+export const EVENTOS_WEBHOOK_TRANSFERENCIA_OFICIAL_ASAAS = [
+  "TRANSFER_CREATED",
+  "TRANSFER_PENDING",
+  "TRANSFER_IN_BANK_PROCESSING",
+  "TRANSFER_BLOCKED",
+  "TRANSFER_DONE",
+  "TRANSFER_FAILED",
+  "TRANSFER_CANCELLED",
+] as const;
+
+export type EventoWebhookTransferenciaOficialAsaas =
+  (typeof EVENTOS_WEBHOOK_TRANSFERENCIA_OFICIAL_ASAAS)[number];
+
+/** Subconjunto de eventos intermediários oficiais de transferência (nunca geram débito/crédito/estorno). */
+export const EVENTOS_WEBHOOK_TRANSFERENCIA_INTERMEDIARIOS_ASAAS = [
+  "TRANSFER_CREATED",
+  "TRANSFER_PENDING",
+  "TRANSFER_IN_BANK_PROCESSING",
+  "TRANSFER_BLOCKED",
+] as const;
+
+export type EventoWebhookTransferenciaIntermediarioAsaas =
+  (typeof EVENTOS_WEBHOOK_TRANSFERENCIA_INTERMEDIARIOS_ASAAS)[number];
+
+/**
+ * Eventos legados de transferência mantidos exclusivamente em camada separada de
+ * compatibilidade defensiva (não integram a lista oficial atual dos 7 eventos de transferência).
+ */
+export const EVENTOS_WEBHOOK_TRANSFERENCIA_LEGADO_ASAAS = [
+  "TRANSFER_CONFIRMED",
+  "TRANSFER_REVERSED",
+] as const;
+
+export type EventoWebhookTransferenciaLegadoAsaas =
+  (typeof EVENTOS_WEBHOOK_TRANSFERENCIA_LEGADO_ASAAS)[number];
+
+const SET_STATUS_TRANSFERENCIA_OFICIAL = new Set<string>(STATUS_TRANSFERENCIA_OFICIAL_ASAAS);
+const SET_STATUS_TRANSFERENCIA_COMPATIBILIDADE = new Set<string>(
+  STATUS_TRANSFERENCIA_COMPATIBILIDADE_ASAAS,
+);
+const SET_EVENTOS_TRANSFERENCIA_OFICIAL = new Set<string>(
+  EVENTOS_WEBHOOK_TRANSFERENCIA_OFICIAL_ASAAS,
+);
+const SET_EVENTOS_TRANSFERENCIA_INTERMEDIARIOS = new Set<string>(
+  EVENTOS_WEBHOOK_TRANSFERENCIA_INTERMEDIARIOS_ASAAS,
+);
+const SET_EVENTOS_TRANSFERENCIA_LEGADO = new Set<string>(
+  EVENTOS_WEBHOOK_TRANSFERENCIA_LEGADO_ASAAS,
+);
+
+export function ehStatusTransferenciaOficialAsaas(
+  status: string,
+): status is StatusTransferenciaOficialAsaas {
+  return SET_STATUS_TRANSFERENCIA_OFICIAL.has(status);
+}
+
+export function ehStatusTransferenciaCompatibilidadeAsaas(
+  status: string,
+): status is StatusTransferenciaCompatibilidadeAsaas {
+  return SET_STATUS_TRANSFERENCIA_COMPATIBILIDADE.has(status);
+}
+
+export function ehStatusTransferenciaSuportadoAsaas(
+  status: string,
+): status is StatusTransferenciaSuportadoAsaas {
+  return (
+    SET_STATUS_TRANSFERENCIA_OFICIAL.has(status) ||
+    SET_STATUS_TRANSFERENCIA_COMPATIBILIDADE.has(status)
+  );
+}
+
+export function ehEventoTransferenciaOficialAsaas(
+  evento: string,
+): evento is EventoWebhookTransferenciaOficialAsaas {
+  return SET_EVENTOS_TRANSFERENCIA_OFICIAL.has(evento);
+}
+
+export function ehEventoTransferenciaIntermediarioAsaas(
+  evento: string,
+): evento is EventoWebhookTransferenciaIntermediarioAsaas {
+  return SET_EVENTOS_TRANSFERENCIA_INTERMEDIARIOS.has(evento);
+}
+
+export function ehEventoTransferenciaLegadoAsaas(
+  evento: string,
+): evento is EventoWebhookTransferenciaLegadoAsaas {
+  return SET_EVENTOS_TRANSFERENCIA_LEGADO.has(evento);
+}
 
 export type TransferenciaAsaas = {
   id: string;
@@ -764,7 +901,12 @@ export async function transferirPix(dados: {
     },
   });
 
-  if (transferencia.status === "FAILED" || transferencia.failReason) {
+  const statusNormalizado = (transferencia.status ?? "").trim().toUpperCase();
+  if (
+    statusNormalizado === "FAILED" ||
+    statusNormalizado === "CANCELLED" ||
+    (transferencia.failReason && statusNormalizado !== "BLOCKED")
+  ) {
     throw new AsaasError(
       `Pix recusado pelo parceiro: ${transferencia.failReason || "Falha na transferência"}`,
       400,

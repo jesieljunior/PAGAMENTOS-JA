@@ -20,7 +20,7 @@ import {
   AsaasError,
   buscarTransferenciaConfirmadaNoAsaas,
   type ResultadoBuscaTransferenciaAsaas,
-  type StatusTransferenciaOficialAsaas,
+  type StatusTransferenciaSuportadoAsaas,
   type TransferenciaAsaas,
 } from "@/lib/asaas.server";
 import type { StatusPagamento } from "@/lib/dominio";
@@ -153,21 +153,22 @@ async function exigirCadastroFiscalValidado(supabase: any, empresaId: string) {
     throw new Error("Pix bloqueado: complete e aguarde a validação fiscal da agência.");
 }
 
-const STATUS_PROCESSANDO_ASAAS = new Set<StatusTransferenciaOficialAsaas>([
+const STATUS_PROCESSANDO_ASAAS = new Set<StatusTransferenciaSuportadoAsaas>([
   "PENDING",
+  "SCHEDULED",
   "BANK_PROCESSING",
   "IN_PROCESSING",
-  "SCHEDULED",
 ]);
 
-function classificarStatusTransferenciaAsaas(transferencia: TransferenciaAsaas):
+export type ClassificacaoStatusTransferenciaAsaas =
   | {
       categoria: "ativa_ou_concluida";
       statusFinal: "executado" | "processando" | "aguardando_aprovacao";
       statusOficial: Exclude<
-        StatusTransferenciaOficialAsaas,
-        "FAILED" | "CANCELLED" | "REVERSED" | "REFUNDED" | "UNKNOWN"
+        StatusTransferenciaSuportadoAsaas,
+        "FAILED" | "CANCELLED" | "REVERSED" | "REFUNDED"
       >;
+      bloqueada: boolean;
       executadoEm: string | null;
       erroMsg: string | null;
     }
@@ -175,6 +176,7 @@ function classificarStatusTransferenciaAsaas(transferencia: TransferenciaAsaas):
       categoria: "falha_ou_cancelada";
       statusFinal: "falhou";
       statusOficial: "FAILED" | "CANCELLED";
+      bloqueada: false;
       executadoEm: null;
       erroMsg: string;
     }
@@ -182,6 +184,7 @@ function classificarStatusTransferenciaAsaas(transferencia: TransferenciaAsaas):
       categoria: "estornada";
       statusFinal: "estornado";
       statusOficial: "REVERSED" | "REFUNDED";
+      bloqueada: false;
       executadoEm: null;
       erroMsg: string;
     }
@@ -189,9 +192,29 @@ function classificarStatusTransferenciaAsaas(transferencia: TransferenciaAsaas):
       categoria: "desconhecido";
       statusFinal: "reconciliacao_pendente";
       statusOficial: string;
+      bloqueada: false;
       executadoEm: null;
       erroMsg: string;
-    } {
+    };
+
+/**
+ * Classifica o status oficial retornado pelo Asaas para transferências Pix:
+ * - Oficiais atuais (`GET /v3/transfers/{id}`):
+ *   - `PENDING`, `SCHEDULED`, `BANK_PROCESSING` -> `processando` (reserva ativa, sem débito)
+ *   - `BLOCKED` -> `processando` com `bloqueada: true` e `statusOficial: 'BLOCKED'`
+ *     (sem conclusão financeira, sem débito/crédito/estorno, sem liberação de reserva e sem rotação)
+ *   - `DONE` -> `executado` (após validação de identidade e valor exato em centavos)
+ *   - `FAILED`, `CANCELLED` -> `falhou` (falha/cancelamento definitivo)
+ * - Camada separada de segurança / compatibilidade legada:
+ *   - `AWAITING_CRITICAL_ACTION_AUTHORIZATION` -> `aguardando_aprovacao` (2FA, reserva ativa)
+ *   - `IN_PROCESSING` -> `processando`
+ *   - `CONFIRMED` -> `executado`
+ *   - `REVERSED`, `REFUNDED` -> `estornado`
+ * - Qualquer outro valor (inclusive `UNKNOWN` ou vazio) -> `desconhecido` (`reconciliacao_pendente`, reserva protegida).
+ */
+export function classificarStatusTransferenciaAsaas(
+  transferencia: TransferenciaAsaas,
+): ClassificacaoStatusTransferenciaAsaas {
   const statusAsaas = (transferencia.status ?? "").trim().toUpperCase();
 
   if (statusAsaas === "DONE" || statusAsaas === "CONFIRMED") {
@@ -199,8 +222,22 @@ function classificarStatusTransferenciaAsaas(transferencia: TransferenciaAsaas):
       categoria: "ativa_ou_concluida",
       statusFinal: "executado",
       statusOficial: statusAsaas,
+      bloqueada: false,
       executadoEm: new Date().toISOString(),
       erroMsg: null,
+    };
+  }
+
+  if (statusAsaas === "BLOCKED") {
+    return {
+      categoria: "ativa_ou_concluida",
+      statusFinal: "processando",
+      statusOficial: "BLOCKED",
+      bloqueada: true,
+      executadoEm: null,
+      erroMsg:
+        transferencia.failReason ||
+        "Transferência bloqueada no Asaas (BLOCKED); aguardando resolução oficial com reserva financeira preservada.",
     };
   }
 
@@ -209,16 +246,18 @@ function classificarStatusTransferenciaAsaas(transferencia: TransferenciaAsaas):
       categoria: "ativa_ou_concluida",
       statusFinal: "aguardando_aprovacao",
       statusOficial: statusAsaas,
+      bloqueada: false,
       executadoEm: null,
       erroMsg: "Aguardando autorização de segurança 2FA no Asaas.",
     };
   }
 
-  if (STATUS_PROCESSANDO_ASAAS.has(statusAsaas as StatusTransferenciaOficialAsaas)) {
+  if (STATUS_PROCESSANDO_ASAAS.has(statusAsaas as StatusTransferenciaSuportadoAsaas)) {
     return {
       categoria: "ativa_ou_concluida",
       statusFinal: "processando",
-      statusOficial: statusAsaas as "PENDING" | "BANK_PROCESSING" | "IN_PROCESSING" | "SCHEDULED",
+      statusOficial: statusAsaas as "PENDING" | "SCHEDULED" | "BANK_PROCESSING" | "IN_PROCESSING",
+      bloqueada: false,
       executadoEm: null,
       erroMsg: null,
     };
@@ -229,6 +268,7 @@ function classificarStatusTransferenciaAsaas(transferencia: TransferenciaAsaas):
       categoria: "estornada",
       statusFinal: "estornado",
       statusOficial: statusAsaas,
+      bloqueada: false,
       executadoEm: null,
       erroMsg: transferencia.failReason || "Transferência estornada pelo banco recebedor.",
     };
@@ -239,6 +279,7 @@ function classificarStatusTransferenciaAsaas(transferencia: TransferenciaAsaas):
       categoria: "falha_ou_cancelada",
       statusFinal: "falhou",
       statusOficial: statusAsaas,
+      bloqueada: false,
       executadoEm: null,
       erroMsg: transferencia.failReason || "Transferência recusada ou cancelada pelo Asaas.",
     };
@@ -248,6 +289,7 @@ function classificarStatusTransferenciaAsaas(transferencia: TransferenciaAsaas):
     categoria: "desconhecido",
     statusFinal: "reconciliacao_pendente",
     statusOficial: statusAsaas || "AUSENTE",
+    bloqueada: false,
     executadoEm: null,
     erroMsg: `Status oficial inesperado ou ausente no Asaas (${statusAsaas || "ausente"}).`,
   };
@@ -1204,9 +1246,11 @@ export async function reconciliarPagamentoPix(
       mensagem:
         classificado.statusFinal === "executado"
           ? "Transferência confirmada no Asaas e conciliada como paga."
-          : classificado.statusFinal === "aguardando_aprovacao"
-            ? "Transferência localizada aguardando autorização 2FA no Asaas; reserva financeira preservada."
-            : "Transferência localizada em processamento no Asaas; reserva financeira preservada.",
+          : classificado.bloqueada
+            ? "Transferência localizada como bloqueada (BLOCKED) no Asaas; aguardando resolução oficial com reserva financeira preservada."
+            : classificado.statusFinal === "aguardando_aprovacao"
+              ? "Transferência localizada aguardando autorização 2FA no Asaas; reserva financeira preservada."
+              : "Transferência localizada em processamento no Asaas; reserva financeira preservada.",
     };
   }
 

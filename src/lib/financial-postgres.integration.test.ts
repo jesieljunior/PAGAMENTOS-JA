@@ -24,6 +24,7 @@ const USER_MASTER = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"; // Administrador mas
 
 const COBRANCA_A1 = "10000000-0000-4000-8000-000000000001";
 const COBRANCA_A2 = "10000000-0000-4000-8000-000000000002";
+const COBRANCA_A3 = "10000000-0000-4000-8000-000000000003";
 const COBRANCA_B1 = "20000000-0000-4000-8000-000000000001";
 
 const PAG_A1 = "30000000-0000-4000-8000-000000000001";
@@ -39,6 +40,9 @@ const PAG_A10 = "30000000-0000-4000-8000-000000000010";
 const PAG_A11 = "30000000-0000-4000-8000-000000000011";
 const PAG_A12 = "30000000-0000-4000-8000-000000000012";
 const PAG_A13 = "30000000-0000-4000-8000-000000000013";
+const PAG_A14 = "30000000-0000-4000-8000-000000000014";
+const PAG_A15 = "30000000-0000-4000-8000-000000000015";
+const PAG_A16 = "30000000-0000-4000-8000-000000000016";
 const PAG_B1 = "40000000-0000-4000-8000-000000000001";
 
 const FATURA_A1 = "50000000-0000-4000-8000-000000000001";
@@ -302,6 +306,13 @@ async function criarBancoPostgresReal(): Promise<PGlite> {
     path.join(migrationsDir, "20261209230000_financial_audit_retention_and_status_alignment.sql"),
     "utf8",
   );
+  const migAlinhamentoOficialAsaas = fs.readFileSync(
+    path.join(
+      migrationsDir,
+      "20261209235000_asaas_official_transfer_status_and_events_alignment.sql",
+    ),
+    "utf8",
+  );
 
   await db.exec(migSaas);
   await db.exec(migAch);
@@ -309,6 +320,7 @@ async function criarBancoPostgresReal(): Promise<PGlite> {
   await db.exec(migRodadaFinal);
   await db.exec(migTentativasESaas);
   await db.exec(migRetencaoEStatus);
+  await db.exec(migAlinhamentoOficialAsaas);
 
   return db;
 }
@@ -322,6 +334,8 @@ interface RpcPayload {
   lease_token?: string;
   valor_credito_centavos?: number;
   ja_paga?: boolean;
+  ja_executado?: boolean;
+  regressao_ignorada?: boolean;
   credito_verificado?: boolean;
   debito_inserido?: boolean;
   debito_verificado?: boolean;
@@ -335,6 +349,7 @@ interface RpcPayload {
   tipo_liquidacao?: string;
   status?: string;
   status_oficial_asaas?: string;
+  status_transferencia?: string;
   reservas_liberadas?: number;
   alertas_registrados?: number;
   estornado?: boolean;
@@ -407,11 +422,13 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
       INSERT INTO public.cobrancas (id, empresa_id, descricao, valor, status, parceiro_cobranca_id) VALUES
         ('${COBRANCA_A1}', '${EMPRESA_A}', 'Aporte Alfa', 100.00, 'aguardando_pagamento', 'pay_cob_a1'),
         ('${COBRANCA_A2}', '${EMPRESA_A}', 'Aporte Alfa 2', 50.00, 'aguardando_pagamento', 'pay_cob_a2'),
+        ('${COBRANCA_A3}', '${EMPRESA_A}', 'Aporte Alfa 3', 50.00, 'aguardando_pagamento', 'pay_cob_a3'),
         ('${COBRANCA_B1}', '${EMPRESA_B}', 'Aporte Beta', 200.00, 'aguardando_pagamento', 'pay_cob_b1');
 
       INSERT INTO public.fundings (empresa_id, cobranca_id, valor_total, status) VALUES
         ('${EMPRESA_A}', '${COBRANCA_A1}', 100.00, 'pending'),
         ('${EMPRESA_A}', '${COBRANCA_A2}', 50.00, 'pending'),
+        ('${EMPRESA_A}', '${COBRANCA_A3}', 50.00, 'pending'),
         ('${EMPRESA_B}', '${COBRANCA_B1}', 200.00, 'pending');
 
       INSERT INTO public.fechamentos (id, empresa_id) VALUES
@@ -432,6 +449,9 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
         ('${PAG_A11}', '${fechA}', 2.00, 'pendente'),
         ('${PAG_A12}', '${fechA}', 1.00, 'pendente'),
         ('${PAG_A13}', '${fechA}', 1.00, 'pendente'),
+        ('${PAG_A14}', '${fechA}', 1.00, 'pendente'),
+        ('${PAG_A15}', '${fechA}', 1.00, 'pendente'),
+        ('${PAG_A16}', '${fechA}', 1.00, 'pendente'),
         ('${PAG_B1}', '${fechB}', 50.00, 'pendente');
     `);
   });
@@ -1856,9 +1876,9 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
 
     // 4) Preserva literalmente cada status intermediário real do Asaas (sem substituir por PENDING genérico)
     for (const [statusApp, statusAsaas] of [
+      ["processando", "SCHEDULED"],
       ["processando", "BANK_PROCESSING"],
       ["processando", "IN_PROCESSING"],
-      ["processando", "SCHEDULED"],
       ["aguardando_aprovacao", "AWAITING_CRITICAL_ACTION_AUTHORIZATION"],
     ] as const) {
       const resStep = await execComoRole(
@@ -2087,5 +2107,402 @@ describe("Integração Real PostgreSQL — ACL, RLS, Reservas, Concorrência e C
       [FATURA_B1],
     );
     expect(firstRow(fatB1).status).toBe("pendente");
+  });
+
+  it("Rodada Corretiva Asaas (E.1/E.3/E.5 no PostgreSQL): CHECK único aceita BLOCKED, rejeita nomes de eventos, zero overloads e ACL/retenção preservadas", async () => {
+    // 1) Exatamente 1 constraint CHECK sobre status_transferencia (sem duplicatas)
+    const chks = await db.query<{ conname: string; def: string }>(`
+      SELECT c.conname, pg_get_constraintdef(c.oid) AS def
+      FROM pg_constraint c
+      JOIN pg_class t ON t.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+      WHERE n.nspname = 'public'
+        AND t.relname = 'tentativas_transferencia_pix'
+        AND c.contype = 'c'
+        AND pg_get_constraintdef(c.oid) ILIKE '%status_transferencia%'
+    `);
+    expect(chks.rows).toHaveLength(1);
+    expect(firstRow(chks).def).toContain("BLOCKED");
+    expect(firstRow(chks).def).not.toContain("TRANSFER_BLOCKED");
+
+    // 2) Zero overloads duplicados nas RPCs alteradas
+    const procs = await db.query<{ proname: string; total: number }>(`
+      SELECT p.proname, COUNT(*)::int AS total
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = 'public'
+        AND p.proname IN (
+          'atualizar_status_tentativa_pagamento_pix',
+          'efetivar_pagamento_pix_db',
+          'rotacionar_tentativa_pagamento_pix',
+          'reverter_transferencia_pagamento_pix'
+        )
+      GROUP BY p.proname
+    `);
+    expect(procs.rows).toHaveLength(4);
+    for (const row of procs.rows) {
+      expect(row.total).toBe(1);
+    }
+
+    // 3) ACL estrita (anon e authenticated sem EXECUTE) e ON DELETE RESTRICT preservados
+    const acl = await db.query<{ proname: string; anon_ok: boolean; auth_ok: boolean }>(`
+      SELECT
+        p.proname,
+        has_function_privilege('anon', p.oid, 'EXECUTE') AS anon_ok,
+        has_function_privilege('authenticated', p.oid, 'EXECUTE') AS auth_ok
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = 'public'
+        AND p.proname IN (
+          'atualizar_status_tentativa_pagamento_pix',
+          'efetivar_pagamento_pix_db',
+          'rotacionar_tentativa_pagamento_pix'
+        )
+    `);
+    for (const row of acl.rows) {
+      expect(row.anon_ok).toBe(false);
+      expect(row.auth_ok).toBe(false);
+    }
+
+    // 4) Rejeita nome de evento de webhook usado incorretamente como status
+    await expect(
+      execComoRole(
+        db,
+        "service_role",
+        null,
+        `SELECT public.efetivar_pagamento_pix_db($1, $2, 'processando', 'tr_inv_evt', null, null, 'k', 'Pix', 100, 'TRANSFER_BLOCKED')`,
+        [PAG_A14, EMPRESA_A],
+      ),
+    ).rejects.toThrow(/não suportado/i);
+  });
+
+  it("Rodada Corretiva Asaas (E.3 e E.4 no PostgreSQL): BLOCKED preserva reserva/0 débito/bloqueia rotação, BANK_PROCESSING não regride para PENDING, BLOCKED -> DONE conclui e eventos atrasados pós-DONE não regredem", async () => {
+    // Aporte adicional para garantir saldo disponível para PAG_A14..PAG_A16 sem alterar testes anteriores
+    await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.liquidar_cobranca_funding_asaas('pay_cob_a3', 50.00, $1::text) AS res`,
+      [COBRANCA_A3],
+    );
+
+    // 1) Inicia reserva e registra TXID da tentativa #1 de PAG_A14
+    const ini14 = await execComoRole(
+      db,
+      "authenticated",
+      USER_FIN_A,
+      `SELECT public.iniciar_processamento_pagamento_pix($1) AS res`,
+      [PAG_A14],
+    );
+    expect(firstRow(ini14).res.ok).toBe(true);
+
+    const reg14 = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.registrar_txid_pagamento_pix($1, 'tr_a14_blk') AS res`,
+      [PAG_A14],
+    );
+    expect(firstRow(reg14).res.ok).toBe(true);
+
+    // 2) Evolui PENDING -> BANK_PROCESSING
+    const toBank = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'processando', 'tr_a14_blk', null, null, 'k', null, 100, 'BANK_PROCESSING') AS res`,
+      [PAG_A14, EMPRESA_A],
+    );
+    expect(firstRow(toBank).res.ok).toBe(true);
+    expect(firstRow(toBank).res.status_oficial_asaas).toBe("BANK_PROCESSING");
+
+    // 3) E.4 (5): TRANSFER_PENDING atrasado NÃO regride BANK_PROCESSING -> PENDING!
+    const latePendingOverBank = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'processando', 'tr_a14_blk', null, null, 'k', null, 100, 'PENDING') AS res`,
+      [PAG_A14, EMPRESA_A],
+    );
+    expect(firstRow(latePendingOverBank).res.ok).toBe(true);
+    expect(firstRow(latePendingOverBank).res.regressao_ignorada).toBe(true);
+    expect(firstRow(latePendingOverBank).res.status_oficial_asaas).toBe("BANK_PROCESSING");
+
+    const tBank = await db.query<{ status_transferencia: string }>(
+      `SELECT status_transferencia FROM public.tentativas_transferencia_pix WHERE txid_parceiro = 'tr_a14_blk'`,
+    );
+    expect(firstRow(tBank).status_transferencia).toBe("BANK_PROCESSING");
+
+    // 4) E.3: Evolui BANK_PROCESSING -> BLOCKED (0 débito, 0 crédito, 0 estorno, reserva ativa, tentativa ativa)
+    const toBlocked = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'processando', 'tr_a14_blk', null, 'Bloqueio bancário preventivo', 'k', null, 100, 'BLOCKED') AS res`,
+      [PAG_A14, EMPRESA_A],
+    );
+    expect(firstRow(toBlocked).res.ok).toBe(true);
+    expect(firstRow(toBlocked).res.status).toBe("processando");
+    expect(firstRow(toBlocked).res.status_oficial_asaas).toBe("BLOCKED");
+    expect(firstRow(toBlocked).res.debito_inserido).toBe(false);
+    expect(firstRow(toBlocked).res.reserva_preservada).toBe(true);
+
+    // Verifica estado real no banco enquanto BLOCKED
+    const pag14Blk = await db.query<{ status: string; erro: string; txid_parceiro: string }>(
+      `SELECT status::text, erro, txid_parceiro FROM public.pagamentos WHERE id = $1`,
+      [PAG_A14],
+    );
+    expect(firstRow(pag14Blk)).toEqual({
+      status: "processando",
+      erro: "Bloqueio bancário preventivo",
+      txid_parceiro: "tr_a14_blk",
+    });
+
+    const tent14Blk = await db.query<{
+      status_transferencia: string;
+      ativa: boolean;
+      concluida_em: string | null;
+    }>(
+      `SELECT status_transferencia, ativa, concluida_em FROM public.tentativas_transferencia_pix WHERE txid_parceiro = 'tr_a14_blk'`,
+    );
+    expect(firstRow(tent14Blk)).toEqual({
+      status_transferencia: "BLOCKED",
+      ativa: true,
+      concluida_em: null,
+    });
+
+    const res14Blk = await db.query<{ status: string }>(
+      `SELECT status FROM public.reservas_saldo WHERE pagamento_id = $1`,
+      [PAG_A14],
+    );
+    expect(firstRow(res14Blk).status).toBe("ativa");
+
+    const movs14Blk = await db.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM public.movimentos_saldo WHERE pagamento_id = $1`,
+      [PAG_A14],
+    );
+    expect(firstRow(movs14Blk).total).toBe(0);
+
+    // 5) BLOCKED rejeita consolidação como executado, reversão como falha e rotação de TXID!
+    const blkExec = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_a14_blk', now(), null, 'k', 'Pix', 100, 'BLOCKED') AS res`,
+      [PAG_A14, EMPRESA_A],
+    );
+    expect(firstRow(blkExec).res.ok).toBe(false);
+    expect(firstRow(blkExec).res.motivo).toBe("status_oficial_incompativel");
+
+    const blkFail = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.reverter_transferencia_pagamento_pix($1::uuid, 'falhou', 'err', 'err', 'tr_a14_blk', $2::text, 'BLOCKED') AS res`,
+      [PAG_A14, PAG_A14],
+    );
+    expect(firstRow(blkFail).res.ok).toBe(false);
+    expect(firstRow(blkFail).res.motivo).toBe("status_oficial_incompativel");
+
+    const blkRot = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.rotacionar_tentativa_pagamento_pix($1::uuid, 'tr_a14_blk', 'BLOCKED', $2::text, 100, 'err') AS res`,
+      [PAG_A14, PAG_A14],
+    );
+    expect(firstRow(blkRot).res.ok).toBe(false);
+    expect(firstRow(blkRot).res.motivo).toBe("status_nao_permite_rotacao");
+
+    // 6) TRANSFER_PENDING atrasado sobre BLOCKED não apaga BLOCKED nem erro explicativo
+    const latePendingOverBlk = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'processando', 'tr_a14_blk', null, null, 'k', null, 100, 'PENDING') AS res`,
+      [PAG_A14, EMPRESA_A],
+    );
+    expect(firstRow(latePendingOverBlk).res.ok).toBe(true);
+    expect(firstRow(latePendingOverBlk).res.regressao_ignorada).toBe(true);
+    expect(firstRow(latePendingOverBlk).res.status_oficial_asaas).toBe("BLOCKED");
+
+    const pag14StillBlk = await db.query<{ erro: string }>(
+      `SELECT erro FROM public.pagamentos WHERE id = $1`,
+      [PAG_A14],
+    );
+    expect(firstRow(pag14StillBlk).erro).toBe("Bloqueio bancário preventivo");
+
+    // 7) E.4 (1): BLOCKED -> DONE consolida 1 único débito, consolida reserva e limpa erro
+    const blkToDone = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'executado', 'tr_a14_blk', now(), null, 'k', 'Pix A14', 100, 'DONE') AS res`,
+      [PAG_A14, EMPRESA_A],
+    );
+    expect(firstRow(blkToDone).res.ok).toBe(true);
+    expect(firstRow(blkToDone).res.status).toBe("executado");
+    expect(firstRow(blkToDone).res.debito_inserido).toBe(true);
+
+    // 8) E.4 (3 e 4): TRANSFER_PENDING e TRANSFER_BLOCKED atrasados após DONE nunca regredem nem debitam
+    for (const statusAtrasado of ["PENDING", "BLOCKED"] as const) {
+      const lateOverDone = await execComoRole(
+        db,
+        "service_role",
+        null,
+        `SELECT public.efetivar_pagamento_pix_db($1, $2, 'processando', 'tr_a14_blk', null, 'Evento atrasado', 'k', null, 100, $3) AS res`,
+        [PAG_A14, EMPRESA_A, statusAtrasado],
+      );
+      expect(firstRow(lateOverDone).res.ok).toBe(true);
+      expect(firstRow(lateOverDone).res.ja_executado).toBe(true);
+      expect(firstRow(lateOverDone).res.regressao_ignorada).toBe(true);
+      expect(firstRow(lateOverDone).res.debito_inserido).toBe(false);
+    }
+
+    const pag14Final = await db.query<{ status: string; erro: string | null }>(
+      `SELECT status::text, erro FROM public.pagamentos WHERE id = $1`,
+      [PAG_A14],
+    );
+    expect(firstRow(pag14Final)).toEqual({ status: "executado", erro: null });
+
+    const tent14Final = await db.query<{ status_transferencia: string }>(
+      `SELECT status_transferencia FROM public.tentativas_transferencia_pix WHERE txid_parceiro = 'tr_a14_blk'`,
+    );
+    expect(firstRow(tent14Final).status_transferencia).toBe("DONE");
+
+    const movs14Final = await db.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM public.movimentos_saldo WHERE pagamento_id = $1`,
+      [PAG_A14],
+    );
+    expect(firstRow(movs14Final).total).toBe(1);
+  });
+
+  it("Rodada Corretiva Asaas (E.4 no PostgreSQL): BLOCKED -> FAILED libera reserva corretamente e evento intermediário atrasado após rotação não corrompe tentativa #2", async () => {
+    // A) PAG_A15: BLOCKED -> FAILED
+    await execComoRole(
+      db,
+      "authenticated",
+      USER_FIN_A,
+      `SELECT public.iniciar_processamento_pagamento_pix($1) AS res`,
+      [PAG_A15],
+    );
+    await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.registrar_txid_pagamento_pix($1, 'tr_a15_blk') AS res`,
+      [PAG_A15],
+    );
+    await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'processando', 'tr_a15_blk', null, 'Bloqueada', 'k', null, 100, 'BLOCKED') AS res`,
+      [PAG_A15, EMPRESA_A],
+    );
+
+    const blkToFail = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.reverter_transferencia_pagamento_pix($1::uuid, 'falhou', 'Rejeitada após bloqueio', 'Estorno', 'tr_a15_blk', $2::text, 'FAILED') AS res`,
+      [PAG_A15, PAG_A15],
+    );
+    expect(firstRow(blkToFail).res.ok).toBe(true);
+    expect(firstRow(blkToFail).res.status).toBe("falhou");
+    expect(firstRow(blkToFail).res.reservas_liberadas).toBe(1);
+
+    // Evento intermediário atrasado após falhou não regride para processando
+    const lateOverFailed = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'processando', 'tr_a15_blk', null, 'Bloqueada', 'k', null, 100, 'BLOCKED') AS res`,
+      [PAG_A15, EMPRESA_A],
+    );
+    expect(firstRow(lateOverFailed).res.ok).toBe(false);
+    expect(firstRow(lateOverFailed).res.motivo).toBe("status_terminal");
+
+    const pag15Final = await db.query<{ status: string }>(
+      `SELECT status::text FROM public.pagamentos WHERE id = $1`,
+      [PAG_A15],
+    );
+    expect(firstRow(pag15Final).status).toBe("falhou");
+
+    const movs15 = await db.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM public.movimentos_saldo WHERE pagamento_id = $1`,
+      [PAG_A15],
+    );
+    expect(firstRow(movs15).total).toBe(0);
+
+    // B) PAG_A16: Tentativa #1 falha -> rotação para Tentativa #2 (BANK_PROCESSING) ->
+    //    evento intermediário atrasado (PENDING/BLOCKED) da Tentativa #1 é bloqueado com txid_tentativa_encerrada
+    await execComoRole(
+      db,
+      "authenticated",
+      USER_FIN_A,
+      `SELECT public.iniciar_processamento_pagamento_pix($1) AS res`,
+      [PAG_A16],
+    );
+    await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.registrar_txid_pagamento_pix($1, 'tr_a16_t1') AS res`,
+      [PAG_A16],
+    );
+    const rot16 = await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.rotacionar_tentativa_pagamento_pix($1::uuid, 'tr_a16_t1', 'FAILED', $2::text, 100, 'Falha T1') AS res`,
+      [PAG_A16, PAG_A16],
+    );
+    expect(firstRow(rot16).res.ok).toBe(true);
+
+    await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.registrar_txid_pagamento_pix($1, 'tr_a16_t2') AS res`,
+      [PAG_A16],
+    );
+    await execComoRole(
+      db,
+      "service_role",
+      null,
+      `SELECT public.efetivar_pagamento_pix_db($1, $2, 'processando', 'tr_a16_t2', null, null, 'k', null, 100, 'BANK_PROCESSING') AS res`,
+      [PAG_A16, EMPRESA_A],
+    );
+
+    for (const stLate of ["PENDING", "BLOCKED", "BANK_PROCESSING"] as const) {
+      const lateT1 = await execComoRole(
+        db,
+        "service_role",
+        null,
+        `SELECT public.efetivar_pagamento_pix_db($1, $2, 'processando', 'tr_a16_t1', null, 'Late T1', 'k', null, 100, $3) AS res`,
+        [PAG_A16, EMPRESA_A, stLate],
+      );
+      expect(firstRow(lateT1).res.ok).toBe(false);
+      expect(firstRow(lateT1).res.motivo).toBe("txid_tentativa_encerrada");
+    }
+
+    // Tentativa #2 e reserva permanecem completamente preservadas
+    const pag16Check = await db.query<{ status: string; txid_parceiro: string }>(
+      `SELECT status::text, txid_parceiro FROM public.pagamentos WHERE id = $1`,
+      [PAG_A16],
+    );
+    expect(firstRow(pag16Check)).toEqual({ status: "processando", txid_parceiro: "tr_a16_t2" });
+
+    const tent16T2 = await db.query<{ status_transferencia: string; ativa: boolean }>(
+      `SELECT status_transferencia, ativa FROM public.tentativas_transferencia_pix WHERE txid_parceiro = 'tr_a16_t2'`,
+    );
+    expect(firstRow(tent16T2)).toEqual({ status_transferencia: "BANK_PROCESSING", ativa: true });
+
+    const res16 = await db.query<{ status: string }>(
+      `SELECT status FROM public.reservas_saldo WHERE pagamento_id = $1`,
+      [PAG_A16],
+    );
+    expect(firstRow(res16).status).toBe("ativa");
   });
 });

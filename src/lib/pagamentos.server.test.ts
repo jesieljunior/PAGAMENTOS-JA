@@ -4,10 +4,17 @@ import { describe, expect, it, vi } from "vitest";
 import {
   AsaasError,
   buscarTransferenciaConfirmadaNoAsaas,
+  EVENTOS_WEBHOOK_TRANSFERENCIA_INTERMEDIARIOS_ASAAS,
+  EVENTOS_WEBHOOK_TRANSFERENCIA_LEGADO_ASAAS,
+  EVENTOS_WEBHOOK_TRANSFERENCIA_OFICIAL_ASAAS,
+  STATUS_TENTATIVA_INTERNO_DESCONHECIDO,
+  STATUS_TRANSFERENCIA_COMPATIBILIDADE_ASAAS,
+  STATUS_TRANSFERENCIA_OFICIAL_ASAAS,
   validarAmbienteCredencialAsaas,
   type TransferenciaAsaas,
 } from "./asaas.server.ts";
 import {
+  classificarStatusTransferenciaAsaas,
   ErroAuditoriaFinanceira,
   ErroReconciliacaoPendente,
   enviarPix,
@@ -1464,6 +1471,266 @@ describe("Pagamentos Pix & Reconciliação Documentada Asaas (Etapas 2, 3, 4 e 5
           }),
         }),
       ).rejects.toThrow(/falha de persistência/i);
+    });
+  });
+
+  describe("Rodada Corretiva — Alinhamento Oficial de Status e Webhooks Asaas (E.1 e E.3)", () => {
+    it("E.1: separa estritamente os 7 status oficiais, 7 eventos oficiais, camada legada e marcador interno UNKNOWN (sem misturar nomes de eventos com status)", () => {
+      expect([...STATUS_TRANSFERENCIA_OFICIAL_ASAAS]).toEqual([
+        "PENDING",
+        "SCHEDULED",
+        "BANK_PROCESSING",
+        "BLOCKED",
+        "DONE",
+        "CANCELLED",
+        "FAILED",
+      ]);
+      expect(STATUS_TRANSFERENCIA_OFICIAL_ASAAS).not.toContain("UNKNOWN");
+      expect(STATUS_TRANSFERENCIA_OFICIAL_ASAAS).not.toContain("IN_PROCESSING");
+      expect(STATUS_TRANSFERENCIA_OFICIAL_ASAAS).not.toContain("CONFIRMED");
+      expect(STATUS_TRANSFERENCIA_OFICIAL_ASAAS).not.toContain("REVERSED");
+      expect(STATUS_TRANSFERENCIA_OFICIAL_ASAAS).not.toContain("REFUNDED");
+      expect(STATUS_TRANSFERENCIA_OFICIAL_ASAAS.some((s) => s.startsWith("TRANSFER_"))).toBe(false);
+
+      expect(STATUS_TENTATIVA_INTERNO_DESCONHECIDO).toBe("UNKNOWN");
+      expect([...STATUS_TRANSFERENCIA_COMPATIBILIDADE_ASAAS]).toEqual([
+        "AWAITING_CRITICAL_ACTION_AUTHORIZATION",
+        "IN_PROCESSING",
+        "CONFIRMED",
+        "REVERSED",
+        "REFUNDED",
+      ]);
+
+      expect([...EVENTOS_WEBHOOK_TRANSFERENCIA_OFICIAL_ASAAS]).toEqual([
+        "TRANSFER_CREATED",
+        "TRANSFER_PENDING",
+        "TRANSFER_IN_BANK_PROCESSING",
+        "TRANSFER_BLOCKED",
+        "TRANSFER_DONE",
+        "TRANSFER_FAILED",
+        "TRANSFER_CANCELLED",
+      ]);
+      expect([...EVENTOS_WEBHOOK_TRANSFERENCIA_INTERMEDIARIOS_ASAAS]).toEqual([
+        "TRANSFER_CREATED",
+        "TRANSFER_PENDING",
+        "TRANSFER_IN_BANK_PROCESSING",
+        "TRANSFER_BLOCKED",
+      ]);
+      expect([...EVENTOS_WEBHOOK_TRANSFERENCIA_LEGADO_ASAAS]).toEqual([
+        "TRANSFER_CONFIRMED",
+        "TRANSFER_REVERSED",
+      ]);
+    });
+
+    it("E.1: classificarStatusTransferenciaAsaas classifica corretamente todos os 7 status oficiais, compatibilidade e status desconhecidos", () => {
+      for (const statusInterm of ["PENDING", "SCHEDULED", "BANK_PROCESSING"] as const) {
+        const res = classificarStatusTransferenciaAsaas({
+          id: "tr_1",
+          status: statusInterm,
+        });
+        expect(res).toMatchObject({
+          categoria: "ativa_ou_concluida",
+          statusFinal: "processando",
+          statusOficial: statusInterm,
+          bloqueada: false,
+          executadoEm: null,
+        });
+      }
+
+      const resBlocked = classificarStatusTransferenciaAsaas({
+        id: "tr_blk",
+        status: "BLOCKED",
+        failReason: "Bloqueio cautelar bancário",
+      });
+      expect(resBlocked).toMatchObject({
+        categoria: "ativa_ou_concluida",
+        statusFinal: "processando",
+        statusOficial: "BLOCKED",
+        bloqueada: true,
+        executadoEm: null,
+        erroMsg: "Bloqueio cautelar bancário",
+      });
+
+      const resDone = classificarStatusTransferenciaAsaas({ id: "tr_done", status: "DONE" });
+      expect(resDone.categoria).toBe("ativa_ou_concluida");
+      expect(resDone.statusFinal).toBe("executado");
+      expect(resDone.statusOficial).toBe("DONE");
+      expect(resDone.bloqueada).toBe(false);
+      expect(resDone.executadoEm).toBeTruthy();
+
+      for (const statusFalha of ["FAILED", "CANCELLED"] as const) {
+        const res = classificarStatusTransferenciaAsaas({ id: "tr_f", status: statusFalha });
+        expect(res).toMatchObject({
+          categoria: "falha_ou_cancelada",
+          statusFinal: "falhou",
+          statusOficial: statusFalha,
+          bloqueada: false,
+        });
+      }
+
+      // Marcador interno UNKNOWN, nome de evento usado como status ou valor inesperado -> desconhecido seguro
+      for (const invalido of ["UNKNOWN", "TRANSFER_BLOCKED", "TRANSFER_DONE", "INVALID_XYZ", ""]) {
+        const res = classificarStatusTransferenciaAsaas({ id: "tr_inv", status: invalido });
+        expect(res.categoria).toBe("desconhecido");
+        expect(res.statusFinal).toBe("reconciliacao_pendente");
+      }
+    });
+
+    it("E.3: enviarPix com status BLOCKED preserva reserva ativa, persiste BLOCKED sem débito/crédito/estorno, sem rotação e sem 2º POST", async () => {
+      const { supabaseUser, supabaseAdmin, adminRpcCalls } = criarMockSupabasePair({
+        pagamento: criarPagamentoFixture(),
+      });
+      const transferirPix = vi.fn().mockResolvedValue({
+        id: "tr_blocked_001",
+        status: "BLOCKED",
+        value: 350,
+        externalReference: "pag_001",
+        failReason: "Transferência sob análise antifraude",
+      });
+
+      const res = await enviarPix(supabaseUser, "pag_001", "emp_001", {
+        supabaseAdmin,
+        exigirRecursoPlano: vi.fn().mockResolvedValue(undefined),
+        transferirPix,
+        buscarTransferenciaConfirmada: vi.fn().mockResolvedValue({
+          status: "encontrada",
+          consultaCompleta: true,
+          valorCentavos: 35000,
+          transferencia: {
+            id: "tr_blocked_001",
+            status: "BLOCKED",
+            value: 350,
+            externalReference: "pag_001",
+            pixAddressKey: "ana@pix.test",
+            failReason: "Transferência sob análise antifraude",
+          },
+        }),
+      });
+
+      expect(res).toEqual({
+        ok: true,
+        txid: "tr_blocked_001",
+        status: "processando",
+        taxa: 0,
+      });
+      expect(transferirPix).toHaveBeenCalledTimes(1);
+      const efetCall = adminRpcCalls.find((c) => c.fn === "efetivar_pagamento_pix_db");
+      expect(efetCall?.args).toMatchObject({
+        _pagamento_id: "pag_001",
+        _status_final: "processando",
+        _status_oficial_asaas: "BLOCKED",
+        _txid: "tr_blocked_001",
+        _executado_em: null,
+        _erro: "Transferência sob análise antifraude",
+      });
+      expect(adminRpcCalls.some((c) => c.fn === "reverter_transferencia_pagamento_pix")).toBe(
+        false,
+      );
+      expect(adminRpcCalls.some((c) => c.fn === "liberar_reserva_pagamento_pix")).toBe(false);
+      expect(adminRpcCalls.some((c) => c.fn === "rotacionar_tentativa_pagamento_pix")).toBe(false);
+    });
+
+    it("E.3 e E.4: reconciliarPagamentoPix trata BLOCKED com reserva preservada e permite posterior transição BLOCKED -> DONE ou BLOCKED -> FAILED", async () => {
+      // 1) Reconciliação encontra BLOCKED
+      const mockBlk = criarMockSupabasePair({
+        pagamento: criarPagamentoFixture({
+          status: "reconciliacao_pendente",
+          txid_parceiro: "tr_blk_rec",
+        }),
+      });
+      const resBlk = await reconciliarPagamentoPix(mockBlk.supabaseUser, "pag_001", "emp_001", {
+        supabaseAdmin: mockBlk.supabaseAdmin,
+        buscarTransferenciaConfirmada: vi.fn().mockResolvedValue({
+          status: "encontrada",
+          consultaCompleta: true,
+          valorCentavos: 35000,
+          transferencia: {
+            id: "tr_blk_rec",
+            status: "BLOCKED",
+            value: 350,
+            externalReference: "pag_001",
+            pixAddressKey: "ana@pix.test",
+          },
+        }),
+      });
+      expect(resBlk.status).toBe("processando");
+      expect(resBlk.mensagem).toMatch(/BLOCKED/i);
+      expect(
+        mockBlk.adminRpcCalls.find((c) => c.fn === "efetivar_pagamento_pix_db")?.args,
+      ).toMatchObject({
+        _status_final: "processando",
+        _status_oficial_asaas: "BLOCKED",
+        _txid: "tr_blk_rec",
+      });
+      expect(mockBlk.adminRpcCalls.some((c) => c.fn === "liberar_reserva_pagamento_pix")).toBe(
+        false,
+      );
+      expect(
+        mockBlk.adminRpcCalls.some((c) => c.fn === "reverter_transferencia_pagamento_pix"),
+      ).toBe(false);
+
+      // 2) Posteriormente evolui BLOCKED -> DONE
+      const mockDone = criarMockSupabasePair({
+        pagamento: criarPagamentoFixture({
+          status: "processando",
+          txid_parceiro: "tr_blk_rec",
+        }),
+      });
+      const resDone = await reconciliarPagamentoPix(mockDone.supabaseUser, "pag_001", "emp_001", {
+        supabaseAdmin: mockDone.supabaseAdmin,
+        buscarTransferenciaConfirmada: vi.fn().mockResolvedValue({
+          status: "encontrada",
+          consultaCompleta: true,
+          valorCentavos: 35000,
+          transferencia: {
+            id: "tr_blk_rec",
+            status: "DONE",
+            value: 350,
+            externalReference: "pag_001",
+            pixAddressKey: "ana@pix.test",
+          },
+        }),
+      });
+      expect(resDone.status).toBe("executado");
+      expect(
+        mockDone.adminRpcCalls.find((c) => c.fn === "efetivar_pagamento_pix_db")?.args,
+      ).toMatchObject({
+        _status_final: "executado",
+        _status_oficial_asaas: "DONE",
+        _valor_confirmado_centavos: 35000,
+      });
+
+      // 3) Ou evolui BLOCKED -> FAILED
+      const mockFail = criarMockSupabasePair({
+        pagamento: criarPagamentoFixture({
+          status: "processando",
+          txid_parceiro: "tr_blk_rec",
+        }),
+      });
+      const resFail = await reconciliarPagamentoPix(mockFail.supabaseUser, "pag_001", "emp_001", {
+        supabaseAdmin: mockFail.supabaseAdmin,
+        buscarTransferenciaConfirmada: vi.fn().mockResolvedValue({
+          status: "encontrada",
+          consultaCompleta: true,
+          valorCentavos: 35000,
+          transferencia: {
+            id: "tr_blk_rec",
+            status: "FAILED",
+            value: 350,
+            externalReference: "pag_001",
+            pixAddressKey: "ana@pix.test",
+            failReason: "Bloqueio resultou em rejeição definitiva",
+          },
+        }),
+      });
+      expect(resFail.status).toBe("falhou");
+      expect(
+        mockFail.adminRpcCalls.find((c) => c.fn === "reverter_transferencia_pagamento_pix")?.args,
+      ).toMatchObject({
+        _status_final: "falhou",
+        _status_oficial_asaas: "FAILED",
+        _txid_confirmado: "tr_blk_rec",
+      });
     });
   });
 });

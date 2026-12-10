@@ -1335,4 +1335,562 @@ describe("Webhook Asaas endurecido (ACH-01..ACH-10 e Etapa 4)", () => {
       expect(mockRepetido.rpcCalls).toHaveLength(1);
     });
   });
+
+  describe("Rodada Corretiva — Eventos Intermediários Oficiais, BLOCKED, Transições e Eventos Desconhecidos (E.2, E.3 e E.4)", () => {
+    it("E.2: processa TRANSFER_CREATED, TRANSFER_PENDING, TRANSFER_IN_BANK_PROCESSING e TRANSFER_BLOCKED consultando GET oficial, persistindo status real e encerrando lease somente após persistência", async () => {
+      const casos: Array<{
+        event:
+          | "TRANSFER_CREATED"
+          | "TRANSFER_PENDING"
+          | "TRANSFER_IN_BANK_PROCESSING"
+          | "TRANSFER_BLOCKED";
+        statusOficial: "PENDING" | "BANK_PROCESSING" | "BLOCKED";
+      }> = [
+        { event: "TRANSFER_CREATED", statusOficial: "PENDING" },
+        { event: "TRANSFER_PENDING", statusOficial: "PENDING" },
+        { event: "TRANSFER_IN_BANK_PROCESSING", statusOficial: "BANK_PROCESSING" },
+        { event: "TRANSFER_BLOCKED", statusOficial: "BLOCKED" },
+      ];
+
+      for (const caso of casos) {
+        const { supabaseAdmin, rpcCalls } = criarMockSupabaseAdmin({
+          pagamentoById: {
+            id: "pag_001",
+            valor: 350,
+            status: "processando",
+            txid_parceiro: "tr_interm_001",
+          },
+        });
+        const obterTransferenciaAsaas = vi.fn().mockResolvedValue({
+          id: "tr_interm_001",
+          status: caso.statusOficial,
+          value: 350,
+          externalReference: "pag_001",
+          failReason: caso.statusOficial === "BLOCKED" ? "Análise de compliance" : null,
+        });
+
+        const res = await processarWebhookAsaasRequest(
+          criarRequestWebhook({
+            id: `evt_${caso.event.toLowerCase()}`,
+            event: caso.event,
+            transfer: {
+              id: "tr_interm_001",
+              externalReference: "pag_001",
+              status: caso.statusOficial,
+            },
+          }),
+          {
+            supabaseAdmin,
+            obterCobrancaAsaas: vi.fn(),
+            obterTransferenciaAsaas,
+            webhookToken: VALID_TOKEN,
+            asaasApiKey: API_KEY,
+          },
+        );
+
+        expect(res.status).toBe(200);
+        expect(await res.text()).toBe("ok");
+        expect(obterTransferenciaAsaas).toHaveBeenCalledWith("tr_interm_001");
+
+        const idxEfet = rpcCalls.findIndex((c) => c.fn === "efetivar_pagamento_pix_db");
+        const idxLease = rpcCalls.findIndex(
+          (c) => c.fn === "concluir_lease_webhook" && c.args._status === "processado",
+        );
+        expect(idxEfet).toBeGreaterThan(0);
+        expect(idxLease).toBeGreaterThan(idxEfet);
+
+        expect(rpcCalls[idxEfet]?.args).toMatchObject({
+          _pagamento_id: "pag_001",
+          _status_final: "processando",
+          _status_oficial_asaas: caso.statusOficial,
+          _txid: "tr_interm_001",
+          _executado_em: null,
+          _valor_confirmado_centavos: 35000,
+        });
+        if (caso.statusOficial === "BLOCKED") {
+          expect(rpcCalls[idxEfet]?.args._erro).toBe("Análise de compliance");
+        }
+        // Jamais gerar reversão, liberação de reserva ou rotação em evento intermediário
+        expect(rpcCalls.some((c) => c.fn === "reverter_transferencia_pagamento_pix")).toBe(false);
+        expect(rpcCalls.some((c) => c.fn === "liberar_reserva_pagamento_pix")).toBe(false);
+        expect(rpcCalls.some((c) => c.fn === "rotacionar_tentativa_pagamento_pix")).toBe(false);
+      }
+    });
+
+    it("E.4 (1 e 2): transições BLOCKED -> DONE e BLOCKED -> FAILED via webhook concluem corretamente", async () => {
+      // BLOCKED -> DONE
+      const mockDone = criarMockSupabaseAdmin({
+        pagamentoById: {
+          id: "pag_001",
+          valor: 350,
+          status: "processando",
+          txid_parceiro: "tr_blk_flow",
+        },
+      });
+      const resBlk = await processarWebhookAsaasRequest(
+        criarRequestWebhook({
+          id: "evt_blk_1",
+          event: "TRANSFER_BLOCKED",
+          transfer: { id: "tr_blk_flow", externalReference: "pag_001" },
+        }),
+        {
+          supabaseAdmin: mockDone.supabaseAdmin,
+          obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+            id: "tr_blk_flow",
+            status: "BLOCKED",
+            value: 350,
+            externalReference: "pag_001",
+          }),
+          webhookToken: VALID_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+      expect(resBlk.status).toBe(200);
+
+      const resDone = await processarWebhookAsaasRequest(
+        criarRequestWebhook({
+          id: "evt_done_after_blk",
+          event: "TRANSFER_DONE",
+          transfer: { id: "tr_blk_flow", externalReference: "pag_001" },
+        }),
+        {
+          supabaseAdmin: mockDone.supabaseAdmin,
+          obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+            id: "tr_blk_flow",
+            status: "DONE",
+            value: 350,
+            externalReference: "pag_001",
+          }),
+          webhookToken: VALID_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+      expect(resDone.status).toBe(200);
+      const efetCalls = mockDone.rpcCalls.filter((c) => c.fn === "efetivar_pagamento_pix_db");
+      expect(efetCalls).toHaveLength(2);
+      expect(efetCalls[0]?.args).toMatchObject({
+        _status_final: "processando",
+        _status_oficial_asaas: "BLOCKED",
+      });
+      expect(efetCalls[1]?.args).toMatchObject({
+        _status_final: "executado",
+        _status_oficial_asaas: "DONE",
+      });
+
+      // BLOCKED -> FAILED
+      const mockFail = criarMockSupabaseAdmin({
+        pagamentoById: {
+          id: "pag_001",
+          valor: 350,
+          status: "processando",
+          txid_parceiro: "tr_blk_fail",
+        },
+      });
+      const resFail = await processarWebhookAsaasRequest(
+        criarRequestWebhook({
+          id: "evt_fail_after_blk",
+          event: "TRANSFER_FAILED",
+          transfer: { id: "tr_blk_fail", externalReference: "pag_001" },
+        }),
+        {
+          supabaseAdmin: mockFail.supabaseAdmin,
+          obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+            id: "tr_blk_fail",
+            status: "FAILED",
+            value: 350,
+            externalReference: "pag_001",
+            failReason: "Falha após bloqueio",
+          }),
+          webhookToken: VALID_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+      expect(resFail.status).toBe(200);
+      expect(
+        mockFail.rpcCalls.find((c) => c.fn === "reverter_transferencia_pagamento_pix")?.args,
+      ).toMatchObject({
+        _status_final: "falhou",
+        _status_oficial_asaas: "FAILED",
+        _txid_confirmado: "tr_blk_fail",
+      });
+    });
+
+    it("E.4 (3 e 4): TRANSFER_DONE já processado + TRANSFER_PENDING ou TRANSFER_BLOCKED atrasado nunca regride estado nem gera débito/estorno", async () => {
+      for (const lateEvt of ["TRANSFER_PENDING", "TRANSFER_BLOCKED"] as const) {
+        const { supabaseAdmin, rpcCalls } = criarMockSupabaseAdmin({
+          pagamentoById: {
+            id: "pag_001",
+            valor: 350,
+            status: "executado",
+            txid_parceiro: "tr_already_done",
+          },
+        });
+
+        // GET oficial já mostra DONE enquanto webhook intermediário atrasado chega
+        const res = await processarWebhookAsaasRequest(
+          criarRequestWebhook({
+            id: `evt_late_${lateEvt.toLowerCase()}`,
+            event: lateEvt,
+            transfer: { id: "tr_already_done", externalReference: "pag_001" },
+          }),
+          {
+            supabaseAdmin,
+            obterCobrancaAsaas: vi.fn(),
+            obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+              id: "tr_already_done",
+              status: "DONE",
+              value: 350,
+              externalReference: "pag_001",
+            }),
+            webhookToken: VALID_TOKEN,
+            asaasApiKey: API_KEY,
+          },
+        );
+
+        expect(res.status).toBe(200);
+        expect(await res.text()).toBe("ok");
+        // Nenhum débito, reversão ou alteração de estado sobre o pagamento já executado
+        expect(rpcCalls.some((c) => c.fn === "efetivar_pagamento_pix_db")).toBe(false);
+        expect(rpcCalls.some((c) => c.fn === "reverter_transferencia_pagamento_pix")).toBe(false);
+        expect(rpcCalls.some((c) => c.fn === "marcar_pagamento_reconciliacao_pendente")).toBe(
+          false,
+        );
+      }
+    });
+
+    it("E.4 (7): evento intermediário atrasado (TRANSFER_PENDING, TRANSFER_IN_BANK_PROCESSING, TRANSFER_BLOCKED) da tentativa #1 após rotação NÃO altera tentativa #2, reserva ou razão contábil", async () => {
+      for (const caso of [
+        { event: "TRANSFER_PENDING", status: "PENDING" },
+        { event: "TRANSFER_IN_BANK_PROCESSING", status: "BANK_PROCESSING" },
+        { event: "TRANSFER_BLOCKED", status: "BLOCKED" },
+      ] as const) {
+        const { supabaseAdmin, rpcCalls } = criarMockSupabaseAdmin({
+          pagamentoById: {
+            id: "pag_001",
+            valor: 350,
+            status: "processando",
+            txid_parceiro: "tr_tentativa_2",
+          },
+        });
+
+        const res = await processarWebhookAsaasRequest(
+          criarRequestWebhook({
+            id: `evt_old_t1_${caso.event.toLowerCase()}`,
+            event: caso.event,
+            transfer: { id: "tr_tentativa_1", externalReference: "pag_001" },
+          }),
+          {
+            supabaseAdmin,
+            obterCobrancaAsaas: vi.fn(),
+            obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+              id: "tr_tentativa_1",
+              status: caso.status,
+              value: 350,
+              externalReference: "pag_001",
+            }),
+            webhookToken: VALID_TOKEN,
+            asaasApiKey: API_KEY,
+          },
+        );
+
+        expect(res.status).toBe(200);
+        expect(await res.text()).toBe("revisao_manual");
+        expect(rpcCalls.some((c) => c.fn === "efetivar_pagamento_pix_db")).toBe(false);
+        expect(rpcCalls.some((c) => c.fn === "marcar_pagamento_reconciliacao_pendente")).toBe(
+          false,
+        );
+        expect(
+          rpcCalls.some(
+            (c) =>
+              c.fn === "registrar_divergencia_financeira" &&
+              c.args._tipo_inconsistencia === "transferencia_intermediaria_txid_tentativa_antiga",
+          ),
+        ).toBe(true);
+        expect(
+          rpcCalls.some(
+            (c) => c.fn === "concluir_lease_webhook" && c.args._status === "revisao_manual",
+          ),
+        ).toBe(true);
+      }
+    });
+
+    it("E.4 (8, 9 e 10): evento intermediário com externalReference divergente, valor divergente ou ID oficial divergente bloqueia persistência e encaminha para revisão manual", async () => {
+      // 8) externalReference divergente
+      const mockRef = criarMockSupabaseAdmin({
+        pagamentoById: {
+          id: "pag_001",
+          valor: 350,
+          status: "processando",
+          txid_parceiro: "tr_div_ref",
+        },
+      });
+      const resRef = await processarWebhookAsaasRequest(
+        criarRequestWebhook({
+          id: "evt_interm_div_ref",
+          event: "TRANSFER_BLOCKED",
+          transfer: { id: "tr_div_ref", externalReference: "pag_001" },
+        }),
+        {
+          supabaseAdmin: mockRef.supabaseAdmin,
+          obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+            id: "tr_div_ref",
+            status: "BLOCKED",
+            value: 350,
+            externalReference: "pag_OUTRO",
+          }),
+          webhookToken: VALID_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+      expect(resRef.status).toBe(200);
+      expect(await resRef.text()).toBe("revisao_manual");
+      expect(mockRef.rpcCalls.some((c) => c.fn === "efetivar_pagamento_pix_db")).toBe(false);
+      expect(
+        mockRef.rpcCalls.some(
+          (c) =>
+            c.fn === "registrar_divergencia_financeira" &&
+            c.args._tipo_inconsistencia === "transferencia_intermediaria_referencia_divergente",
+        ),
+      ).toBe(true);
+
+      // 9) Valor divergente
+      const mockVal = criarMockSupabaseAdmin({
+        pagamentoById: {
+          id: "pag_001",
+          valor: 350,
+          status: "processando",
+          txid_parceiro: "tr_div_val",
+        },
+      });
+      const resVal = await processarWebhookAsaasRequest(
+        criarRequestWebhook({
+          id: "evt_interm_div_val",
+          event: "TRANSFER_IN_BANK_PROCESSING",
+          transfer: { id: "tr_div_val", externalReference: "pag_001" },
+        }),
+        {
+          supabaseAdmin: mockVal.supabaseAdmin,
+          obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+            id: "tr_div_val",
+            status: "BANK_PROCESSING",
+            value: 350.01,
+            externalReference: "pag_001",
+          }),
+          webhookToken: VALID_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+      expect(resVal.status).toBe(200);
+      expect(await resVal.text()).toBe("revisao_manual");
+      expect(mockVal.rpcCalls.some((c) => c.fn === "efetivar_pagamento_pix_db")).toBe(false);
+      expect(
+        mockVal.rpcCalls.some(
+          (c) =>
+            c.fn === "registrar_divergencia_financeira" &&
+            c.args._tipo_inconsistencia === "transferencia_intermediaria_valor_divergente",
+        ),
+      ).toBe(true);
+
+      // 10) ID oficial retornado pela API !== ID consultado
+      const mockId = criarMockSupabaseAdmin({
+        pagamentoById: {
+          id: "pag_001",
+          valor: 350,
+          status: "processando",
+          txid_parceiro: "tr_consultado",
+        },
+      });
+      const resId = await processarWebhookAsaasRequest(
+        criarRequestWebhook({
+          id: "evt_interm_div_id",
+          event: "TRANSFER_PENDING",
+          transfer: { id: "tr_consultado", externalReference: "pag_001" },
+        }),
+        {
+          supabaseAdmin: mockId.supabaseAdmin,
+          obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+            id: "tr_OUTRO_ID",
+            status: "PENDING",
+            value: 350,
+            externalReference: "pag_001",
+          }),
+          webhookToken: VALID_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+      expect(resId.status).toBe(200);
+      expect(await resId.text()).toBe("revisao_manual");
+      expect(mockId.rpcCalls.some((c) => c.fn === "efetivar_pagamento_pix_db")).toBe(false);
+      expect(
+        mockId.rpcCalls.some(
+          (c) =>
+            c.fn === "registrar_divergencia_financeira" &&
+            c.args._tipo_inconsistencia === "transferencia_intermediaria_id_divergente",
+        ),
+      ).toBe(true);
+    });
+
+    it("E.4 (11 e 12): falha de persistência ou perda de lease antes da conclusão retorna HTTP 500 e nunca conclui lease como processado", async () => {
+      // 11) Falha de persistência na RPC intermediária
+      const mockPersistFail = criarMockSupabaseAdmin({
+        pagamentoById: {
+          id: "pag_001",
+          valor: 350,
+          status: "processando",
+          txid_parceiro: "tr_err_db",
+        },
+        rpcHandlers: {
+          efetivar_pagamento_pix_db: () => ({
+            data: null,
+            error: { message: "deadlock detected" },
+          }),
+        },
+      });
+      const resErrDb = await processarWebhookAsaasRequest(
+        criarRequestWebhook({
+          id: "evt_interm_err_db",
+          event: "TRANSFER_BLOCKED",
+          transfer: { id: "tr_err_db", externalReference: "pag_001" },
+        }),
+        {
+          supabaseAdmin: mockPersistFail.supabaseAdmin,
+          obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+            id: "tr_err_db",
+            status: "BLOCKED",
+            value: 350,
+            externalReference: "pag_001",
+          }),
+          webhookToken: VALID_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+      expect(resErrDb.status).toBe(500);
+      expect(
+        mockPersistFail.rpcCalls.some(
+          (c) => c.fn === "concluir_lease_webhook" && c.args._status === "processado",
+        ),
+      ).toBe(false);
+      expect(
+        mockPersistFail.rpcCalls.some(
+          (c) => c.fn === "concluir_lease_webhook" && c.args._status === "falhou",
+        ),
+      ).toBe(true);
+
+      // 12) Perda do lease antes da conclusão
+      const mockLeaseLost = criarMockSupabaseAdmin({
+        pagamentoById: {
+          id: "pag_001",
+          valor: 350,
+          status: "processando",
+          txid_parceiro: "tr_lease_lost",
+        },
+        rpcHandlers: {
+          concluir_lease_webhook: (args) => {
+            if (args._status === "processado") {
+              return { data: { ok: false, motivo: "lease_perdido" }, error: null };
+            }
+            return { data: { ok: false }, error: null };
+          },
+        },
+      });
+      const resLost = await processarWebhookAsaasRequest(
+        criarRequestWebhook({
+          id: "evt_interm_lease_lost",
+          event: "TRANSFER_IN_BANK_PROCESSING",
+          transfer: { id: "tr_lease_lost", externalReference: "pag_001" },
+        }),
+        {
+          supabaseAdmin: mockLeaseLost.supabaseAdmin,
+          obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn().mockResolvedValue({
+            id: "tr_lease_lost",
+            status: "BANK_PROCESSING",
+            value: 350,
+            externalReference: "pag_001",
+          }),
+          webhookToken: VALID_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+      expect(resLost.status).toBe(500);
+    });
+
+    it("Seção 6: eventos não reconhecidos não produzem efeito financeiro, gravam auditoria persistente e encaminham operação financeira para revisão manual sem travar a fila", async () => {
+      // Evento não reconhecido ligado a uma transferência financeira
+      const mockFin = criarMockSupabaseAdmin();
+      const obterTransferencia = vi.fn();
+      const resFin = await processarWebhookAsaasRequest(
+        criarRequestWebhook({
+          id: "evt_unknown_transfer_future",
+          event: "TRANSFER_AWAITING_MANUAL_REVIEW",
+          transfer: { id: "tr_unknown_evt", externalReference: "pag_001", status: "SOMETHING" },
+        }),
+        {
+          supabaseAdmin: mockFin.supabaseAdmin,
+          obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: obterTransferencia,
+          webhookToken: VALID_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+
+      expect(resFin.status).toBe(200);
+      expect(await resFin.text()).toBe("revisao_manual");
+      expect(obterTransferencia).not.toHaveBeenCalled();
+      expect(mockFin.rpcCalls.some((c) => c.fn === "efetivar_pagamento_pix_db")).toBe(false);
+      expect(mockFin.rpcCalls.some((c) => c.fn === "reverter_transferencia_pagamento_pix")).toBe(
+        false,
+      );
+      expect(
+        mockFin.rpcCalls.some(
+          (c) =>
+            c.fn === "registrar_divergencia_financeira" &&
+            c.args._tipo_inconsistencia === "webhook_evento_nao_reconhecido",
+        ),
+      ).toBe(true);
+      expect(
+        mockFin.rpcCalls.some(
+          (c) => c.fn === "concluir_lease_webhook" && c.args._status === "revisao_manual",
+        ),
+      ).toBe(true);
+
+      // Evento não reconhecido sem vínculo financeiro (não trava fila, audita e encerra lease)
+      const mockNonFin = criarMockSupabaseAdmin();
+      const resNonFin = await processarWebhookAsaasRequest(
+        criarRequestWebhook({
+          id: "evt_unknown_account_info",
+          event: "ACCOUNT_STATUS_CHANGED",
+        }),
+        {
+          supabaseAdmin: mockNonFin.supabaseAdmin,
+          obterCobrancaAsaas: vi.fn(),
+          obterTransferenciaAsaas: vi.fn(),
+          webhookToken: VALID_TOKEN,
+          asaasApiKey: API_KEY,
+        },
+      );
+
+      expect(resNonFin.status).toBe(200);
+      expect(await resNonFin.text()).toBe("ok");
+      expect(
+        mockNonFin.rpcCalls.some(
+          (c) =>
+            c.fn === "registrar_divergencia_financeira" &&
+            c.args._tipo_inconsistencia === "webhook_evento_nao_reconhecido",
+        ),
+      ).toBe(true);
+      expect(
+        mockNonFin.rpcCalls.some(
+          (c) => c.fn === "concluir_lease_webhook" && c.args._status === "processado",
+        ),
+      ).toBe(true);
+    });
+  });
 });
