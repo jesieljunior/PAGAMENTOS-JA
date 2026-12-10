@@ -17,12 +17,9 @@ type ResumoUso = Database["public"]["Functions"]["resumo_uso_empresa"]["Returns"
 
 async function getAdminClientSafe() {
   try {
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const record = supabaseAdmin as unknown as Record<string, unknown>;
-    if (typeof record["from"] === "function") {
-      return supabaseAdmin;
-    }
-    return null;
+    const { getAdminClientSafe: obterAdminSeguro } =
+      await import("@/integrations/supabase/client.server");
+    return obterAdminSeguro();
   } catch {
     return null;
   }
@@ -337,6 +334,9 @@ export const selecionarPlanoEmpresa = createServerFn({ method: "POST" })
     const org = requireOrganizationContext(context);
     const empresaId = org.empresaId;
     if (!empresaId) throw new Error("Agência não identificada.");
+
+    const { exigirCapacidade } = await import("./autorizacao.server");
+    await exigirCapacidade(context.supabase, context.userId, "financeiro.gerenciar");
 
     const admin = await getAdminClientSafe();
     const client = context.supabase;

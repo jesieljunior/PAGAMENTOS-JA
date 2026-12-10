@@ -40,7 +40,7 @@ export const requireSupabaseAuth = createMiddleware({ type: "function" }).server
     const rawKey =
       process.env["SUPABASE_PUBLISHABLE_KEY"] || process.env["VITE_SUPABASE_PUBLISHABLE_KEY"];
     const { url: SUPABASE_URL, publishableKey: SUPABASE_PUBLISHABLE_KEY } =
-      resolveSupabasePublicConfig(rawUrl, rawKey);
+      resolveSupabasePublicConfig(rawUrl, rawKey, { env: process.env });
 
     if (!SUPABASE_URL || !SUPABASE_PUBLISHABLE_KEY) {
       const missing = [

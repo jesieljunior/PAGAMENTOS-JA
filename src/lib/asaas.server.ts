@@ -44,46 +44,162 @@ function carregarEnvLocal(): void {
   }
 }
 
-export function validarAmbienteCredencialAsaas(
-  chave: string,
-  ambienteConfigurado?: string | null,
-  nodeEnv = process.env["NODE_ENV"],
-): void {
-  const amb = (ambienteConfigurado ?? "").trim().toLowerCase();
-  const chaveLower = chave.trim().toLowerCase();
-  const ehAmbienteProducao = amb === "producao" || amb === "production" || amb === "prod";
-  const chaveSandbox =
-    chaveLower.startsWith("$aact_hmlg_") ||
-    chaveLower.includes("hmlg") ||
-    chaveLower.includes("sandbox");
-  if (ehAmbienteProducao && chaveSandbox) {
+export const ASAAS_API_URL_PRODUCAO = "https://api.asaas.com/v3";
+export const ASAAS_API_URL_SANDBOX = "https://api-sandbox.asaas.com/v3";
+
+function normalizarAmbienteAsaas(raw?: string | null): AmbienteAsaas | null {
+  const amb = (raw ?? "").trim().toLowerCase();
+  if (amb === "sandbox") return "sandbox";
+  if (amb === "producao" || amb === "production" || amb === "prod") return "producao";
+  return null;
+}
+
+/**
+ * Resolve o ambiente explícito do Asaas a partir de `ASAAS_ENVIRONMENT` / `ASAAS_AMBIENTE`.
+ * Política fail-closed: ambiente ausente, inválido ou conflitante bloqueia a operação
+ * sem qualquer inferência silenciosa.
+ */
+export function resolverAmbienteAsaasConfigurado(
+  env: Record<string, string | undefined> = process.env,
+): AmbienteAsaas {
+  const rawEnvironment = (env["ASAAS_ENVIRONMENT"] ?? "").trim();
+  const rawAmbiente = (env["ASAAS_AMBIENTE"] ?? "").trim();
+
+  if (!rawEnvironment && !rawAmbiente) {
     throw new AsaasError(
-      "Credencial Sandbox do Asaas detectada em ambiente configurado como produção. Operação bloqueada.",
+      "Ambiente do Asaas não configurado. Defina explicitamente ASAAS_AMBIENTE ou ASAAS_ENVIRONMENT como 'sandbox' ou 'producao'. Operação bloqueada.",
       500,
     );
   }
-  if (nodeEnv === "production" && amb === "sandbox" && chaveLower.startsWith("$aact_prod_")) {
+
+  const normEnvironment = rawEnvironment ? normalizarAmbienteAsaas(rawEnvironment) : null;
+  if (rawEnvironment && !normEnvironment) {
+    throw new AsaasError(
+      `Valor inválido para ASAAS_ENVIRONMENT ("${rawEnvironment}"). Use exclusivamente 'sandbox' ou 'producao'. Operação bloqueada.`,
+      500,
+    );
+  }
+
+  const normAmbiente = rawAmbiente ? normalizarAmbienteAsaas(rawAmbiente) : null;
+  if (rawAmbiente && !normAmbiente) {
+    throw new AsaasError(
+      `Valor inválido para ASAAS_AMBIENTE ("${rawAmbiente}"). Use exclusivamente 'sandbox' ou 'producao'. Operação bloqueada.`,
+      500,
+    );
+  }
+
+  if (normEnvironment && normAmbiente && normEnvironment !== normAmbiente) {
+    throw new AsaasError(
+      `Configuração conflitante do Asaas: ASAAS_ENVIRONMENT (${normEnvironment}) diverge de ASAAS_AMBIENTE (${normAmbiente}). Operação bloqueada.`,
+      500,
+    );
+  }
+
+  return (normEnvironment ?? normAmbiente)!;
+}
+
+/**
+ * Valida a compatibilidade estrita entre o ambiente configurado e a credencial do Asaas,
+ * de forma totalmente independente de `NODE_ENV`.
+ *
+ * - Bloqueia ambiente ausente ou inválido.
+ * - Bloqueia credencial ausente, malformada ou placeholder.
+ * - Bloqueia chave de produção (`$aact_prod_`) quando o ambiente configurado é `sandbox`.
+ * - Bloqueia chave de sandbox (`$aact_hmlg_`, `hmlg`, `sandbox`) ou chave sem prefixo oficial
+ *   de produção (`$aact_prod_`) quando o ambiente configurado é `producao`.
+ */
+export function validarAmbienteCredencialAsaas(
+  chave: string,
+  ambienteConfigurado?: string | null,
+  _nodeEnv?: string,
+): AmbienteAsaas {
+  const rawAmb = (ambienteConfigurado ?? "").trim();
+  if (!rawAmb) {
+    throw new AsaasError(
+      "Ambiente do Asaas não configurado. Defina explicitamente ASAAS_AMBIENTE ou ASAAS_ENVIRONMENT como 'sandbox' ou 'producao'. Operação bloqueada.",
+      500,
+    );
+  }
+
+  const ambiente = normalizarAmbienteAsaas(rawAmb);
+  if (!ambiente) {
+    throw new AsaasError(
+      `Ambiente do Asaas inválido ("${rawAmb}"). Use exclusivamente 'sandbox' ou 'producao'. Operação bloqueada.`,
+      500,
+    );
+  }
+
+  const chaveLimpa = chave.trim();
+  const chaveLower = chaveLimpa.toLowerCase();
+  const chavePlaceholder =
+    !chaveLimpa ||
+    chaveLimpa.length < 10 ||
+    chaveLower.includes("your-") ||
+    chaveLower.includes("placeholder") ||
+    chaveLower.includes("changeme") ||
+    chaveLower.includes("...");
+
+  if (chavePlaceholder) {
+    throw new AsaasError("Credencial do Asaas ausente ou inválida. Operação bloqueada.", 500);
+  }
+
+  const ehChaveProducao = chaveLower.startsWith("$aact_prod_");
+  const ehChaveSandbox =
+    chaveLower.startsWith("$aact_hmlg_") ||
+    chaveLower.includes("hmlg") ||
+    chaveLower.includes("sandbox");
+
+  if (ambiente === "producao") {
+    if (ehChaveSandbox) {
+      throw new AsaasError(
+        "Credencial Sandbox do Asaas detectada em ambiente configurado como produção. Operação bloqueada.",
+        500,
+      );
+    }
+    if (!ehChaveProducao) {
+      throw new AsaasError(
+        "Credencial do Asaas inválida para ambiente de produção (prefixo oficial $aact_prod_ obrigatório). Operação bloqueada.",
+        500,
+      );
+    }
+    return "producao";
+  }
+
+  if (ehChaveProducao) {
     throw new AsaasError(
       "Credencial de produção do Asaas detectada com ambiente configurado como sandbox. Operação bloqueada.",
       500,
     );
   }
+  if (!ehChaveSandbox) {
+    throw new AsaasError(
+      "Credencial do Asaas inválida para ambiente sandbox (use chave de homologação $aact_hmlg_ / sandbox). Operação bloqueada.",
+      500,
+    );
+  }
+
+  return "sandbox";
+}
+
+/**
+ * Resolve a URL base oficial da API do Asaas exclusivamente a partir do ambiente validado.
+ * Jamais sobrescreve o destino para produção com base apenas no prefixo da chave.
+ */
+export function resolverBaseUrlAsaas(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const chave = (env["ASAAS_API_KEY"] ?? "").trim();
+  if (!chave) {
+    throw new AsaasError("Chave do Asaas não configurada. Operação bloqueada.", 500);
+  }
+  const ambiente = resolverAmbienteAsaasConfigurado(env);
+  validarAmbienteCredencialAsaas(chave, ambiente);
+  return ambiente === "producao" ? ASAAS_API_URL_PRODUCAO : ASAAS_API_URL_SANDBOX;
 }
 
 function baseUrl(): string {
   carregarEnvLocal();
-  const chave = process.env["ASAAS_API_KEY"] ?? "";
-  const ambRaw = (process.env["ASAAS_ENVIRONMENT"] ?? process.env["ASAAS_AMBIENTE"] ?? "sandbox")
-    .trim()
-    .toLowerCase();
-
-  validarAmbienteCredencialAsaas(chave, ambRaw);
-
-  if (chave.startsWith("$aact_prod_")) {
-    return "https://api.asaas.com/v3";
-  }
-  const ehProducao = ambRaw === "producao" || ambRaw === "production" || ambRaw === "prod";
-  return ehProducao ? "https://api.asaas.com/v3" : "https://api-sandbox.asaas.com/v3";
+  return resolverBaseUrlAsaas(process.env);
 }
 
 export class AsaasError extends Error {
@@ -109,12 +225,15 @@ async function chamar<T>(
   init: { method: "GET" | "POST"; body?: unknown } = { method: "GET" },
 ): Promise<T> {
   carregarEnvLocal();
-  const chave = process.env["ASAAS_API_KEY"];
+  const chave = (process.env["ASAAS_API_KEY"] ?? "").trim();
   if (!chave) throw new AsaasError("Chave do Asaas não configurada.", 500);
+
+  // Valida ambiente e credencial ANTES de qualquer tentativa de requisição externa
+  const urlBase = baseUrl();
 
   let resposta: Response;
   try {
-    resposta = await fetch(`${baseUrl()}${caminho}`, {
+    resposta = await fetch(`${urlBase}${caminho}`, {
       method: init.method,
       headers: {
         access_token: chave,

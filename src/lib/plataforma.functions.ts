@@ -95,12 +95,26 @@ export const obterStatusApiAsaas = createServerFn({ method: "GET" })
     if (!context.contexto.papeisPlataforma.includes("admin_master"))
       throw new Error("Acesso restrito à administração master.");
 
-    const chave = process.env["ASAAS_API_KEY"] ?? "";
+    const chave = (process.env["ASAAS_API_KEY"] ?? "").trim();
     const configurada = Boolean(chave);
-    const ehProducao =
-      chave.startsWith("$aact_prod_") ||
-      process.env["ASAAS_ENVIRONMENT"] === "producao" ||
-      process.env["ASAAS_AMBIENTE"] === "producao";
+
+    const { resolverAmbienteAsaasConfigurado, validarAmbienteCredencialAsaas } =
+      await import("./asaas.server");
+
+    let ambiente: "producao" | "sandbox" | "invalido" = "invalido";
+    let configuracaoValida = false;
+    let erroConfiguracao: string | null = null;
+
+    if (configurada) {
+      try {
+        const ambienteConfigurado = resolverAmbienteAsaasConfigurado(process.env);
+        ambiente = validarAmbienteCredencialAsaas(chave, ambienteConfigurado);
+        configuracaoValida = true;
+      } catch (err) {
+        erroConfiguracao =
+          err instanceof Error ? err.message : "Configuração do ambiente Asaas inválida.";
+      }
+    }
 
     // Expiração da chave informada: 31/12/2026 às 00:00:00 (ou configurável via env)
     const dataExpiracaoStr = process.env["ASAAS_API_KEY_EXPIRATION"] || "2026-12-31T00:00:00Z";
@@ -109,12 +123,19 @@ export const obterStatusApiAsaas = createServerFn({ method: "GET" })
     const diffMs = dataExpiracao.getTime() - agora.getTime();
     const diasRestantes = Math.max(0, Math.ceil(diffMs / (1000 * 60 * 60 * 24)));
 
-    // Exibir máscara segura do token para validação sem expor a chave inteira
-    const chaveMascarada = configurada ? `${chave.slice(0, 15)}...${chave.slice(-6)}` : null;
+    // Máscara mínima (prefixo de ambiente + últimos 4 dígitos) sem expor corpo da credencial
+    const prefixoSeguro = chave.startsWith("$aact_prod_")
+      ? "$aact_prod_"
+      : chave.startsWith("$aact_hmlg_")
+        ? "$aact_hmlg_"
+        : "";
+    const chaveMascarada = configurada ? `${prefixoSeguro}***${chave.slice(-4)}` : null;
 
     return {
       configurada,
-      ambiente: ehProducao ? "producao" : "sandbox",
+      configuracaoValida,
+      erroConfiguracao,
+      ambiente,
       expiraEm: dataExpiracao.toISOString(),
       diasRestantes,
       chaveMascarada,

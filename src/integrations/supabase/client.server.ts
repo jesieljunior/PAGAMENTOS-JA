@@ -4,12 +4,7 @@
 // For user-authenticated queries (with RLS), use the auth middleware instead.
 import { createClient } from "@supabase/supabase-js";
 import type { Database } from "./types";
-import {
-  cleanEnvValue,
-  isJwtForRetiredProject,
-  isRetiredSupabaseUrl,
-  resolveSupabasePublicConfig,
-} from "./config";
+import { resolveSupabaseAdminConfig } from "./config";
 
 function isNewSupabaseApiKey(value: string): boolean {
   return value.startsWith("sb_publishable_") || value.startsWith("sb_secret_");
@@ -38,58 +33,12 @@ function createSupabaseFetch(supabaseKey: string): typeof fetch {
   };
 }
 
-function isServiceRoleKey(value: string): boolean {
-  const clean = cleanEnvValue(value);
-  if (isJwtForRetiredProject(clean)) return false;
-  if (clean.startsWith("sb_secret_")) return true;
-
-  const parts = clean.split(".");
-  const part1 = parts[1];
-  if (parts.length === 3 && part1) {
-    try {
-      let json = "";
-      if (typeof Buffer !== "undefined") {
-        json = Buffer.from(part1, "base64url").toString("utf8");
-      } else {
-        const base64 = part1.replace(/-/g, "+").replace(/_/g, "/");
-        json = atob(base64);
-      }
-      const claims = JSON.parse(json) as { role?: unknown };
-      return claims.role === "service_role";
-    } catch {
-      return false;
-    }
-  }
-
-  return false;
-}
-
-function getRawAdminEnv() {
-  const envUrl = process.env["SUPABASE_URL"] || process.env["VITE_SUPABASE_URL"];
-  const { url } = resolveSupabasePublicConfig(envUrl);
-  const rawKey = cleanEnvValue(
-    process.env["SUPABASE_SERVICE_ROLE_KEY"] ||
-      process.env["SUPABASE_SERVICE_KEY"] ||
-      process.env["SUPABASE_KEY"] ||
-      process.env["SERVICE_ROLE_KEY"] ||
-      "",
-  );
-  const envPointsToRetiredProject = isRetiredSupabaseUrl(envUrl);
-  return { url, rawKey, envPointsToRetiredProject };
-}
-
 function createSupabaseAdminClient() {
-  const { url, rawKey, envPointsToRetiredProject } = getRawAdminEnv();
+  const { url, serviceRoleKey } = resolveSupabaseAdminConfig(process.env);
 
-  if (envPointsToRetiredProject || !rawKey || !isServiceRoleKey(rawKey)) {
-    throw new Error(
-      "Chave administrativa do Supabase ausente ou vinculada a um projeto antigo. Atualize SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY para o projeto ativo e reinicie o servidor.",
-    );
-  }
-
-  return createClient<Database>(url, rawKey, {
+  return createClient<Database>(url, serviceRoleKey, {
     global: {
-      fetch: createSupabaseFetch(rawKey),
+      fetch: createSupabaseFetch(serviceRoleKey),
     },
     auth: {
       storage: undefined,
@@ -100,12 +49,26 @@ function createSupabaseAdminClient() {
 }
 
 export function hasAdminKey(): boolean {
-  const { rawKey, envPointsToRetiredProject } = getRawAdminEnv();
-  if (envPointsToRetiredProject) return false;
-  return Boolean(rawKey && isServiceRoleKey(rawKey));
+  try {
+    resolveSupabaseAdminConfig(process.env);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 let _supabaseAdmin: ReturnType<typeof createSupabaseAdminClient> | undefined;
+let _supabaseAdminCacheKey: string | undefined;
+
+function getOrCreateAdminClient() {
+  const { url, serviceRoleKey } = resolveSupabaseAdminConfig(process.env);
+  const cacheKey = `${url}|${serviceRoleKey}`;
+  if (!_supabaseAdmin || _supabaseAdminCacheKey !== cacheKey) {
+    _supabaseAdmin = createSupabaseAdminClient();
+    _supabaseAdminCacheKey = cacheKey;
+  }
+  return _supabaseAdmin;
+}
 
 // Server-side Supabase client with service role - bypasses RLS
 // SECURITY: Only use this for trusted server-side operations, never expose to client code
@@ -113,15 +76,15 @@ let _supabaseAdmin: ReturnType<typeof createSupabaseAdminClient> | undefined;
 // Top-level import is safe only in other .server.ts modules - route files and *.functions.ts ship to the client bundle.
 export const supabaseAdmin = new Proxy({} as ReturnType<typeof createSupabaseAdminClient>, {
   get(_, prop, receiver) {
-    if (!_supabaseAdmin) _supabaseAdmin = createSupabaseAdminClient();
-    return Reflect.get(_supabaseAdmin, prop, receiver);
+    const client = getOrCreateAdminClient();
+    return Reflect.get(client, prop, receiver);
   },
 });
 
 export function getAdminClientSafe(): ReturnType<typeof createSupabaseAdminClient> | null {
   try {
     if (!hasAdminKey()) return null;
-    return supabaseAdmin;
+    return getOrCreateAdminClient();
   } catch {
     return null;
   }

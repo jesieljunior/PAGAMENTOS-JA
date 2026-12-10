@@ -43,8 +43,16 @@ function createSupabaseClient() {
     process.env["VITE_SUPABASE_PUBLISHABLE_KEY"] ||
     process.env["SUPABASE_PUBLISHABLE_KEY"];
 
+  const runtimeEnv: Record<string, string | undefined> =
+    typeof process !== "undefined" ? { ...process.env } : {};
+  const viteAppEnv =
+    typeof import.meta !== "undefined" ? import.meta?.env?.["VITE_APP_ENV"] : undefined;
+  if (typeof viteAppEnv === "string" && viteAppEnv.trim()) {
+    runtimeEnv["VITE_APP_ENV"] = viteAppEnv;
+  }
+
   const { url: SUPABASE_URL, publishableKey: SUPABASE_PUBLISHABLE_KEY } =
-    resolveSupabasePublicConfig(rawUrl, rawKey);
+    resolveSupabasePublicConfig(rawUrl, rawKey, { env: runtimeEnv });
 
   return createClient<Database>(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
     global: {

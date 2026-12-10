@@ -7,7 +7,9 @@ export function criarSupabaseClientComAuth(authHeader: string) {
   const rawUrl = process.env["SUPABASE_URL"] || process.env["VITE_SUPABASE_URL"];
   const rawKey =
     process.env["SUPABASE_PUBLISHABLE_KEY"] || process.env["VITE_SUPABASE_PUBLISHABLE_KEY"];
-  const { url, publishableKey: apiKey } = resolveSupabasePublicConfig(rawUrl, rawKey);
+  const { url, publishableKey: apiKey } = resolveSupabasePublicConfig(rawUrl, rawKey, {
+    env: process.env,
+  });
 
   return createClient<Database>(url, apiKey, {
     global: {
