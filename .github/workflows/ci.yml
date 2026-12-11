@@ -26,6 +26,9 @@ jobs:
       - name: Instalar Dependências (Reproduzível e Estrito)
         run: npm ci
 
+      - name: Auditoria de Segurança de Dependências
+        run: npm run audit:deps
+
       - name: Análise Estática de Código (ESLint)
         run: npm run lint
 

@@ -504,92 +504,108 @@ Se `public.auditoria_inconsistencias_financeiras` contiver linhas com `resolvido
 
 ---
 
-## 11. Relatório de Execução — Auditoria Final e Homologação Financeira
+## 11. Relatório de Execução — Segurança de Dependências e Preparação para Homologação
 
-- **Data e horário da última rodada:** `2026-12-10 11:51 PST` (`2026-12-10T19:51Z`).
+- **Data e horário da última rodada:** `2026-12-10 18:36 PST` (`2026-12-11T02:36Z`).
 - **Estado do repositório neste ambiente:** diretório `.git` ausente em `/app/applet`; branch `main`, SHA de commit e push remoto não puderam ser consultados nem executados a partir deste contêiner.
-- **Stack validada localmente:** `Node.js v22.23.5`, `TypeScript 5.8.3`, `Vitest 5.0.3`, `Vite 8.4.2`, `rolldown 1.4.0`, `zod 4.6.7`, `@electric-sql/pglite 0.6.3`, `@supabase/supabase-js 2.112.3`.
+- **Stack validada localmente:** `Node.js v22.23.5`, `TypeScript 5.8.3`, `Vitest 5.0.5`, `Vite 8.4.2`, `rolldown 1.4.0`, `zod 4.6.7`, `read-excel-file 9.3.25`, `write-excel-file 4.1.12`, `@electric-sql/pglite 0.6.3`, `@supabase/supabase-js 2.112.3`.
 
 ### A. Testes locais
 
-> **Nota de escopo:** os resultados abaixo comprovam integridade de código, build, lockfile, dependências, segurança estática e execução das migrations em PostgreSQL local (PGlite). **Não substituem** a homologação externa em Supabase Staging e Asaas Sandbox.
+> **Nota de escopo:** os resultados abaixo comprovam integridade de código, segurança de dependências, importação/exportação Excel sem `xlsx`, build, lockfile, política de auditoria do CI e execução das migrations em PostgreSQL local (PGlite). **Não substituem** a homologação externa em Supabase Staging e Asaas Sandbox.
 
 | Verificação local | Comando executado | Resultado |
 | --- | --- | --- |
-| Instalação limpa e determinística | `npm ci` | **APROVADO** (exit `0`; `package-lock.json` ressincronizado após correção de drift de `@electric-sql/pglite@0.6.3`) |
+| Instalação limpa e determinística | `npm ci` | **APROVADO** (`exit 0`, lockfile sincronizado) |
+| Auditoria de segurança de dependências (política CI) | `npm run audit:deps` | **APROVADO** (`0` críticas, `0` altas, `4` moderadas dev-only rastreadas) |
+| Auditoria de runtime (sem devDependencies) | `npm audit --omit=dev` | **APROVADO** (`found 0 vulnerabilities`) |
+| Verificação de remoção completa do `xlsx` | `npm ls xlsx` | **APROVADO** (`(empty)` — ausente na árvore direta e transitiva) |
 | Lint | `npm run lint` | **APROVADO** (`0` erros, `6` warnings pré-existentes de `react-refresh` em componentes UI) |
 | TypeScript | `npm run typecheck` | **APROVADO** (`0` erros) |
 | Build de produção | `npm run build` | **APROVADO** (`vite@8.4.2` + `rolldown@1.4.0`) |
-| Suíte automatizada (inclui PGlite) | `npm run test` | **APROVADO** (**31/31 arquivos**, **283/283 testes aprovados**, `0` falhas, `0` ignorados) |
 | Varredura de segredos/PII | `npm run scan:secrets` | **APROVADO** (`0` achados) |
-| Auditoria de dependências | `npm audit` | **REDUZIDO DE 19 PARA 5** (`0` críticas, `1` alta client-side sem patch publicado, `4` moderadas dev-only) |
+| Suíte automatizada (inclui Excel, política CI e PGlite) | `npm run test` | **APROVADO** (**33/33 arquivos**, **303/303 testes aprovados**, `0` falhas, `0` ignorados) |
 
-#### Endurecimentos de código e segurança validados localmente
+#### Substituição da dependência `xlsx@0.18.5`
 
-1. **Isolamento Asaas (P0 — `src/lib/asaas.server.ts`, `src/lib/plataforma.functions.ts`):** validação fail-closed 100% independente de `NODE_ENV`, sem override silencioso para produção e executada antes do `fetch` (`src/lib/asaas.server.test.ts` — 16/16 aprovados).
-2. **Isolamento Supabase no servidor (P1 — `src/integrations/supabase/config.ts`, `client.server.ts`, `auth-middleware.ts`, `authenticated.server.ts`, `public.server.ts`, `client.ts`):** proibição total de fallback silencioso para projeto padrão no servidor (`resolveSupabaseAdminConfig`) e em ambientes `staging`/`production`, rejeição de chaves administrativas no cliente público e verificação de coerência URL × JWT `ref` × `SUPABASE_PROJECT_ID` (`src/integrations/supabase/config.test.ts` — 13/13 aprovados).
-3. **Autorização financeira e cron timing-safe (`src/lib/cobranca.functions.ts`, `src/routes/api/internal/processar-pagamentos.ts`):** `selecionarPlanoEmpresa` exige `financeiro.gerenciar`; `/api/internal/processar-pagamentos` usa `authenticateCronRequest` (SHA-256 + `timingSafeEqual`).
-4. **Sanitização de filtros compostos PostgREST `.or()` (`src/lib/suporte.functions.ts`, `src/lib/webhook-asaas.server.ts`):**
-   - `localizarEmpresasSuporte` remove metacaracteres de sintaxe PostgREST (`[,()%*\\'"\`]`) antes de montar o filtro `.or(...)`.
-   - `PAYMENT_OVERDUE` em `src/lib/webhook-asaas.server.ts` valida `payment.id` contra `/^[a-zA-Z0-9_-]{1,120}$/` e `externalReference` contra formato estrito de UUID antes de montar `.or(...)`, evitando injeção de cláusulas de filtro e falhas `22P02` de cast UUID.
-5. **Auditoria estática das 33 migrations SQL (`supabase/migrations/`):**
-   - **42/42 tabelas** possuem `ENABLE ROW LEVEL SECURITY` (`0` tabelas sem RLS).
-   - **0 funções `SECURITY DEFINER`** sem `SET search_path`.
-   - As **7 migrations financeiras críticas** (`20261105130000` a `20261209235000`) executam integralmente em PostgreSQL local (PGlite), validando `service_role` exclusivo nas RPCs financeiras, `ON DELETE RESTRICT`, trigger `BEFORE DELETE` em `tentativas_transferencia_pix`, reserva de saldo e monotonicidade de status Pix (incluindo `BLOCKED` e eventos atrasados `TRANSFER_CREATED`).
+- **Removida:** `xlsx@0.18.5` (`GHSA-4r6h-8v6p-xvw6` Prototype Pollution e `GHSA-5pgg-2g8v-p4x9` ReDoS) — eliminada de `package.json`, `package-lock.json` e `src/routes/_authenticated/freelancers.tsx`.
+- **Substituída por:** `read-excel-file@9.3.25` + `write-excel-file@4.1.12` (manutenção ativa em dez/2026, licença MIT, ESM/TypeScript nativo para Vite/browser e Node/Vitest, sem dependência de `tmp`/`unzipper` do `exceljs@4.4.0` e sem execução de fórmulas ou macros).
+- **Módulo dedicado criado:** `src/lib/planilha-colaboradores.ts`, consumido por `src/routes/_authenticated/freelancers.tsx`, preservando 100% da exportação do modelo (`modelo-colaboradores-ja.xlsx`, aba `Colaboradores`, cabeçalhos e registros) e da importação de colaboradores, acrescido de validações defensivas:
+  - Extensão permitida (`.xlsx` apenas; rejeição explícita de `.xls` legado e `.xlsm` com macros) e validação de MIME type.
+  - Inspeção binária de magic bytes (`PK\x03\x04` vs OLE2) e do diretório central ZIP/OOXML **antes** da descompressão (exige `[Content_Types].xml` e `xl/workbook.xml`, bloqueia `xl/vbaProject.bin`, travessia de caminho e ZIP bombs por número de entradas, tamanho descompactado e taxa de compressão).
+  - Limites rígidos de tamanho (`5 MB`), linhas (`2.000`) e colunas (`30`).
+  - Mapeamento e validação de cabeçalhos obrigatórios (`nome`, `cpf`, `chave_pix`), rejeição de cabeçalhos duplicados, descarte seguro e reportado de colunas desconhecidas, bloqueio de fórmulas/conteúdo ativo (`=...`), tratamento de números (inclusive formato BR), datas válidas/inválidas, células vazias e caracteres acentuados UTF-8.
+- **Testes automatizados adicionados:** `src/lib/planilha-colaboradores.test.ts` (**14/14 aprovados**), cobrindo importação/exportação, ciclo completo exportar → importar, arquivo vazio, corrompido, falsificado, macro, ZIP bomb, cabeçalhos ausentes/duplicados, colunas desconhecidas, dados incompletos, datas inválidas, números inválidos, fórmulas, limites de tamanho/linhas/colunas e acentuação.
 
-#### Auditoria de dependências (`npm audit`) — Antes e Depois
+#### Auditoria de dependências (`npm audit`) — Estado Final
 
-- **Antes:** **19 vulnerabilidades** (`2` críticas, `6` altas, `11` moderadas) e `npm ci` quebrado por drift de `@electric-sql/pglite@0.6.3` no `package-lock.json`.
-- **Correções controladas aplicadas (sem `npm audit fix --force`):**
-  - Dependências diretas atualizadas: `zod` → `^4.6.7` (com ajuste de `z.ZodIssueCode.custom` → `"custom"` em `src/lib/cobranca.functions.ts`), `vite` → `8.4.2` (removido override obsoleto `rolldown: 1.2.1` para resolver `rolldown@1.4.0`), `typescript-eslint` → `^8.75.0`.
-  - Overrides SemVer compatíveis adicionados em `package.json`: `cross-spawn@^7.1.2`, `shell-quote@^1.12.0`, `launch-editor@^2.14.2`, `source-map-js@^1.3.0`, `ws@^8.23.2`.
-  - Chave duplicada `"description"` removida de `package.json` e `package-lock.json` regenerado com verificação estrita via `npm ci`.
-- **Vulnerabilidades eliminadas (14 no total):** `cross-spawn` (Crítica → `7.1.2`), `shell-quote` (Crítica → `1.12.0`), `launch-editor` (Alta → `2.14.2`), `source-map-js` (Alta → `1.3.0`), `ws` (Alta → `8.23.2`), `vite` (Alta → `8.4.2`), `zod` (Alta → `4.6.7`), `typescript-eslint` / `minimatch` (Moderada → `8.75.0`).
-- **Vulnerabilidades residuais (5 no total — `0` críticas, `1` alta, `4` moderadas):**
+- **Antes desta rodada:** **5 vulnerabilidades** (`0` críticas, `1` alta em `xlsx@0.18.5`, `4` moderadas dev-only em `drizzle-kit > esbuild`).
+- **Depois desta rodada:** **4 vulnerabilidades** (`0` críticas, **`0` altas**, `4` moderadas dev-only; **`0` vulnerabilidades em produção/runtime**).
+- **Resolvidas nesta rodada:**
+  - `xlsx@0.18.5` (Alta — `GHSA-4r6h-8v6p-xvw6`, `GHSA-5pgg-2g8v-p4x9`): removida por substituição segura.
+  - `minimatch` transitivo em `write-excel-file > archiver-node / readdir-glob` (Moderada — `GHSA-g3hv-75wg-m249`, `GHSA-c859-jr93-m5j4`): corrigida com override escopado para `minimatch@^11.0.12`.
+- **Residual única (dev-only):**
 
-| Pacote | Severidade | Versão instalada | Versão corrigida | Caminho | Exposição / Impacto financeiro | Decisão |
+| Pacote | Advisory | Severidade | Versão instalada | Versão corrigida | Caminho completo | Exposição / Estratégia |
 | --- | --- | --- | --- | --- | --- | --- |
-| `xlsx` (`GHSA-4r6h-8v6p-xvw6`, `GHSA-5pgg-2g8v-p4x9`) | **Alta** | `0.18.5` | **Nenhuma no registro npm** | Direta (`xlsx`) | Uso **exclusivamente client-side** em `src/routes/_authenticated/freelancers.tsx` (importação/exportação de planilhas por usuário autenticado com recurso `importacao_excel`). Sem execução no servidor, sem acesso a razão contábil, webhooks, Pix ou credenciais. | **Risco residual documentado** — planejar substituição dedicada (ex.: `exceljs`) em PR específico sem regressão funcional. |
-| `esbuild` via `@esbuild-kit/*` (`GHSA-67mh-4wv8-2f99`) | **Moderada** (4 nós na cadeia) | `0.18.20` | Sem patch não-destrutivo (`drizzle-kit` sugeriria downgrade breaking para `0.18.1`) | `drizzle-kit@0.31.11 > @esbuild-kit/esm-loader > @esbuild-kit/core-utils > esbuild` | **Apenas `devDependencies` (CLI de dev/migração)**; não empacotado nem executado em produção; alerta refere-se ao dev server local do `esbuild`. | **Aceito como residual dev-only** — não aplicar `--force` destrutivo; atualizar quando `drizzle-kit` migrar o loader. |
+| `esbuild` | `GHSA-67mh-4wv8-2f99` | **Moderada** (4 nós na cadeia) | `0.18.20` | Sem patch estável compatível (`drizzle-kit@0.31.11` é a última estável; `1.0.0-rc.6` é pré-lançamento breaking) | `drizzle-kit@0.31.11 > @esbuild-kit/esm-loader@2.6.5 > @esbuild-kit/core-utils@3.3.2 > esbuild@0.18.20` | **Apenas `devDependencies`** (CLI `drizzle-kit`, sem impacto em runtime/bundle). Rastreada em `scripts/security/dependency-audit-exceptions.json` com reavaliação até `2027-03-31` ou no lançamento de `drizzle-kit@1.0.0` + `drizzle-orm@1.0.0` GA. |
+
+#### Controles de segurança revalidados
+
+- **Asaas P0 (`src/lib/asaas.server.ts`, `src/lib/plataforma.functions.ts`):** validação fail-closed preservada (`src/lib/asaas.server.test.ts` — 16/16).
+- **Supabase P1 (`src/integrations/supabase/config.ts`, `client.server.ts`):** proibição de fallback silencioso e coerência URL × JWT × `SUPABASE_PROJECT_ID` preservadas (`src/integrations/supabase/config.test.ts` — 13/13).
+- **Financeiro, PostgREST e Migrations:** `financeiro.gerenciar`, cron timing-safe, sanitizações `.or()` em `src/lib/suporte.functions.ts` e `src/lib/webhook-asaas.server.ts`, 33 migrations intactas (incluindo `20261027_ponto_publico_policies.sql` e `20261028_ponto_publico_rpc_definer.sql`), 42/42 tabelas com RLS e 0 `SECURITY DEFINER` sem `SET search_path` confirmados.
 
 ### B. CI
 
-- **Alteração aplicada em `.github/workflows/ci.yml`:** substituído o bloco permissivo `if [ -f package-lock.json ]; then npm ci || npm install; else npm install; fi` por `run: npm ci` estrito, garantindo que qualquer drift entre `package.json` e `package-lock.json` quebre o pipeline imediatamente.
-- **Etapas configuradas no workflow:** `npm ci` → `npm run lint` → `npm run build` → `npm run typecheck` → `npm run scan:secrets` → `npm run test` (incluindo testes de integração PostgreSQL/PGlite).
-- **Validação local equivalente ao CI:** **APROVADA** (todas as 6 etapas executadas com sucesso local e `exit 0`).
-- **Execução real no GitHub Actions após commit/push:** **PENDENTE** — diretório `.git`, credenciais de push e CLI `gh` não estão disponíveis neste contêiner; deve ser conferida no GitHub Actions imediatamente após o commit e push na branch `main`.
+- **Alteração em `.github/workflows/ci.yml`:** mantido `npm ci` estrito e adicionada a etapa **`Auditoria de Segurança de Dependências`** executando `npm run audit:deps` (`scripts/audit-dependencies.mjs`).
+- **Política aplicada automaticamente no CI (`scripts/audit-dependencies.mjs` + `scripts/security/dependency-audit-exceptions.json`):**
+  - Bloqueio automático (`exit 1`) para qualquer vulnerabilidade **crítica** (sem exceção).
+  - Bloqueio automático (`exit 1`) para qualquer vulnerabilidade **alta com correção disponível** (sem exceção).
+  - Bloqueio para vulnerabilidades **altas sem patch**, salvo exceção explícita contendo **pacote exato + GHSA/CVE exato**, justificativa, data de revisão, responsável, prazo de reavaliação vigente e condição de reavaliação (proibidos wildcards, pacotes genéricos e prazos vencidos).
+  - Registro explícito no log de todas as vulnerabilidades **moderadas**.
+  - Validado por testes unitários dedicados em `src/lib/audit-dependencies.test.ts` (**6/6 aprovados**).
+- **Execução remota no GitHub Actions:** **PENDENTE** — requer commit e push na branch `main` fora deste contêiner.
 
-### C. Supabase Staging
+### C. Checklist Operacional — Supabase Staging (Pendente de Acesso Externo)
 
-- **Status:** **NÃO EXECUTADO / BLOQUEADO POR AUSÊNCIA DE ACESSO E IDENTIFICAÇÃO DE STAGING.**
-- **Diagnóstico do ambiente:** `SUPABASE_URL`, `VITE_SUPABASE_URL`, `SUPABASE_PROJECT_ID`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ACCESS_TOKEN` e `SUPABASE_DB_URL` encontram-se ausentes (`UNSET`); CLIs `supabase` e `psql` não estão instalados neste contêiner.
-- **Ações respeitadas:** nenhuma migration foi aplicada remotamente, nenhum projeto foi acessado sem confirmação inequívoca de staging e nenhuma evidência externa foi simulada ou inferida a partir de testes locais.
-- **Pendências obrigatórias em Staging:**
-  1. Confirmar `project_ref` exclusivo de Staging (distinto de produção).
-  2. Executar `supabase db push --dry-run` e validar `supabase_migrations.schema_migrations` (atenção especial aos 2 arquivos históricos de 8 dígitos `20261027_ponto_publico_policies.sql` e `20261028_ponto_publico_rpc_definer.sql`, sem renomeá-los).
-  3. Aplicar as 33 migrations em Staging, verificar catálogo (`pg_tables`, `pg_proc`, `pg_trigger`, `pg_constraint`) e executar os testes reais de RLS/ACL via PostgREST (`anon`/`authenticated` vs `service_role`).
+> **Estado atual:** **PENDENTE / BLOQUEADO NESTE CONTÊINER** (variáveis `SUPABASE_*` `UNSET` e CLIs `supabase`/`psql` ausentes). Executar somente com credenciais exclusivas de Staging.
 
-### D. Asaas Sandbox
+- [ ] **1. Identificação inequívoca de Staging:** confirmar `SUPABASE_PROJECT_ID` e `SUPABASE_URL` do projeto Staging em painel/documentação interna.
+- [ ] **2. Distinção em relação à produção:** confirmar que `project_ref` de Staging ≠ `project_ref` de Produção e que nenhuma variável de produção está exportada no shell.
+- [ ] **3. Verificação de credenciais:** validar coerência entre `SUPABASE_URL`, `VITE_SUPABASE_URL`, `SUPABASE_PROJECT_ID`, `SUPABASE_PUBLISHABLE_KEY` (não administrativa) e `SUPABASE_SERVICE_ROLE_KEY` (somente servidor).
+- [ ] **4. Simulação segura (`dry-run`):** executar `supabase db push --dry-run` conectado exclusivamente ao Staging e inspecionar a ordem planejada.
+- [ ] **5. Conferência do histórico de migrations:** consultar `SELECT version, name FROM supabase_migrations.schema_migrations ORDER BY version;` e validar o comportamento das 2 migrations históricas de 8 dígitos (`20261027_ponto_publico_policies.sql` e `20261028_ponto_publico_rpc_definer.sql`) sem renomeá-las.
+- [ ] **6. Aplicação controlada das migrations:** somente após confirmação explícita do ambiente Staging, aplicar as migrations pendentes (`supabase db push`) e registrar saída sem expor segredos.
+- [ ] **7. Validação de RLS e ACLs:** confirmar via catálogo e PostgREST real que todas as 42 tabelas têm RLS ativa e que escrita direta em tabelas financeiras e execução de RPCs financeiras são negadas para `anon`/`authenticated` e restritas a `service_role`.
+- [ ] **8. Validação de RPCs e triggers:** confirmar ausência de overloads legados, `SET search_path` em todas as `SECURITY DEFINER`, `ON DELETE RESTRICT` e trigger `BEFORE DELETE` em `tentativas_transferencia_pix`.
+- [ ] **9. Isolamento multi-tenant real:** testar com 2 empresas reais de Staging que usuários da Empresa A não leem nem alteram registros, saldos, freelancers ou tentativas Pix da Empresa B.
+- [ ] **10. Integridade financeira no Staging:** validar criação de reserva de saldo, impedimento de saldo negativo concorrente, separação Billing V2 e retenção de histórico de tentativas Pix.
 
-- **Status:** **NÃO EXECUTADO / BLOQUEADO POR AUSÊNCIA DE CREDENCIAIS SANDBOX E ENDPOINT DE STAGING.**
-- **Diagnóstico do ambiente:** `ASAAS_AMBIENTE`, `ASAAS_ENVIRONMENT`, `ASAAS_API_KEY`, `ASAAS_WEBHOOK_TOKEN`, `CRON_SECRET` e `APP_ENV` encontram-se ausentes (`UNSET`).
-- **Ações respeitadas:** nenhuma chamada externa foi executada contra Asaas (nem produção nem Sandbox) e nenhum ID de cobrança, transferência ou webhook foi fabricado.
-- **Pendências obrigatórias em Sandbox:**
-  1. Configurar `ASAAS_AMBIENTE=sandbox`, chave `$aact_hmlg_*` válida e `ASAAS_WEBHOOK_TOKEN` exclusivo em Staging.
-  2. Registrar URL pública de Staging (`/api/public/webhooks/asaas`) no painel do Asaas Sandbox.
-  3. Executar os Cenários A–F da Seção 7 com cobrança de funding real em Sandbox, transferência Pix real em Sandbox, webhooks reais (`PAYMENT_RECEIVED`, `TRANSFER_CREATED`, `TRANSFER_PENDING`, `TRANSFER_IN_BANK_PROCESSING`, `TRANSFER_DONE`, falha/cancelamento, duplicados e atrasados) e conciliação direta entre extrato Sandbox e tabelas do Staging.
-  4. Documentar a limitação de gatilho artificial de `TRANSFER_BLOCKED` em Sandbox caso a conta de testes não possua fluxo de validação externa de saque habilitado.
+### D. Checklist Operacional — Asaas Sandbox (Pendente de Acesso Externo)
 
-### E. Pendências e Veredicto Final
+> **Estado atual:** **PENDENTE / BLOQUEADO NESTE CONTÊINER** (`ASAAS_AMBIENTE`, `ASAAS_API_KEY` e `ASAAS_WEBHOOK_TOKEN` `UNSET`). Nunca utilizar credenciais de produção (`$aact_prod_*`).
 
-1. **Publicar alterações e verificar CI remoto:** realizar commit e push das alterações locais (`.github/workflows/ci.yml`, `package.json`, `package-lock.json`, `src/lib/cobranca.functions.ts`, `src/lib/suporte.functions.ts`, `src/lib/webhook-asaas.server.ts`, `docs/HOMOLOGACAO_FINANCEIRA.md`) na branch `main` e confirmar execução verde do GitHub Actions com `npm ci` estrito.
-2. **Executar homologação controlada em Supabase Staging:** aplicar e validar migrations, RLS, ACLs `service_role`, triggers e retenção de histórico no banco real de Staging.
-3. **Executar homologação controlada no Asaas Sandbox:** validar cobrança de funding, transferência Pix, entrega real de webhooks e conciliação ponta a ponta contra o banco de Staging.
-4. **Planejar substituição de `xlsx@0.18.5` (Severidade Alta, sem patch npm):** substituir SheetJS npm no componente client-side `src/routes/_authenticated/freelancers.tsx` (ex.: `exceljs`) em PR dedicado com testes de importação/exportação.
-5. **Monitorar alerta dev-only `drizzle-kit -> esbuild` (Severidade Moderada):** atualizar quando o ecossistema `drizzle-kit` remover a dependência transitiva de `esbuild@0.18.20`.
+- [ ] **1. Confirmação do ambiente Sandbox:** configurar `ASAAS_AMBIENTE=sandbox` (e confirmar ausência de `ASAAS_ENVIRONMENT` conflitante) no ambiente Staging.
+- [ ] **2. Validação da credencial de homologação:** configurar chave Sandbox (`$aact_hmlg_*`) e confirmar que a aplicação resolve `https://api-sandbox.asaas.com/v3` e rejeita chave de produção antes de qualquer chamada HTTP.
+- [ ] **3. Endpoint público de Staging:** publicar/expor a instância de Staging com HTTPS e configurar `/api/public/webhooks/asaas` no painel do Asaas Sandbox.
+- [ ] **4. Validação do token do webhook:** configurar `ASAAS_WEBHOOK_TOKEN` exclusivo de Staging e comprovar rejeição (`401`) com token inválido/ausente e aceite (`200`) com token válido.
+- [ ] **5. Cobrança de teste (funding):** emitir cobrança de funding de valor fictício em Sandbox e confirmar liquidação no painel Sandbox.
+- [ ] **6. Recebimento real de webhook:** validar recebimento de `PAYMENT_RECEIVED` no Staging, crédito único em `saldos`/`transacoes_saldo` e registro auditável em `webhooks_recebidos`.
+- [ ] **7. Idempotência:** reenviar o mesmo evento `PAYMENT_RECEIVED` / `TRANSFER_DONE` e comprovar zero duplicação de crédito/débito.
+- [ ] **8. Eventos duplicados e atrasados:** validar reentrega de eventos intermediários (`TRANSFER_CREATED`, `TRANSFER_PENDING`, `TRANSFER_IN_BANK_PROCESSING`) após estado posterior/terminal sem regressão de status e sem liberação indevida de reserva.
+- [ ] **9. Transferência Pix de teste:** executar transferência Pix para chave fictícia de homologação em Sandbox e acompanhar o ciclo completo (`PENDING` → `BANK_PROCESSING` → `DONE`, além de cenário de falha/cancelamento e rotação controlada).
+- [ ] **10. Conciliação Staging × Extrato Sandbox:** confrontar valores, `txid_parceiro`, status final e saldos entre o extrato do painel Asaas Sandbox e as tabelas financeiras do Supabase Staging (documentando eventual limitação de disparo artificial de `TRANSFER_BLOCKED` na conta Sandbox).
 
-- **VEREDITO FINAL:** **NÃO HOMOLOGADO**
-- **Justificativa objetiva:** todas as verificações técnicas locais (hardening do CI para `npm ci` estrito, redução de vulnerabilidades de 19 para 5 com **0 críticas**, endurecimento de filtros PostgREST `.or()`, auditoria RLS/`search_path` das 33 migrations, `npm ci`, `lint`, `typecheck`, `build`, `scan:secrets` e 283/283 testes incluindo PostgreSQL via PGlite) foram aprovadas. Contudo, **faltam acessos, credenciais e evidências reais de integração externa** em Supabase Staging, Asaas Sandbox e execução remota do GitHub Actions para comprovar o funcionamento ponta a ponta fora do ambiente local.
+### E. Pendências e Veredicto
+
+1. **Publicação e CI remoto:** realizar commit consolidado e push na branch `main` e verificar execução verde do GitHub Actions (incluindo `npm ci` estrito e `npm run audit:deps`).
+2. **Execução da homologação externa:** cumprir integralmente as Checklists C (Supabase Staging) e D (Asaas Sandbox) acima e anexar as evidências reais antes de qualquer liberação em produção.
+3. **Acompanhamento de residual dev-only:** monitorar o lançamento estável de `drizzle-kit@1.0.0` + `drizzle-orm@1.0.0` (prazo de revisão `2027-03-31` em `scripts/security/dependency-audit-exceptions.json`).
+
+- **Classificação técnica desta rodada:** **CORREÇÕES CONCLUÍDAS** (escopo de remoção do `xlsx`, substituição segura com testes, 0 vulnerabilidades críticas/altas/runtime, auditoria de dependências integrada ao CI e preparação operacional de homologação concluídos e validados localmente).
+- **Status de homologação financeira / produção:** **NÃO HOMOLOGADO** (homologação externa em Supabase Staging e Asaas Sandbox ainda pendente de credenciais e execução real).
+
 
 
 

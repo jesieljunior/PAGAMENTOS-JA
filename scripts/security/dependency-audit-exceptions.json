@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "policy": {
+    "description": "Política explícita e auditável de exceções para a auditoria de dependências no CI do PAGAMENTOS-JA. Vulnerabilidades críticas e vulnerabilidades altas com correção publicada NUNCA podem ser ignoradas.",
+    "blockCritical": true,
+    "blockFixableHigh": true,
+    "allowUnpatchableHighOnlyWithValidException": true,
+    "logModerate": true
+  },
+  "exceptions": [
+    {
+      "package": "esbuild",
+      "advisoryId": "GHSA-67mh-4wv8-2f99",
+      "severity": "moderate",
+      "dependencyPath": "drizzle-kit@0.31.11 > @esbuild-kit/esm-loader@2.6.5 > @esbuild-kit/core-utils@3.3.2 > esbuild@0.18.20",
+      "runtimeExposure": "dev-only",
+      "justificativa": "Dependência transitiva exclusivamente de desenvolvimento (CLI drizzle-kit). O alerta afeta apenas o servidor de desenvolvimento do esbuild e não entra no bundle nem no runtime de produção. A versão estável mais recente drizzle-kit@0.31.11 ainda depende de @esbuild-kit/esm-loader; a sugestão automática do npm exige downgrade breaking para drizzle-kit@0.18.1 e a linha 1.0.0-rc.6 ainda é pré-lançamento com breaking change de drizzle-orm.",
+      "dataRevisao": "2026-12-10",
+      "responsavel": "Engenharia de Segurança / Plataforma PAGAMENTOS-JA",
+      "prazoReavaliacao": "2027-03-31",
+      "condicaoReavaliacao": "Atualizar assim que drizzle-kit@1.0.0 GA e drizzle-orm@1.0.0 GA forem lançados em versão estável sem @esbuild-kit/esm-loader, ou caso a severidade do alerta seja elevada."
+    }
+  ]
+}

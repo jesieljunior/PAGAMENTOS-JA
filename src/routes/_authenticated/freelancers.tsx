@@ -3,7 +3,6 @@ import { createFileRoute } from "@tanstack/react-router";
 import { Download, FileSpreadsheet, Pencil, Plus, Search } from "lucide-react";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
-import * as XLSX from "xlsx";
 
 import { AppShell } from "@/components/app-shell";
 import { EmptyState, ErrorState, LoadingBloco } from "@/components/states";
@@ -36,6 +35,10 @@ import {
   type Freelancer,
   type TipoVinculo,
 } from "@/lib/dominio";
+import {
+  baixarPlanilhaModeloColaboradores,
+  importarPlanilhaArquivo,
+} from "@/lib/planilha-colaboradores";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/_authenticated/freelancers")({
@@ -244,30 +247,12 @@ function Freelancers() {
   const [editando, setEditando] = useState<Freelancer | null>(null);
   const [importando, setImportando] = useState(false);
 
-  function baixarModelo() {
-    const planilha = XLSX.utils.json_to_sheet([
-      {
-        nome: "Maria da Silva",
-        cpf: "00000000000",
-        telefone: "11999999999",
-        funcao: "Recepção",
-        chave_pix: "maria@exemplo.com",
-        tipo_vinculo: "frela",
-        salario_mensal: "",
-      },
-      {
-        nome: "João de Souza",
-        cpf: "11111111111",
-        telefone: "11988888888",
-        funcao: "Produção",
-        chave_pix: "joao@exemplo.com",
-        tipo_vinculo: "clt",
-        salario_mensal: 2500,
-      },
-    ]);
-    const arquivo = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(arquivo, planilha, "Colaboradores");
-    XLSX.writeFile(arquivo, "modelo-colaboradores-ja.xlsx");
+  async function baixarModelo() {
+    try {
+      await baixarPlanilhaModeloColaboradores();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Falha ao gerar o modelo Excel.");
+    }
   }
 
   async function importarArquivo(file: File) {
@@ -280,48 +265,16 @@ function Freelancers() {
       });
       if (recurso.error || !recurso.data)
         throw new Error("Importação Excel indisponível no seu plano. Faça upgrade em Plano e uso.");
-      const workbook = XLSX.read(await file.arrayBuffer(), { type: "array" });
-      const primeiraAba = workbook.Sheets[workbook.SheetNames[0] ?? ""];
-      if (!primeiraAba) throw new Error("A planilha não possui uma aba válida.");
-      const linhas = XLSX.utils.sheet_to_json<Record<string, unknown>>(primeiraAba, {
-        defval: "",
-      });
-      if (!linhas.length) throw new Error("A planilha não possui colaboradores.");
-
-      const registros = linhas.map((linha, index) => {
-        const tipo = String(linha["tipo_vinculo"] || "frela").toLowerCase();
-        const salarioInformado =
-          linha["salario_mensal"] === "" ? null : Number(linha["salario_mensal"]);
-        const salario = tipo === "clt" ? salarioInformado : null;
-        const cpf = soDigitos(String(linha["cpf"]));
-        if (
-          !String(linha["nome"]).trim() ||
-          cpf.length !== 11 ||
-          !String(linha["chave_pix"]).trim()
-        ) {
-          throw new Error(`Linha ${index + 2}: nome, CPF e chave Pix são obrigatórios.`);
-        }
-        if (tipo !== "frela" && tipo !== "clt") {
-          throw new Error(`Linha ${index + 2}: tipo_vinculo deve ser frela ou clt.`);
-        }
-        if (tipo === "clt" && (!salario || salario <= 0)) {
-          throw new Error(`Linha ${index + 2}: salário mensal é obrigatório para CLT.`);
-        }
-        return {
-          empresa_id: empresaId,
-          nome: String(linha["nome"]).trim(),
-          cpf,
-          telefone: String(linha["telefone"]).trim() || null,
-          funcao: String(linha["funcao"]).trim() || null,
-          chave_pix: String(linha["chave_pix"]).trim(),
-          tipo_vinculo: tipo,
-          salario_mensal: salario,
-          ativo: true,
-        };
-      });
+      const { registros, colunasIgnoradas } = await importarPlanilhaArquivo(file, empresaId);
       const { error } = await supabase.from("freelancers").insert(registros);
       if (error) throw error;
-      toast.success(`${registros.length} colaborador(es) importado(s).`);
+      if (colunasIgnoradas.length > 0) {
+        toast.success(
+          `${registros.length} colaborador(es) importado(s). Colunas desconhecidas ignoradas: ${colunasIgnoradas.join(", ")}.`,
+        );
+      } else {
+        toast.success(`${registros.length} colaborador(es) importado(s).`);
+      }
       queryClient.invalidateQueries({ queryKey: ["freelancers"] });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Falha ao importar a planilha.");
@@ -385,7 +338,7 @@ function Freelancers() {
             <input
               className="sr-only"
               type="file"
-              accept=".xlsx,.xls"
+              accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
               disabled={importando}
               onChange={(e) => {
                 const arquivo = e.target.files?.[0];
